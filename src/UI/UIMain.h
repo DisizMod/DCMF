@@ -110,7 +110,6 @@ namespace UI
 
 		static void DrawInfoTooltip(const Info& a_info, ImGuiHoveredFlags a_flags = ImGuiHoveredFlags_DelayNormal);
 
-		static int ReferenceInputTextCallback(struct ImGuiInputTextCallbackData* a_data);
 
 		EditMode _editMode = EditMode::kNone;
 		float _firstColumnWidthPercent = 0.55f;
@@ -159,7 +158,12 @@ namespace UI
 			RegisteredMod* parentMod = nullptr;
 			std::string name;
 			bool bShouldOpen = false;
+			bool bPaste = false;  // made from the copied one rather than empty
 		} _newEntryState;
+
+		// A modifier or clip copied whole, as JSON, and which of the two it is
+		std::string _subModCopy;
+		SubModKind _subModCopyKind = SubModKind::kModifier;
 
 		// Opened once when next drawn: what was just created
 		const RegisteredMod* _openMod = nullptr;

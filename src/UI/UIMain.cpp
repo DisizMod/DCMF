@@ -8,6 +8,7 @@
 #include "ModRegistry.h"
 #include "Parsing.h"
 #include "UICommon.h"
+#include "../ActorState.h"
 #include "../Channels.h"
 #include "../apply/Entries.h"
 #include "../Hook.h"
@@ -50,33 +51,47 @@ namespace UI
 
 		const auto title = std::format("{} {}", Plugin::NAME, Plugin::VERSION_STRING);
 		if (ImGui::Begin(title.data(), &UIManager::GetSingleton().bShowMain, ImGuiWindowFlags_NoCollapse)) {
-			if (ImGui::BeginTable("EvaluateForReference", 2, ImGuiTableFlags_None)) {
-				ImGui::TableNextRow();
-				ImGui::TableSetColumnIndex(0);
-
-				static char formIDBuf[9] = "";
-				ImGui::SetNextItemWidth(ImGui::GetFontSize() * 5);
-
-				if (const auto consoleRefr = Utils::GetConsoleRefr()) {
-					ImGui::BeginDisabled();
-					std::string formID = std::format("{:08X}", consoleRefr->GetFormID());
-					ImGui::InputText("Evaluate for reference", formID.data(), ImGuiInputTextFlags_CharsHexadecimal | ImGuiInputTextFlags_CharsUppercase);
-					ImGui::EndDisabled();
-				} else {
-					ImGui::InputTextWithHint("Evaluate for reference", "FormID...", formIDBuf, IM_ARRAYSIZE(formIDBuf), ImGuiInputTextFlags_CallbackEdit | ImGuiInputTextFlags_CharsHexadecimal | ImGuiInputTextFlags_CharsUppercase, &ReferenceInputTextCallback);
+			// The reference: the console's selection while it has one, else one of the actors DCMF drives, the player first
+			auto* current = UIManager::GetSingleton().GetRefrToEvaluate();
+			const auto labelOf = [](RE::TESObjectREFR* a_refr) { return std::format("{} ({:08X})", a_refr->GetDisplayFullName(), a_refr->GetFormID()); };
+			ImGui::SetNextItemWidth(ImGui::GetFontSize() * 24);
+			const bool bConsole = Utils::GetConsoleRefr() != nullptr;
+			ImGui::BeginDisabled(bConsole);
+			if (ImGui::BeginCombo("##reference", current ? labelOf(current).data() : "None")) {
+				auto* player = RE::PlayerCharacter::GetSingleton();
+				std::vector<RE::NiPointer<RE::TESObjectREFR>> actors;
+				ActorState::ForEach([&](ActorState::State& a_state) {
+					if (auto refr = a_state.handle.get(); refr && refr.get() != player) {
+						actors.push_back(std::move(refr));
+					}
+				});
+				std::ranges::sort(actors, [](const auto& a, const auto& b) { return std::string_view(a->GetDisplayFullName()) < std::string_view(b->GetDisplayFullName()); });
+				if (player) {
+					actors.insert(actors.begin(), RE::NiPointer<RE::TESObjectREFR>(player));
 				}
-
-				ImGui::SameLine();
-				UICommon::HelpMarker("Select a reference in the game's console, or type the FormID of a reference to color clips, modifiers and conditions based on their current result for that reference. No need to type the leading zeros. (The player's FormID is 14).");
-
-				if (const auto refr = UIManager::GetSingleton().GetRefrToEvaluate()) {
-					ImGui::TableSetColumnIndex(1);
-					ImGui::TableSetBgColor(ImGuiTableBgTarget_CellBg, ImGui::GetColorU32(UICommon::SUCCESS_BG_COLOR));
-					ImGui::TextUnformatted(refr->GetDisplayFullName());
+				for (const auto& actor : actors) {
+					if (ImGui::Selectable(labelOf(actor.get()).data(), actor.get() == current)) {
+						UIManager::GetSingleton().SetRefrToEvaluate(actor.get());
+					}
 				}
-
-				ImGui::EndTable();
+				ImGui::EndCombo();
 			}
+			if (bConsole) {
+				UICommon::AddTooltip("Reference selected by the console", ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_AllowWhenDisabled);
+			}
+			ImGui::EndDisabled();
+			ImGui::SameLine();
+			ImGui::BeginDisabled(!current);
+			if (ImGui::Button("Clear##reference")) {
+				UIManager::GetSingleton().SetRefrToEvaluate(nullptr);
+				Utils::ClearConsoleRefr();
+			}
+			ImGui::EndDisabled();
+			ImGui::SameLine();
+			ImGui::AlignTextToFramePadding();
+			ImGui::TextUnformatted("Evaluate for reference");
+			ImGui::SameLine();
+			UICommon::HelpMarker("Pick an actor DCMF drives, the player first, or select one in the game's console, which wins while it is selected, to color clips, modifiers and conditions based on their current result for that reference. Clear lets go of both.");
 
 			//ImGui::Spacing();
 
@@ -465,6 +480,18 @@ namespace UI
 			}
 			ImGui::SameLine();
 			UICommon::HelpMarker("While RaceMenu is open every actor is let go, the one being inspected too, so what RaceMenu reads and saves is the character's own look and not a modifier's or a clip's.\n\nWith this off, a face edited in RaceMenu while a face morph is held can lose the edit the next time that morph changes.");
+
+			if (ImGui::Checkbox("Head parts follow race and sex", &Settings::bHeadPartsFollowRaceAndSex)) {
+				Settings::WriteSettings();
+			}
+			ImGui::SameLine();
+			UICommon::HelpMarker("A head part made for the other sex, or whose races leave out the actor's, is never put on it: a value set to one keeps the actor's own part, and a random draw only picks among those that fit.\n\nOff, every part is put on whoever it is sent to, for a race its parts do not list.");
+
+			if (ImGui::Checkbox("Create the Custom mod", &Settings::bCreateCustomMod)) {
+				Settings::WriteSettings();
+			}
+			ImGui::SameLine();
+			UICommon::HelpMarker("At launch, an empty mod named Custom is made in Data/SKSE/Plugins/DCMF/DCMF Custom when there is none: a place for your own modifiers and clips, which DCMF's updates never touch. With Mod Organizer it lands in Overwrite.\n\nOff, it is not made again once deleted.");
 
 			constexpr uint32_t workerCountMin = 1;
 			constexpr uint32_t workerCountMax = 32;
@@ -1022,7 +1049,23 @@ namespace UI
 					std::unique_ptr<SubMod> subMod = _newEntryState.kind == Kind::kModifier ?
 					                                     std::unique_ptr<SubMod>(std::make_unique<AppearanceModifier>(parent)) :
 					                                     std::unique_ptr<SubMod>(std::make_unique<Clip>(parent));
+					// A pasted one is the copy, less its name, description and priority
+					if (_newEntryState.bPaste) {
+						rapidjson::Document doc;
+						doc.Parse(_subModCopy.data());
+						if (doc.IsObject()) {
+							subMod->Parse(doc);
+						}
+						subMod->SetDescription(""sv);
+					}
 					subMod->SetName(name);
+					// Above every other of the mod's, so a new one wins until it is moved
+					std::optional<int32_t> highest;
+					parent->ForEachSubMod([&](SubMod* a_other) {
+						highest = highest ? (std::max)(*highest, a_other->GetPriority()) : a_other->GetPriority();
+						return RE::BSVisit::BSVisitControl::kContinue;
+					});
+					subMod->SetPriority(highest ? *highest + 1 : 0);
 					subMod->SetPath(parent->GetPath());
 					subMod->SetDirty(true);
 					_openSubMod = subMod.get();
@@ -1564,11 +1607,28 @@ namespace UI
 			if (_editMode > EditMode::kNone && ImGui::Button("Add modifier")) {
 				_newEntryState = { NewEntryState::Kind::kModifier, a_registeredMod, {}, true };
 			}
+			// The copied one made anew, named in the same popup
+			if (_editMode > EditMode::kNone) {
+				ImGui::SameLine();
+				ImGui::BeginDisabled(_subModCopy.empty() || _subModCopyKind != SubModKind::kModifier);
+				if (ImGui::Button("Paste modifier")) {
+					_newEntryState = { NewEntryState::Kind::kModifier, a_registeredMod, {}, true, true };
+				}
+				ImGui::EndDisabled();
+			}
 
 			ImGui::TextUnformatted("Clips:");
 			drawSubModsOfKind(SubModKind::kClip);
 			if (_editMode > EditMode::kNone && ImGui::Button("Add clip")) {
 				_newEntryState = { NewEntryState::Kind::kClip, a_registeredMod, {}, true };
+			}
+			if (_editMode > EditMode::kNone) {
+				ImGui::SameLine();
+				ImGui::BeginDisabled(_subModCopy.empty() || _subModCopyKind != SubModKind::kClip);
+				if (ImGui::Button("Paste clip")) {
+					_newEntryState = { NewEntryState::Kind::kClip, a_registeredMod, {}, true, true };
+				}
+				ImGui::EndDisabled();
 			}
 
 			// Save mod config
@@ -1629,6 +1689,21 @@ namespace UI
 			_openSubMod = nullptr;
 		}
 		bool bNodeOpen = ImGui::TreeNodeEx(a_subMod, ImGuiTreeNodeFlags_AllowOverlap | ImGuiTreeNodeFlags_FramePadding | ImGuiTreeNodeFlags_SpanAvailWidth, "");
+
+		// Right click: the whole modifier or clip copied, to paste into any mod's list of its kind
+		if (ImGui::BeginPopupContextItem()) {
+			if (ImGui::Button(std::format("Copy {}", kindWord).data())) {
+				ImGui::CloseCurrentPopup();
+				rapidjson::Document doc;
+				auto value = a_subMod->Serialize(doc.GetAllocator());
+				rapidjson::StringBuffer buffer;
+				rapidjson::Writer writer(buffer);
+				value.Accept(writer);
+				_subModCopy = buffer.GetString();
+				_subModCopyKind = a_subMod->GetKind();
+			}
+			ImGui::EndPopup();
+		}
 
 		// Disable checkbox
 		ImGui::SameLine();
@@ -3102,7 +3177,7 @@ namespace UI
 			const auto it = headParts.find(a_formID);
 			return it != headParts.end() && !it->second->editorID.empty() ? it->second->editorID : std::format("{:08X}", a_formID);
 		};
-		const auto typeName = [](RE::BGSHeadPart::HeadPartType a_type) {
+		const auto typeName = [&](RE::BGSHeadPart::HeadPartType a_type) -> std::string {
 			switch (a_type) {
 			case RE::BGSHeadPart::HeadPartType::kMisc:
 				return "Misc";
@@ -3119,7 +3194,7 @@ namespace UI
 			case RE::BGSHeadPart::HeadPartType::kEyebrows:
 				return "Eyebrows";
 			default:
-				return "?";
+				return Apply::HeadPart::CustomDisplay(static_cast<std::uint32_t>(a_type), *catalogue);
 			}
 		};
 
@@ -3233,7 +3308,7 @@ namespace UI
 					ImGui::TableSetColumnIndex(1);
 					ImGui::TextUnformatted(a_part.name.data());
 					ImGui::TableSetColumnIndex(2);
-					ImGui::TextUnformatted(typeName(a_part.type));
+					ImGui::TextUnformatted(typeName(a_part.type).data());
 					ImGui::TableSetColumnIndex(3);
 					ImGui::TextUnformatted(a_part.bMale && a_part.bFemale ? "Both" : a_part.bMale ? "M" : a_part.bFemale ? "F" : "-");
 					ImGui::TableSetColumnIndex(4);
@@ -6721,19 +6796,6 @@ namespace UI
 			}
 			ImGui::PopStyleVar();
 		}
-	}
-
-	int UIMain::ReferenceInputTextCallback(struct ImGuiInputTextCallbackData* a_data)
-	{
-		RE::FormID formID;
-		auto [ptr, ec]{ std::from_chars(a_data->Buf, a_data->Buf + a_data->BufTextLen, formID, 16) };
-		if (ec == std::errc()) {
-			UIManager::GetSingleton().SetRefrToEvaluate(RE::TESForm::LookupByID<RE::TESObjectREFR>(formID));
-		} else {
-			UIManager::GetSingleton().SetRefrToEvaluate(nullptr);
-		}
-
-		return 0;
 	}
 
 	bool UIMain::BeginDragDropSourceEx(ImGuiDragDropFlags a_flags /*= 0*/, ImVec2 a_tooltipSize /*= ImVec2(0, 0)*/)

@@ -35,6 +35,7 @@ add_commonlibsse_plugin(DCMF
     apply/Mfg.cpp
     apply/ActorProperty.cpp
     apply/HeadPart.cpp
+    apply/Originals.cpp
     apply/Material.cpp
     apply/Overlay.cpp
     apply/DynamicData.cpp

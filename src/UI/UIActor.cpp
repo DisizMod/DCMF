@@ -544,9 +544,9 @@ namespace UI
 				if (!live) {
 					auto* actor = refr->As<RE::Actor>();
 					auto* base = actor ? actor->GetActorBase() : nullptr;
-					const auto& slots = Apply::HeadPart::Slots();
-					if (base && a_row.id.GetIndex() < slots.size()) {
-						if (auto* own = base->GetCurrentHeadPartByType(slots[a_row.id.GetIndex()].type)) {
+					const auto type = Apply::HeadPart::TypeOf(a_row.id.GetIndex());
+					if (base && type) {
+						if (auto* own = base->GetCurrentHeadPartByType(*type)) {
 							live = own->GetFormID();
 						}
 					}

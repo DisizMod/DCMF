@@ -1,6 +1,8 @@
 #include "Material.h"
 
 #include "ActorState.h"
+#include "Entries.h"
+#include "HeadPart.h"
 
 namespace Apply
 {
@@ -35,15 +37,31 @@ namespace Apply
 			struct Owner
 			{
 				MaterialTarget::Kind kind;
+				std::uint32_t slot;
 				std::vector<RE::NiAVObject*> objects;
 			};
+			std::vector<std::tuple<Type, MaterialTarget::Kind, std::uint32_t>> tinted{ { Type::kHair, MaterialTarget::Kind::kHair, 0 }, { Type::kEyebrows, MaterialTarget::Kind::kBrows, 0 }, { Type::kFacialHair, MaterialTarget::Kind::kBeard, 0 } };
+			// A type no slot names, tinted by its own row, "headpart_<type>.tint"
+			std::vector<std::pair<std::uint32_t, std::string>> rows;
+			Entries::GetSingleton().ForEach(Kind::kMaterial, [&](ChannelId a_id, const Entry& a_entry) {
+				if (a_entry.name.starts_with("headpart_") && a_entry.name.ends_with(".tint")) {
+					rows.emplace_back(a_id.GetIndex(), a_entry.name.substr(0, a_entry.name.size() - 5));
+				}
+			});
+			for (const auto& [slot, name] : rows) {
+				const auto headPart = Entries::GetSingleton().Find(Kind::kHeadPart, name);
+				if (const auto type = headPart.IsValid() ? HeadPart::TypeOf(headPart.GetIndex()) : std::nullopt) {
+					tinted.emplace_back(*type, MaterialTarget::Kind::kPart, slot);
+				}
+			}
+			// No face yet while a load builds the actor: its parts have nothing to hang under
 			std::vector<Owner> owners;
-			for (const auto [type, kind] : { std::pair{ Type::kHair, MaterialTarget::Kind::kHair }, std::pair{ Type::kEyebrows, MaterialTarget::Kind::kBrows }, std::pair{ Type::kFacialHair, MaterialTarget::Kind::kBeard } }) {
+			for (const auto& [type, kind, slot] : a_face ? tinted : decltype(tinted){}) {
 				auto* part = base->GetCurrentHeadPartByType(type);
 				if (!part) {
 					continue;
 				}
-				Owner owner{ kind, {} };
+				Owner owner{ kind, slot, {} };
 				const auto add = [&](const RE::BGSHeadPart* a_part) {
 					if (auto* object = a_part ? a_face->GetObjectByName(a_part->formEditorID) : nullptr) {
 						owner.objects.push_back(object);
@@ -82,13 +100,14 @@ namespace Apply
 					target.kind = MaterialTarget::Kind::kFace;
 					break;
 				case Feature::kHairTint:
-					// Hair, brows and beard all use the hair tint material; the part above says which
+					// Hair, brows, beard and any part made to take the hair colour use the hair tint material; the part above says which
 					if (!Under(a_geometry, a_face)) {
 						return RE::BSVisit::BSVisitControl::kContinue;
 					}
 					for (const auto& owner : owners) {
 						if (std::ranges::any_of(owner.objects, [&](const RE::NiAVObject* a_object) { return Under(a_geometry, a_object); })) {
 							target.kind = owner.kind;
+							target.slot = owner.slot;
 							break;
 						}
 					}
@@ -150,6 +169,12 @@ namespace Apply
 					static_cast<RE::BSLightingShaderMaterialHairTint*>(material)->tintColor = colour ? RE::NiColor(colour->red, colour->green, colour->blue) : a_target.tint;
 				}
 				break;
+			case MaterialTarget::Kind::kPart:
+				if (material->GetFeature() == RE::BSShaderMaterial::Feature::kHairTint) {
+					const auto* colour = a_bLetGo ? nullptr : ColourFor(a_colours, static_cast<Material::Slot>(a_target.slot));
+					static_cast<RE::BSLightingShaderMaterialHairTint*>(material)->tintColor = colour ? RE::NiColor(colour->red, colour->green, colour->blue) : a_target.tint;
+				}
+				break;
 			case MaterialTarget::Kind::kEyes: {
 				const auto* glow = a_bLetGo ? nullptr : ColourFor(a_colours, Material::Slot::kEyesGlow);
 				const auto* mult = a_bLetGo ? nullptr : NumberFor(a_numbers, Material::Slot::kEyesGlowMult);
@@ -205,9 +230,10 @@ namespace Apply
 		                  a_slot == Slot::kBrowsTint ? MaterialTarget::Kind::kBrows :
 		                  a_slot == Slot::kBeardTint ? MaterialTarget::Kind::kBeard :
 		                  a_slot == Slot::kEyesGlow  ? MaterialTarget::Kind::kEyes :
+		                  a_slot >= Slot::kTotal     ? MaterialTarget::Kind::kPart :
 		                                               MaterialTarget::Kind::kNone;
 		for (const auto& target : data.targets) {
-			if (target.kind == kind) {
+			if (target.kind == kind && (kind != MaterialTarget::Kind::kPart || target.slot == static_cast<std::uint32_t>(a_slot))) {
 				return kind == MaterialTarget::Kind::kEyes ? target.emissive : target.tint;
 			}
 		}

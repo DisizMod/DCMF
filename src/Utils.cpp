@@ -611,6 +611,13 @@ namespace Utils
 		return selectedRef->get();
 	}
 
+	// The console's selection let go, as clicking empty space in it does
+	void ClearConsoleRefr()
+	{
+		static REL::Relocation<RE::ObjectRefHandle*> selectedRef{ RELOCATION_ID(519394, AE_CHECK(SKSE::RUNTIME_SSE_1_6_1130, 405935, 504099)) };
+		*selectedRef = RE::ObjectRefHandle{};
+	}
+
 	bool DoesUserConfigExist(std::string_view a_path)
 	{
 		std::filesystem::path jsonPath(a_path);

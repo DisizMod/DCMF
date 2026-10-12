@@ -290,6 +290,42 @@ namespace Apply
 			Add(Kind::kFaceMorph, std::move(entry));
 		}
 
+		// Head parts of a type no slot names: a channel per type, named by its number, shown with RaceMenu's slider name;
+		// Misc left out, the engine's catch-all, and Face, the head mesh the face's morphs and sculpt are made for
+		std::vector<std::uint32_t> types;
+		for (const auto& part : a_catalogue.headParts) {
+			const auto type = static_cast<std::uint32_t>(part.type);
+			const bool bSlotted = std::ranges::any_of(HeadPart::Slots(), [&](const HeadPart::Slot& a_slot) { return a_slot.type == part.type; });
+			if (!part.bExtraPart && !bSlotted && part.type != RE::BGSHeadPart::HeadPartType::kMisc && part.type != RE::BGSHeadPart::HeadPartType::kFace && std::ranges::find(types, type) == types.end()) {
+				types.push_back(type);
+			}
+		}
+		std::ranges::sort(types);
+		for (const auto type : types) {
+			const auto name = HeadPart::CustomName(type);
+			if (Find(Kind::kHeadPart, name).IsValid()) {
+				continue;
+			}
+			const auto display = HeadPart::CustomDisplay(type, a_catalogue);
+			Entry entry;
+			entry.name = name;
+			entry.display = display;
+			entry.group = display;
+			entry.type = ValueType::kReference;
+			entry.bRebuilds = true;
+			entry.bScanned = true;
+			Add(Kind::kHeadPart, std::move(entry));
+
+			// Its own tint, for a part made to take the hair colour
+			Entry tint;
+			tint.name = name + ".tint";
+			tint.display = tint.name;
+			tint.group = display;
+			tint.type = ValueType::kColour;
+			tint.bScanned = true;
+			Add(Kind::kMaterial, std::move(tint));
+		}
+
 		// TODO: overlays and skins, once their appliers exist
 	}
 

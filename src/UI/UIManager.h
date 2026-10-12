@@ -88,7 +88,7 @@ namespace UI
 		void UpdateStyle();
 		float _prevScale = 1.f;
 
-		RE::TESObjectREFR* _refrToEvaluate = nullptr;
+		RE::ObjectRefHandle _refrToEvaluate;  // by handle: an actor unloaded or a game loaded leaves none, never a dangling one
 		RE::TESObjectREFR* _consoleRefr = nullptr;
 		uint8_t _menusConsumingInput = 0;
 		uint32_t _lastKeyPressed = 0;

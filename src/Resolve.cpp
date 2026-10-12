@@ -6,6 +6,7 @@
 #include "RegisteredMods.h"
 #include "SkinSets.h"
 #include "apply/Entries.h"
+#include "apply/HeadPart.h"
 #include "scan/Scan.h"
 
 #include <mutex>
@@ -596,9 +597,11 @@ namespace Resolve
 			std::vector<std::pair<const Channels::IChannelComponent*, float>> entries;
 			float total = 0.f;
 			std::optional<std::vector<Skins::Listed>> skins;
+			auto* actor = a_context.refr ? a_context.refr->As<RE::Actor>() : nullptr;
 			const auto drawable = [&](const Channels::IChannelComponent* a_value) {
+				// A head part not made for the actor left out, as the setting has race and sex followed
 				if (const auto* part = dynamic_cast<const Channels::HeadPartChannelComponent*>(a_value)) {
-					return part->form.GetValue() != nullptr;
+					return part->form.GetValue() != nullptr && Apply::HeadPart::Fits(part->form.GetValue(), actor);
 				}
 				const auto* reference = dynamic_cast<const Channels::ReferenceChannelComponent*>(a_value);
 				if (!reference) {

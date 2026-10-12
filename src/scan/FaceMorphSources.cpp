@@ -266,8 +266,66 @@ namespace Scan
 		};
 	}
 
+	namespace
+	{
+		// RaceMenu's head part sliders, by the races.ini of each plugin with head parts; read by path, so one in an archive
+		// is found too
+		class RaceMenuHeadPartSliders : public ISource
+		{
+		public:
+			std::string_view GetName() const override { return "RaceMenu head part sliders"sv; }
+			Target GetTarget() const override { return Target::kHeadParts; }
+
+			void Run(Context& a_context) override
+			{
+				std::vector<std::string> plugins;
+				for (const auto& part : a_context.records.headParts) {
+					if (!part.bExtraPart && std::ranges::find(plugins, part.plugin) == plugins.end()) {
+						plugins.push_back(part.plugin);
+					}
+				}
+				a_context.progress.total = static_cast<uint32_t>(plugins.size());
+
+				const auto text = [](const std::vector<std::byte>& a_bytes) { return std::string(reinterpret_cast<const char*>(a_bytes.data()), a_bytes.size()); };
+				for (const auto& plugin : plugins) {
+					const auto folder = std::format("{}/{}", kFaceGenMorphs, plugin);
+					const auto races = text(Files::Read(folder + "/races.ini"));
+					std::vector<std::string> sliderFiles;
+					for (const auto line : Lines(races)) {
+						const auto equals = line.find('=');
+						if (equals == std::string_view::npos) {
+							continue;
+						}
+						const auto file = Files::Normalize(Trim(line.substr(equals + 1)));
+						if (!file.empty() && std::ranges::find(sliderFiles, file) == sliderFiles.end()) {
+							sliderFiles.push_back(file);
+						}
+					}
+					for (const auto& file : sliderFiles) {
+						const auto origin = std::format("{}/{}", folder, file);
+						const auto sliders = text(Files::Read(origin));
+						for (const auto line : Lines(sliders)) {
+							const auto equals = line.find('=');
+							if (equals == std::string_view::npos) {
+								continue;
+							}
+							const auto fields = Split(line.substr(equals + 1), ',');
+							std::uint32_t type = 0;
+							if (fields.size() < 3 || !EqualNoCase(fields[1], "HeadPart") || std::from_chars(fields[2].data(), fields[2].data() + fields[2].size(), type).ec != std::errc{}) {
+								continue;
+							}
+							a_context.out.headPartSliders.push_back({ std::string(Trim(line.substr(0, equals))), type, origin });
+						}
+					}
+					++a_context.progress.done;
+				}
+			}
+		};
+	}
+
 	void AddFaceMorphSources(Scanner& a_scanner)
 	{
+		a_scanner.AddSource(std::make_unique<RaceMenuHeadPartSliders>());
 		a_scanner.AddSource(std::make_unique<HeadPartTris>());
 		a_scanner.AddSource(std::make_unique<RaceMenuExtensions>());
 		a_scanner.AddSource(std::make_unique<RaceMenuSliders>());

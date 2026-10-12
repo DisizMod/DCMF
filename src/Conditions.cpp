@@ -2547,6 +2547,37 @@ namespace Conditions
 		};
 	}
 
+	void SetDrivenActorPicker(FormConditionComponent* a_component)
+	{
+		// The plugins' groups as any form picker has them, the actors DCMF drives now on top
+		a_component->form.pickOverride = [](RE::FormID a_current, std::uint64_t& a_picked) {
+			static const std::vector<RE::FormType> types{ RE::FormType::ActorCharacter };
+			constexpr std::uint64_t kDriven = UINT64_MAX;
+			return UI::UICommon::AsyncPicker("DrivenActor", [] {
+				auto groups = Components::FormPickerGroups(types, nullptr);
+				groups.insert(groups.begin(), UI::UICommon::AsyncPickerGroup{ "Driven by DCMF", kDriven, {} });
+				return groups;
+			}, [](std::uint64_t a_group) {
+				if (a_group != kDriven) {
+					return Components::FormPickerGroupItems(types, nullptr, a_group);
+				}
+				std::vector<UI::UICommon::PickerItem> items;
+				ActorState::ForEach([&](ActorState::State& a_state) {
+					const auto refr = a_state.handle.get();
+					if (!refr || !refr->As<RE::Actor>()) {
+						return;
+					}
+					const auto* file = refr->GetFile(0);
+					const auto formID = refr->GetFormID();
+					const auto localID = !file || (formID >> 24) == 0xFF ? formID : file->IsLight() ? (formID & 0xFFF) : (formID & 0xFFFFFF);
+					items.push_back({ std::format("{} ({:X})", refr->GetName(), localID), {}, formID });
+				});
+				std::ranges::sort(items, {}, &UI::UICommon::PickerItem::label);
+				return items;
+			}, a_current, a_picked);
+		};
+	}
+
 	void SetWornNamePicker(TextConditionComponent* a_component)
 	{
 		// The names of what the reference wears, as its inventory shows them and as their forms have them; any name typed stands

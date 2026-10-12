@@ -484,6 +484,7 @@ namespace Apply
 					}
 				}
 				std::ranges::sort(shape.morphs);
+				std::tie(shape.normalOffset, shape.tangentOffset) = FrameOffsets(shape);
 
 				a_data.shapes.push_back(std::move(shape));
 				return RE::BSVisit::BSVisitControl::kContinue;
@@ -516,6 +517,151 @@ namespace Apply
 			return { desc.GetAttributeOffset(A::VA_NORMAL), desc.HasFlag(F::VF_TANGENT) ? desc.GetAttributeOffset(A::VA_BINORMAL) : 0u };
 		}
 
+		// The shape's welded points, the triangles round each and the base's normal at each, from its partition's triangles
+		std::shared_ptr<const BodyMorphTopology> BuildTopology(const BodyMorphShape& a_shape)
+		{
+			auto topology = std::make_shared<BodyMorphTopology>();
+			auto& t = *topology;
+			const auto count = a_shape.vertexCount;
+			std::vector<RE::NiPoint3> positions(count);
+			for (std::uint32_t v = 0; v < count; ++v) {
+				ReadPosition(a_shape.base->data() + v * a_shape.stride, a_shape.bHalves, positions[v].x, positions[v].y, positions[v].z);
+			}
+
+			// A vertex split along a UV seam is one point, so both sides turn alike and no line shows
+			struct Hash
+			{
+				std::size_t operator()(const RE::NiPoint3& a_point) const
+				{
+					const auto bits = [](float a_value) { return std::bit_cast<std::uint32_t>(a_value); };
+					return (static_cast<std::size_t>(bits(a_point.x)) * 73856093u) ^ (static_cast<std::size_t>(bits(a_point.y)) * 19349663u) ^ (static_cast<std::size_t>(bits(a_point.z)) * 83492791u);
+				}
+			};
+			std::unordered_map<RE::NiPoint3, std::uint32_t, Hash> points;
+			points.reserve(count);
+			t.group.resize(count);
+			for (std::uint32_t v = 0; v < count; ++v) {
+				t.group[v] = points.try_emplace(positions[v], static_cast<std::uint32_t>(points.size())).first->second;
+			}
+			const auto pointCount = static_cast<std::uint32_t>(points.size());
+			const auto fill = [&](std::vector<std::uint32_t>& a_first, std::vector<std::uint32_t>& a_out, const auto& a_each) {
+				a_first.assign(pointCount + 1, 0);
+				a_each([&](std::uint32_t a_point, std::uint32_t) { ++a_first[a_point + 1]; });
+				for (std::uint32_t p = 0; p < pointCount; ++p) {
+					a_first[p + 1] += a_first[p];
+				}
+				a_out.resize(a_first[pointCount]);
+				auto cursor = a_first;
+				a_each([&](std::uint32_t a_point, std::uint32_t a_value) { a_out[cursor[a_point]++] = a_value; });
+			};
+			fill(t.memberFirst, t.members, [&](const auto& a_add) {
+				for (std::uint32_t v = 0; v < count; ++v) {
+					a_add(t.group[v], v);
+				}
+			});
+
+			if (auto* partition = Active(a_shape)) {
+				for (std::uint32_t i = 0; i < partition->numPartitions; ++i) {
+					const auto& part = partition->partitions[i];
+					for (std::uint32_t tri = 0; part.triList && tri < part.triangles; ++tri) {
+						const auto a = part.triList[tri * 3], b = part.triList[tri * 3 + 1], c = part.triList[tri * 3 + 2];
+						if (a < count && b < count && c < count) {
+							t.triangles.insert(t.triangles.end(), { a, b, c });
+						}
+					}
+				}
+			}
+			const auto triangleCount = static_cast<std::uint32_t>(t.triangles.size() / 3);
+			// Each point's triangles, a triangle once though two of its corners weld
+			const auto eachCorner = [&](const auto& a_add) {
+				for (std::uint32_t tri = 0; tri < triangleCount; ++tri) {
+					const auto a = t.group[t.triangles[tri * 3]], b = t.group[t.triangles[tri * 3 + 1]], c = t.group[t.triangles[tri * 3 + 2]];
+					a_add(a, tri);
+					if (b != a) {
+						a_add(b, tri);
+					}
+					if (c != a && c != b) {
+						a_add(c, tri);
+					}
+				}
+			};
+			fill(t.triFirst, t.tris, eachCorner);
+
+			t.baseNormal.assign(pointCount, RE::NiPoint3{});
+			eachCorner([&](std::uint32_t a_point, std::uint32_t a_tri) {
+				const auto& pa = positions[t.triangles[a_tri * 3]];
+				t.baseNormal[a_point] += (positions[t.triangles[a_tri * 3 + 1]] - pa).Cross(positions[t.triangles[a_tri * 3 + 2]] - pa);
+			});
+			for (auto& normal : t.baseNormal) {
+				if (const float length = normal.Length(); length > 0.f) {
+					normal /= length;
+				}
+			}
+			return topology;
+		}
+
+		// The surface's turn where the morphs moved it: every point on a triangle a moved vertex is on gets the rotation from
+		// the base's normal to the morphed one, its vertices' normal, tangent and bitangent turned by it from the base's
+		void TurnNormals(const BodyMorphShape& a_shape, std::vector<std::uint8_t>& a_work, std::vector<std::uint8_t>& a_moved)
+		{
+			const auto& t = *a_shape.topology;
+			std::vector<std::uint8_t> marked(t.baseNormal.size(), 0);
+			std::vector<std::uint32_t> points;
+			for (std::uint32_t v = 0; v < a_shape.vertexCount; ++v) {
+				if (!(a_moved[v] & 1)) {
+					continue;
+				}
+				const auto point = t.group[v];
+				for (auto i = t.triFirst[point]; i < t.triFirst[point + 1]; ++i) {
+					const auto tri = t.tris[i];
+					for (std::uint32_t corner = 0; corner < 3; ++corner) {
+						const auto other = t.group[t.triangles[tri * 3 + corner]];
+						if (!marked[other]) {
+							marked[other] = 1;
+							points.push_back(other);
+						}
+					}
+				}
+			}
+
+			const auto position = [&](std::uint32_t a_vertex) {
+				RE::NiPoint3 out;
+				ReadPosition(a_work.data() + a_vertex * a_shape.stride, a_shape.bHalves, out.x, out.y, out.z);
+				return out;
+			};
+			for (const auto point : points) {
+				RE::NiPoint3 normal;
+				for (auto i = t.triFirst[point]; i < t.triFirst[point + 1]; ++i) {
+					const auto tri = t.tris[i];
+					const auto pa = position(t.triangles[tri * 3]);
+					normal += (position(t.triangles[tri * 3 + 1]) - pa).Cross(position(t.triangles[tri * 3 + 2]) - pa);
+				}
+				const float length = normal.Length();
+				if (length <= 0.f) {
+					continue;
+				}
+				normal /= length;
+				const auto& from = t.baseNormal[point];
+				const float dot = from.Dot(normal);
+				// Unturned, or folded back on itself with no turn to trust
+				if (dot > 0.99999f || dot < -0.999f) {
+					continue;
+				}
+				const auto axis = from.Cross(normal);
+				float qx = axis.x, qy = axis.y, qz = axis.z, qw = 1.f + dot;
+				const float norm = std::sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+				qx /= norm;
+				qy /= norm;
+				qz /= norm;
+				qw /= norm;
+				for (auto i = t.memberFirst[point]; i < t.memberFirst[point + 1]; ++i) {
+					const auto v = t.members[i];
+					TurnFrame(a_work.data() + v * a_shape.stride, a_shape.base->data() + v * a_shape.stride, a_shape.bHalves, a_shape.normalOffset, a_shape.tangentOffset, qx, qy, qz, qw);
+					a_moved[v] |= 2;
+				}
+			}
+		}
+
 		// Sums the held weights into the next working copy and queues it; an empty set puts the base back
 		void WriteShape(BodyMorphShape& a_shape, const std::vector<NumberSample>& a_weights)
 		{
@@ -524,12 +670,25 @@ namespace Apply
 			auto& moved = a_shape.moved[slot];
 			a_shape.next ^= 1;
 
-			// Every vertex moved in this copy goes back to base first, then each morph adds its share
+			// Every vertex moved or turned in this copy goes back to base first, then each morph adds its share
+			const std::uint32_t positionBytes = a_shape.bHalves ? 6 : 12;
 			for (std::uint32_t v = 0; v < a_shape.vertexCount; ++v) {
-				if (moved[v]) {
-					std::memcpy(work.data() + v * a_shape.stride, a_shape.base->data() + v * a_shape.stride, a_shape.bHalves ? 6 : 12);
-					moved[v] = 0;
+				if (!moved[v]) {
+					continue;
 				}
+				auto* to = work.data() + v * a_shape.stride;
+				const auto* from = a_shape.base->data() + v * a_shape.stride;
+				if (moved[v] & 1) {
+					std::memcpy(to, from, positionBytes);
+				}
+				if (moved[v] & 2) {
+					std::memcpy(to + a_shape.normalOffset, from + a_shape.normalOffset, 4);
+					if (a_shape.tangentOffset) {
+						std::memcpy(to + a_shape.tangentOffset, from + a_shape.tangentOffset, 4);
+						std::memcpy(to + positionBytes, from + positionBytes, a_shape.bHalves ? 2 : 4);
+					}
+				}
+				moved[v] = 0;
 			}
 
 			const auto& morphs = (*a_shape.tri)[a_shape.shape].morphs;
@@ -551,9 +710,17 @@ namespace Apply
 					auto* at = work.data() + delta.index * a_shape.stride;
 					float x, y, z;
 					ReadPosition(at, a_shape.bHalves, x, y, z);
-					moved[delta.index] = 1;
+					moved[delta.index] |= 1;
 					WritePosition(at, a_shape.bHalves, x + delta.x * weight->value, y + delta.y * weight->value, z + delta.z * weight->value);
 				}
+			}
+
+			// The lighting follows the shape: the normals turned where the morphs moved it
+			if (a_shape.normalOffset) {
+				if (!a_shape.topology) {
+					a_shape.topology = BuildTopology(a_shape);
+				}
+				TurnNormals(a_shape, work, moved);
 			}
 
 			std::scoped_lock lock(g_pendingLock);

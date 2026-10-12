@@ -84,6 +84,18 @@ namespace Apply
 	};
 
 	// One geometry a body morph writes: where its vertices are, what they were, and the TRI shape that moves them
+	// A shape's vertices welded where a UV seam splits them, the triangles round each, and the base's normal at each
+	struct BodyMorphTopology
+	{
+		std::vector<std::uint32_t> group;        // by vertex, its welded point
+		std::vector<std::uint32_t> memberFirst;  // by point, into members; one past the last point closes it
+		std::vector<std::uint32_t> members;
+		std::vector<std::uint32_t> triangles;    // three vertices each
+		std::vector<std::uint32_t> triFirst;     // by point, into tris
+		std::vector<std::uint32_t> tris;         // into triangles, by triangle
+		std::vector<RE::NiPoint3> baseNormal;    // by point, unit
+	};
+
 	struct BodyMorphShape
 	{
 		RE::NiPointer<RE::BSGeometry> geometry;
@@ -98,8 +110,12 @@ namespace Apply
 
 		// Two working copies: the one the render thread uploads is left alone while the next is summed into the other
 		std::shared_ptr<std::vector<std::uint8_t>> work[2];
-		std::vector<std::uint8_t> moved[2];  // per copy, the vertices away from base
+		std::vector<std::uint8_t> moved[2];  // per copy, by vertex: 1 its position away from base, 2 its frame turned
 		int next = 0;
+
+		std::uint32_t normalOffset = 0;   // bytes into a vertex; 0, the shape has no normals to turn
+		std::uint32_t tangentOffset = 0;  // bytes into a vertex; 0, none
+		std::shared_ptr<const BodyMorphTopology> topology;  // built at the first write that turns normals
 
 		// Channel index to morph in the TRI shape, for the morphs this shape has
 		std::vector<std::pair<std::uint32_t, std::uint32_t>> morphs;
@@ -188,6 +204,14 @@ namespace Apply
 		float wanderTargetPitch = 0.f;
 	};
 
+	// A head part slot the player's save says DCMF held: its type, the player's own part, and ours
+	struct KeptPart
+	{
+		std::uint32_t type = 0;
+		RE::FormID original = 0;
+		RE::FormID applied = 0;
+	};
+
 	// A head part slot swapped: the part the actor had, and the one put there
 	struct HeadPartData
 	{
@@ -197,8 +221,12 @@ namespace Apply
 			RE::FormID original = 0;
 			RE::FormID applied = 0;
 		};
-		std::array<Held, 8> held{};
-		bool bRefused = false;  // said once: not the player
+		std::unordered_map<std::uint32_t, Held> held;  // by the head part table's index
+		std::unordered_set<RE::FormID> refused;        // parts sent that are not made for the actor, said once each
+		std::uint32_t keptGeneration = 0;  // the load whose kept slots the player's were taken from
+		std::vector<KeptPart> unresolved;  // kept slots of a type the table has no row for yet, before the scan adds it
+		RE::NiPointer<RE::NiSourceTexture> faceTint;  // an NPC's baked face tint, put back on the head its parts rebuilt
+		bool bNoFaceTint = false;                     // said once: its baked tint would not load
 	};
 
 	// One shape whose material is tinted or glows, with what it had
@@ -212,11 +240,13 @@ namespace Apply
 			kBeard,
 			kEyes,
 			kSkin,  // body, hands and feet
-			kFace
+			kFace,
+			kPart  // a head part of a type no slot names, by its own tint row
 		};
 
 		RE::NiPointer<RE::BSGeometry> geometry;
 		Kind kind = Kind::kNone;
+		std::uint32_t slot = 0;  // a part's tint row in the material table
 		RE::NiColor tint;
 		RE::NiColor emissive;
 		float emissiveMult = 1.f;
@@ -293,6 +323,7 @@ namespace Apply
 	// Weight and alpha: the actor's own values, kept to be put back
 	struct ActorPropertyData
 	{
+		std::uint32_t keptGeneration = 0;  // the load whose kept weight the player's was taken from
 		bool bWeightHeld = false;
 		float originalWeight = 0.f;
 		float appliedWeight = 0.f;

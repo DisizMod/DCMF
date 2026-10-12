@@ -111,6 +111,10 @@ namespace Components
 
 				RE::FormID localFormID = _form->formID & ~fileIndex;
 				_formIdString = std::format("{:X}", localFormID);
+			} else {
+				// No form: the fields empty too, not showing the last one as if it were set
+				_pluginNameString.clear();
+				_formIdString.clear();
 			}
 		}
 

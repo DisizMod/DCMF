@@ -377,12 +377,12 @@ namespace UI
 			return _consoleRefr;
 		}
 
-		return _refrToEvaluate;
+		return _refrToEvaluate.get().get();
 	}
 
 	void UIManager::SetRefrToEvaluate(RE::TESObjectREFR* a_refr)
 	{
-		_refrToEvaluate = a_refr;
+		_refrToEvaluate = a_refr ? a_refr->GetHandle() : RE::ObjectRefHandle{};
 	}
 
 	bool UIManager::ShouldConsumeInput() const

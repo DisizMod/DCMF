@@ -436,8 +436,8 @@ namespace Channels
 	{
 		const auto entry = Apply::Entries::GetSingleton().Get(a_id);
 		return [a_id, entry]() -> std::unique_ptr<IChannelComponent> {
-			if (a_id.GetKind() == Apply::Kind::kHeadPart && a_id.GetIndex() < Apply::HeadPart::Slots().size()) {
-				return std::make_unique<HeadPartChannelComponent>("Value"sv, "The part, picked from every scanned one of the slot's type."sv, Apply::HeadPart::Slots()[a_id.GetIndex()].type);
+			if (const auto type = a_id.GetKind() == Apply::Kind::kHeadPart ? Apply::HeadPart::TypeOf(a_id.GetIndex()) : std::nullopt) {
+				return std::make_unique<HeadPartChannelComponent>("Value"sv, "The part, picked from every scanned one of the slot's type."sv, *type);
 			}
 			auto value = std::make_unique<ReferenceChannelComponent>("Value"sv, "What the entry is, typed or picked."sv, ItemsFor(a_id, entry));
 			value->warningOf = SkipWarning(a_id, entry);
@@ -476,8 +476,8 @@ namespace Channels
 			break;
 		case Apply::ValueType::kReference:
 			// A head part slot picks its part from pictures, an overlay slot from its pool, the skin from every set; anything else is typed
-			if (a_id.GetKind() == Apply::Kind::kHeadPart && a_id.GetIndex() < Apply::HeadPart::Slots().size()) {
-				channel = std::make_unique<HeadPartChannel>(Apply::HeadPart::Slots()[a_id.GetIndex()].type);
+			if (const auto type = a_id.GetKind() == Apply::Kind::kHeadPart ? Apply::HeadPart::TypeOf(a_id.GetIndex()) : std::nullopt) {
+				channel = std::make_unique<HeadPartChannel>(*type);
 			} else {
 				auto reference = std::make_unique<ReferenceChannel>(ItemsFor(a_id, entry));
 				reference->value->warningOf = OverlayWarning(a_id, entry);

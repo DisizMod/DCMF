@@ -8,6 +8,7 @@
 #include "ClipPlayer.h"
 #include "Resolve.h"
 #include "Scheduler.h"
+#include "Settings.h"
 #include "UI/UIManager.h"
 #include "apply/Entries.h"
 #include "scan/Scan.h"
@@ -1612,6 +1613,20 @@ void RegisteredMod::LoadAll()
 	Apply::Entries::GetSingleton().Sync();
 
 	std::error_code ec;
+	// The user's own empty mod, made where there is none, so their modifiers have a home DCMF's files never overwrite
+	if (Settings::bCreateCustomMod) {
+		const auto folder = std::filesystem::path(kModsFolder) / "DCMF Custom";
+		if (!std::filesystem::exists(folder / "config.json", ec)) {
+			std::filesystem::create_directories(folder, ec);
+			if (std::ofstream file(folder / "config.json", std::ios::binary); file) {
+				file << std::format(R"({{"dcmfVersion": "{}", "name": "Custom", "author": "", "description": "Your own modifiers and clips, kept apart from any mod DCMF updates.", "modifiers": [], "clips": []}})", Migrations::CurrentVersionText());
+				logger::info("storage: the empty Custom mod made in {}", folder.string());
+			} else {
+				logger::error("storage: the Custom mod could not be written to {}", folder.string());
+			}
+		}
+	}
+
 	std::size_t loaded = 0;
 	for (std::filesystem::directory_iterator it(std::filesystem::path(kModsFolder), ec), end; !ec && it != end; it.increment(ec)) {
 		if (!it->is_directory(ec)) {

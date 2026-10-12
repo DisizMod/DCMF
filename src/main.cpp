@@ -5,6 +5,7 @@
 #include "apply/Applier.h"
 #include "apply/Cbpc.h"
 #include "apply/DynamicData.h"
+#include "apply/Originals.h"
 #include "mfgfix/MfgFix.h"
 #include "ClipPlayer.h"
 #include "Conditions.h"
@@ -82,6 +83,8 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 	if (!messaging->RegisterListener("SKSE", MessageHandler)) {
 		return false;
 	}
+
+	Apply::Originals::Install();
 
 	Settings::Initialize();
 	Settings::ReadSettings();

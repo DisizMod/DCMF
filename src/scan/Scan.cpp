@@ -308,6 +308,7 @@ namespace Scan
 		void Merge(Catalogue& a_to, const Catalogue& a_from)
 		{
 			Append(a_to.headParts, a_from.headParts);
+			Append(a_to.headPartSliders, a_from.headPartSliders);
 			Append(a_to.armorAddons, a_from.armorAddons);
 			Append(a_to.bodyPresets, a_from.bodyPresets);
 			Append(a_to.faceSliders, a_from.faceSliders);

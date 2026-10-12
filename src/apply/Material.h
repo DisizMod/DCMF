@@ -27,7 +27,8 @@ namespace Apply
 			kTotal
 		};
 
-		// Main thread: the actor's own colour for a colour slot, what it has with nothing of ours on it; none without 3D
+		// Main thread: the actor's own colour for a colour slot, a part's tint row past the slots included, what it has with
+		// nothing of ours on it; none without 3D
 		[[nodiscard]] static std::optional<RE::NiColor> OwnColour(RE::Actor* a_actor, Slot a_slot);
 	};
 }

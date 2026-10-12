@@ -1,6 +1,7 @@
 #include "ActorProperty.h"
 
 #include "ActorState.h"
+#include "Originals.h"
 
 namespace Apply
 {
@@ -21,6 +22,19 @@ namespace Apply
 				const auto it = std::ranges::find(samples, static_cast<std::uint32_t>(a_slot), &NumberSample::index);
 				return it != samples.end() ? &*it : nullptr;
 			};
+
+			// The player's weight the save kept, once per load, where the record still has ours
+			if (actor->IsPlayerRef()) {
+				if (const auto generation = Originals::Generation(); generation != a_data.keptGeneration) {
+					a_data.keptGeneration = generation;
+					const auto kept = Originals::Get().weight;
+					a_data.bWeightHeld = kept && base->weight == kept->applied;
+					if (a_data.bWeightHeld) {
+						a_data.originalWeight = kept->original;
+						a_data.appliedWeight = kept->applied;
+					}
+				}
+			}
 
 			// Weight: the base's own value, then a reset of the 3D to take it; never on a dead or unloaded actor
 			if (const auto* weight = bRetired ? nullptr : find(Slot::kWeight); weight && actor->Is3DLoaded() && !actor->IsDead()) {

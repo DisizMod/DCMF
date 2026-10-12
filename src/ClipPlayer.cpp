@@ -1011,7 +1011,7 @@ namespace ClipPlayer
 			}
 			return std::nullopt;
 		}
-		if (a_id.GetKind() != Apply::Kind::kMaterial || a_id.GetIndex() >= static_cast<std::uint32_t>(Apply::Material::Slot::kTotal)) {
+		if (a_id.GetKind() != Apply::Kind::kMaterial) {
 			return std::nullopt;
 		}
 		return Apply::Material::OwnColour(a_refr ? a_refr->As<RE::Actor>() : nullptr, static_cast<Apply::Material::Slot>(a_id.GetIndex()));

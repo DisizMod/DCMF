@@ -71,6 +71,14 @@ namespace Scan
 		std::vector<Provenance> foundBy;
 	};
 
+	// A RaceMenu slider cycling the head parts of one type, from a plugin's facegenmorphs sliders
+	struct HeadPartSlider
+	{
+		std::string name;
+		std::uint32_t type = 0;
+		std::string origin;
+	};
+
 	struct ArmorAddon
 	{
 		RE::FormID formID = 0;
@@ -218,6 +226,7 @@ namespace Scan
 	struct Catalogue
 	{
 		std::vector<HeadPart> headParts;
+		std::vector<HeadPartSlider> headPartSliders;  // in load order: the first for a type names it
 		std::vector<ArmorAddon> armorAddons;
 		std::vector<FaceMorphSet> faceMorphs;
 		std::vector<Morph> faceSliders;  // RaceMenu's slider files, folded into faceMorphs when linked
