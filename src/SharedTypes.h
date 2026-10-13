@@ -237,7 +237,12 @@ namespace Components
 						_formIdString = std::format("{:X}", formID);
 
 						auto form = Utils::LookupForm<T>(formID, _pluginNameString);
-						SetValue(form);
+						// Not found, a plugin missing: the fields kept as read, so a save writes them back
+						if (form) {
+							SetValue(form);
+						} else {
+							_form = nullptr;
+						}
 					}
 				}
 			}
@@ -254,7 +259,11 @@ namespace Components
 					_formIdString = std::format("{:X}", formID);
 
 					auto form = Utils::LookupForm<T>(formID, _pluginNameString);
-					SetValue(form);
+					if (form) {
+						SetValue(form);
+					} else {
+						_form = nullptr;
+					}
 				}
 			}
 		}

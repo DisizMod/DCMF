@@ -599,9 +599,18 @@ namespace Resolve
 			std::optional<std::vector<Skins::Listed>> skins;
 			auto* actor = a_context.refr ? a_context.refr->As<RE::Actor>() : nullptr;
 			const auto drawable = [&](const Channels::IChannelComponent* a_value) {
+				// Nothing picked is drawn by its weight and sets nothing; what the game does not have never is
+				switch (Channels::NamedOf(a_value)) {
+				case Channels::Named::kNothing:
+					return true;
+				case Channels::Named::kNotFound:
+					return false;
+				default:
+					break;
+				}
 				// A head part not made for the actor left out, as the setting has race and sex followed
 				if (const auto* part = dynamic_cast<const Channels::HeadPartChannelComponent*>(a_value)) {
-					return part->form.GetValue() != nullptr && Apply::HeadPart::Fits(part->form.GetValue(), actor);
+					return Apply::HeadPart::Fits(part->form.GetValue(), actor);
 				}
 				const auto* reference = dynamic_cast<const Channels::ReferenceChannelComponent*>(a_value);
 				if (!reference) {
@@ -671,7 +680,7 @@ namespace Resolve
 	{
 		if (const auto picked = RandomPick(a_channel, a_context)) {
 			const auto* reference = dynamic_cast<const Channels::ReferenceChannelComponent*>(*picked);
-			if (!reference && a_outDrewNothing) {
+			if ((!reference || reference->value.empty()) && a_outDrewNothing) {
 				*a_outDrewNothing = true;
 			}
 			return reference ? reference->value : std::string{};

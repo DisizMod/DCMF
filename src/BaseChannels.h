@@ -203,6 +203,16 @@ namespace Channels
 		bool bDisabled = false;
 	};
 
+	// What an entry's value names: nothing picked, which a draw lands on by its weight and sets nothing; something the game
+	// has; or something it does not, a plugin missing or a preset not installed, which a draw never lands on
+	enum class Named : std::uint8_t
+	{
+		kNothing,
+		kFound,
+		kNotFound
+	};
+	[[nodiscard]] Named NamedOf(const IChannelComponent* a_value);
+
 	// Entries drawn as an overlay slot's items are: a node each, toggled, named, its weight and chance on the right;
 	// open, the channel's own value field or the pool, and the weight with the delete button
 	class PickList

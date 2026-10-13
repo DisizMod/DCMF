@@ -155,13 +155,37 @@ namespace Channels
 		return bEdited;
 	}
 
+	Named NamedOf(const IChannelComponent* a_value)
+	{
+		// A head part: its form, or the plugin and id it was written with when the game has none of that
+		if (const auto* part = dynamic_cast<const HeadPartChannelComponent*>(a_value)) {
+			if (part->form.GetValue()) {
+				return Named::kFound;
+			}
+			rapidjson::Document document;
+			const auto fields = part->form.Serialize(document.GetAllocator());
+			const auto filled = [&](const char* a_key) {
+				const auto it = fields.FindMember(a_key);
+				return it != fields.MemberEnd() && it->value.IsString() && it->value.GetStringLength() > 0;
+			};
+			return filled("pluginName") || filled("formID") ? Named::kNotFound : Named::kNothing;
+		}
+		// A name: one the channel says it cannot use, a preset not installed, an overlay not in the pool, is not found
+		if (const auto* reference = dynamic_cast<const ReferenceChannelComponent*>(a_value)) {
+			if (reference->value.empty()) {
+				return Named::kNothing;
+			}
+			return reference->warningOf && !reference->warningOf(reference->value).empty() ? Named::kNotFound : Named::kFound;
+		}
+		return Named::kFound;
+	}
+
 	namespace
 	{
-		// An entry the draw skips: its value one the channel says it cannot use
+		// An entry the draw skips: its value one the game does not have
 		bool Skipped(const PickEntry& a_entry)
 		{
-			const auto* reference = dynamic_cast<const ReferenceChannelComponent*>(a_entry.value.get());
-			return reference && reference->warningOf && !reference->value.empty() && !reference->warningOf(reference->value).empty();
+			return NamedOf(a_entry.value.get()) == Named::kNotFound;
 		}
 	}
 
@@ -240,9 +264,13 @@ namespace Channels
 				if (bPool) {
 					UI::UICommon::TextUnformattedColored(pool ? UI::UICommon::CONDITION_PRESET_COLOR : UI::UICommon::INVALID_CONDITION_COLOR, entry->pool.data());
 				} else {
+					// Not found in red, its name kept where it has one; nothing as plain text, an entry like any other
 					const std::string name = entry->value ? entry->value->GetArgument() : std::string{};
-					if (name.empty() || name == "(none)"sv) {
-						UI::UICommon::TextUnformattedColored(UI::UICommon::INVALID_CONDITION_COLOR, "(nothing picked)");
+					const bool bUnnamed = name.empty() || name == "(none)"sv || name == "(Not found)"sv;
+					if (Skipped(*entry)) {
+						UI::UICommon::TextUnformattedColored(UI::UICommon::INVALID_CONDITION_COLOR, bUnnamed ? "(not found)" : std::format("{} (not found)", name).data());
+					} else if (bUnnamed) {
+						ImGui::TextUnformatted("(nothing)");
 					} else {
 						ImGui::TextUnformatted(name.data());
 					}

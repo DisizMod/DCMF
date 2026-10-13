@@ -271,9 +271,10 @@ namespace Apply
 					base->SetSkinFromTint(&result, &tone, true);
 					a_data.appliedBodyTint = base->bodyTintColor;
 				}
-				if (!SameColour(mask->color, wanted)) {
+				const bool bLayerChanges = !SameColour(mask->color, wanted);
+				a_data.appliedSkinTone = wanted;
+				if (bLayerChanges) {
 					mask->color = wanted;
-					a_data.appliedSkinTone = wanted;
 					return true;
 				}
 				return false;
@@ -437,8 +438,22 @@ namespace Apply
 			}
 
 			// The player's skin tone apart from the shapes: a layer the game paints from, not a material
-			// Her 3D to be rebuilt for it: nothing written on what is about to go, the next pass binds the new shapes
-			if (!bLate && actor && actor->IsPlayerRef() && SkinTone(a_data, bRetired ? nullptr : ColourFor(colours, Material::Slot::kSkinTone))) {
+			// Her 3D to be rebuilt for it: nothing written on what is about to go, the next pass binds the new shapes. Let go, the
+			// skin's materials, which the rebuild keeps, take the record's own body colour back at once: what they held when
+			// bound was ours
+			const auto ownBodyTint = a_data.ownBodyTint;
+			const auto* heldTone = bRetired ? nullptr : ColourFor(colours, Material::Slot::kSkinTone);
+			if (!bLate && actor && actor->IsPlayerRef() && SkinTone(a_data, heldTone)) {
+				if (!heldTone && ownBodyTint) {
+					const RE::NiColor own{ ownBodyTint->red / 255.f, ownBodyTint->green / 255.f, ownBodyTint->blue / 255.f };
+					for (auto& target : a_data.targets) {
+						auto* shader = target.kind == MaterialTarget::Kind::kSkin ? ShaderOf(target.geometry.get()) : nullptr;
+						if (shader && shader->material && shader->material->GetFeature() == RE::BSShaderMaterial::Feature::kFaceGenRGBTint) {
+							target.tint = own;
+							static_cast<RE::BSLightingShaderMaterialFacegenTint*>(shader->material)->tintColor = own;
+						}
+					}
+				}
 				bRepaint = true;
 				return;
 			}
