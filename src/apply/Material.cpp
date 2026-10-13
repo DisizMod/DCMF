@@ -229,7 +229,7 @@ namespace Apply
 
 		// The player's skin tone: ours on the tone layer while held, its own back once not, where nothing else changed it; true
 		// when the layer changed and the tint is to be painted again
-		bool SkinTone(MaterialData& a_data, const ColourSample* a_held)
+		bool SkinTone(MaterialData& a_data, const ColourSample* a_held, std::optional<RE::Color>& a_outSkinBack)
 		{
 			auto* mask = SkinToneMask();
 			if (!mask) {
@@ -248,6 +248,13 @@ namespace Apply
 					// What the save holds of the record's body colour is what the game made of our tone
 					if (auto* base = RE::PlayerCharacter::GetSingleton()->GetActorBase()) {
 						a_data.appliedBodyTint = base->bodyTintColor;
+					}
+				} else if (kept) {
+					// The layer came back her own but the record's body colour ours: the body alone put back, the skin with it
+					if (auto* base = RE::PlayerCharacter::GetSingleton()->GetActorBase(); base && SameColour(base->bodyTintColor, kept->applied)) {
+						base->bodyTintColor = kept->bodyOriginal;
+						a_outSkinBack = kept->bodyOriginal;
+						return true;
 					}
 				}
 			}
@@ -286,6 +293,7 @@ namespace Apply
 				auto* base = RE::PlayerCharacter::GetSingleton()->GetActorBase();
 				if (base && a_data.ownBodyTint && a_data.appliedBodyTint && SameColour(base->bodyTintColor, *a_data.appliedBodyTint)) {
 					base->bodyTintColor = *a_data.ownBodyTint;
+					a_outSkinBack = *a_data.ownBodyTint;
 				}
 			}
 			a_data.ownSkinTone.reset();
@@ -441,11 +449,15 @@ namespace Apply
 			// Her 3D to be rebuilt for it: nothing written on what is about to go, the next pass binds the new shapes. Let go, the
 			// skin's materials, which the rebuild keeps, take the record's own body colour back at once: what they held when
 			// bound was ours
-			const auto ownBodyTint = a_data.ownBodyTint;
 			const auto* heldTone = bRetired ? nullptr : ColourFor(colours, Material::Slot::kSkinTone);
-			if (!bLate && actor && actor->IsPlayerRef() && SkinTone(a_data, heldTone)) {
-				if (!heldTone && ownBodyTint) {
-					const RE::NiColor own{ ownBodyTint->red / 255.f, ownBodyTint->green / 255.f, ownBodyTint->blue / 255.f };
+			std::optional<RE::Color> skinBack;
+			if (!bLate && actor && actor->IsPlayerRef() && SkinTone(a_data, heldTone, skinBack)) {
+				if (skinBack) {
+					// Not bound yet, as on the first pass after a load: the skin found now, to be given its colour
+					if (a_data.targets.empty() && root) {
+						Bind(a_data, actor, root, face);
+					}
+					const RE::NiColor own{ skinBack->red / 255.f, skinBack->green / 255.f, skinBack->blue / 255.f };
 					for (auto& target : a_data.targets) {
 						auto* shader = target.kind == MaterialTarget::Kind::kSkin ? ShaderOf(target.geometry.get()) : nullptr;
 						if (shader && shader->material && shader->material->GetFeature() == RE::BSShaderMaterial::Feature::kFaceGenRGBTint) {
