@@ -492,7 +492,7 @@ namespace UI
 				Settings::WriteSettings();
 			}
 			ImGui::SameLine();
-			UICommon::HelpMarker("At launch, an empty mod named Custom is made in Data/SKSE/Plugins/DCMF/DCMF Custom when there is none: a place for your own modifiers and clips, which DCMF's updates never touch. With Mod Organizer it lands in Overwrite.\n\nOff, it is not made again once deleted.");
+			UICommon::HelpMarker("At launch, an empty mod named Custom is made in Data/SKSE/Plugins/DCMF/DCMF Custom when there is none: a place for your own modifiers and clips, which DCMF's updates never touch. With Mod Organizer it lands in Overwrite.\n\nOff until you turn it on.");
 
 			constexpr uint32_t workerCountMin = 1;
 			constexpr uint32_t workerCountMax = 32;
