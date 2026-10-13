@@ -826,6 +826,30 @@ namespace Apply::Cbpc
 					}
 				}
 			}
+
+			// Breast01 a capsule from its own bone out to the Breast02 sphere's centre, carried into Breast01's space through the
+			// bind pose: as wide at the bone as the nearest skin allows, so it stays inside, and as wide as the sphere at its end
+			for (const bool bLeft : { true, false }) {
+				const std::size_t base = bLeft ? 0 : 1;
+				const std::size_t next = bLeft ? 2 : 3;
+				const auto first = std::ranges::find(fitted, std::string_view(kLayout[base].node), &Fitted::node);
+				const auto second = std::ranges::find(fitted, std::string_view(kLayout[next].node), &Fitted::node);
+				if (first == fitted.end() || second == fitted.end() || !breastToBone[base] || !breastToBone[next] || cloud.empty()) {
+					continue;
+				}
+				const auto& toFirst = *breastToBone[base];
+				const auto end = toFirst * (breastToBone[next]->Invert() * second->a);
+				const RE::NiPoint3 start{};
+				float nearest = std::numeric_limits<float>::max();
+				for (const auto& point : cloud) {
+					nearest = (std::min)(nearest, (toFirst * point.p - start).SqrLength());
+				}
+				first->bCapsule = true;
+				first->a = start;
+				first->b = end;
+				first->radiusA = (std::max)(std::sqrt(nearest) * .95f + a_input.breastOffset, 0.1f);
+				first->radiusB = second->radiusA;
+			}
 			return fitted;
 		}
 
@@ -1060,11 +1084,11 @@ namespace Apply::Cbpc
 		auto* actor = refr ? refr->As<RE::Actor>() : nullptr;
 		auto* base = actor ? actor->GetActorBase() : nullptr;
 		const auto parts = a_state.parts.With([](const auto& a_parts) { return a_parts; });
-		if (!actor || !base || base->GetSex() != RE::SEX::kFemale || !actor->Is3DLoaded() || !parts || !parts->bLoaded) {
+		if (!actor || !base || base->GetSex() != RE::SEX::kFemale || actor->IsChild() || !actor->Is3DLoaded() || !parts || !parts->bLoaded) {
 			// Why an actor is left without colliders, said once per actor
 			static std::unordered_set<RE::FormID> said;
 			if (actor && said.insert(actor->GetFormID()).second) {
-				logger::info("cbpc: {:08X} not fitted: {}", actor->GetFormID(), !base ? "no base" : base->GetSex() != RE::SEX::kFemale ? "not female" : !actor->Is3DLoaded() ? "3D not loaded" : !parts ? "parts not read" : "parts not loaded");
+				logger::info("cbpc: {:08X} not fitted: {}", actor->GetFormID(), !base ? "no base" : base->GetSex() != RE::SEX::kFemale ? "not female" : actor->IsChild() ? "a child" : !actor->Is3DLoaded() ? "3D not loaded" : !parts ? "parts not read" : "parts not loaded");
 			}
 			Forget(&a_state);
 			return;

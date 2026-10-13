@@ -456,6 +456,13 @@ void Clip::FitKeyframe(ClipVariant& a_variant, Keyframe& a_keyframe, const std::
 					return std::array{ colourRow->value->value.GetValue(), rest };
 				});
 				exitSpace->shownWhen = [exit, isLast] { return isLast() && exit->value == "Gradient"; };
+				// A stepped colour has no way in or out to choose
+				if (Apply::Entries::GetSingleton().Get(id).bStepped) {
+					transition->shownWhen = [] { return false; };
+					space->shownWhen = [] { return false; };
+					exit->shownWhen = [] { return false; };
+					exitSpace->shownWhen = [] { return false; };
+				}
 			}
 		}
 		fitted->Add(row);

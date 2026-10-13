@@ -9,6 +9,7 @@
 #include "Timing.h"
 #include "apply/Entries.h"
 #include "apply/Overlay.h"
+#include "apply/RaceMenuMorphs.h"
 #include "scan/Scan.h"
 #include "scan/Xml.h"
 
@@ -385,6 +386,7 @@ namespace ActorState
 				Resources::OnUntracked(change.formID);
 			} else if (const auto refr = change.handle.get()) {
 				Resources::OnTracked(refr.get());
+				Apply::RaceMenuMorphs::OnTracked(refr.get());
 			}
 		}
 

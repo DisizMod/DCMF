@@ -877,10 +877,12 @@ namespace Resolve
 						continue;
 					}
 					const auto& value = colour->value->value.GetValue();
+					// A stepped colour is set at once, not blended by the transition
+					const float w = entry.bStepped ? (contribution.weight > 0.f ? 1.f : 0.f) : contribution.weight;
 					if (!running) {
 						running = value;
 					} else {
-						running = RE::NiColor{ std::lerp(running->red, value.red, contribution.weight), std::lerp(running->green, value.green, contribution.weight), std::lerp(running->blue, value.blue, contribution.weight) };
+						running = RE::NiColor{ std::lerp(running->red, value.red, w), std::lerp(running->green, value.green, w), std::lerp(running->blue, value.blue, w) };
 					}
 				}
 				if (running) {

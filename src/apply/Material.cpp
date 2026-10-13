@@ -3,6 +3,7 @@
 #include "ActorState.h"
 #include "Entries.h"
 #include "HeadPart.h"
+#include "Originals.h"
 
 namespace Apply
 {
@@ -95,6 +96,7 @@ namespace Apply
 				switch (material->GetFeature()) {
 				case Feature::kFaceGenRGBTint:
 					target.kind = MaterialTarget::Kind::kSkin;
+					target.tint = static_cast<RE::BSLightingShaderMaterialFacegenTint*>(material)->tintColor;
 					break;
 				case Feature::kFaceGen:
 					target.kind = MaterialTarget::Kind::kFace;
@@ -147,8 +149,153 @@ namespace Apply
 			return it != a_samples.end() ? &*it : nullptr;
 		}
 
+		// The player's skin tone layer, the one the game paints the face's skin from
+		RE::TintMask* SkinToneMask()
+		{
+			auto* player = RE::PlayerCharacter::GetSingleton();
+			if (!player) {
+				return nullptr;
+			}
+			// The overlay list in its place when the game keeps one, as SKSE reads it
+			auto& data = player->GetPlayerRuntimeData();
+			auto* list = data.overlayTintMasks ? data.overlayTintMasks : &data.tintMasks;
+			// Marked as the skin tone
+			for (auto* mask : *list) {
+				if (mask && mask->type == RE::TintMask::Type::kSkinTone) {
+					return mask;
+				}
+			}
+			// A race that marks none, UBE's: the race's own skin tone mask, by its texture, else the mask whose file says so
+			auto* base = player->GetActorBase();
+			auto* race = player->GetRace();
+			auto* faceData = race && base ? race->faceRelatedData[base->GetSex() == RE::SEX::kFemale ? 1 : 0] : nullptr;
+			const auto pathOf = [](const RE::TintMask* a_mask) { return a_mask && a_mask->texture && a_mask->texture->textureName.c_str() ? std::string_view(a_mask->texture->textureName.c_str()) : std::string_view{}; };
+			if (faceData && faceData->tintMasks) {
+				for (const auto* asset : *faceData->tintMasks) {
+					if (!asset || asset->texture.skinTone != RE::TESRace::FaceRelatedData::TintAsset::TintLayer::SkinTone::kSkinTone) {
+						continue;
+					}
+					const std::string_view wanted = asset->texture.file.textureName.c_str() ? asset->texture.file.textureName.c_str() : "";
+					for (auto* mask : *list) {
+						if (mask && (mask->texture == &asset->texture.file || (!wanted.empty() && pathOf(mask) == wanted))) {
+							return mask;
+						}
+					}
+				}
+			}
+			for (auto* mask : *list) {
+				if (const auto path = pathOf(mask); !path.empty()) {
+					std::string lower(path);
+					std::ranges::transform(lower, lower.begin(), [](char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); });
+					if (lower.find("skintone") != std::string::npos) {
+						return mask;
+					}
+				}
+			}
+			static bool bSaid = false;
+			if (!bSaid) {
+				bSaid = true;
+				logger::warn("material: the player has no skin tone layer among {} tint layer(s); the skin tone is left as it is", list->size());
+			}
+			return nullptr;
+		}
+
+		bool SameColour(const RE::Color& a_left, const RE::Color& a_right)
+		{
+			return a_left.red == a_right.red && a_left.green == a_right.green && a_left.blue == a_right.blue;
+		}
+
+		// The game paints the face's tint again from its layers, and the body takes the tone, as RaceMenu has it done: the
+		// player's 3D queued for an update, or on a mount, where that would throw her off, SKSE's tint call. True when the 3D
+		// was rebuilt, so nothing read of it before is still there
+		bool RepaintPlayerTint()
+		{
+			auto* player = RE::PlayerCharacter::GetSingleton();
+			if (player && !player->IsOnMount()) {
+				player->DoReset3D(false);
+				return true;
+			}
+			auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
+			RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> callback;
+			if (!vm || !vm->DispatchStaticCall("Game", "UpdateTintMaskColors", RE::MakeFunctionArguments(), callback)) {
+				static bool bSaid = false;
+				if (!bSaid) {
+					bSaid = true;
+					logger::error("material: Game.UpdateTintMaskColors could not be called; is SKSE's Game script installed?");
+				}
+			}
+			return false;
+		}
+
+		// The player's skin tone: ours on the tone layer while held, its own back once not, where nothing else changed it; true
+		// when the layer changed and the tint is to be painted again
+		bool SkinTone(MaterialData& a_data, const ColourSample* a_held)
+		{
+			auto* mask = SkinToneMask();
+			if (!mask) {
+				return false;
+			}
+			// The save's kept tone, once per load, where the layer still has ours; what was held before is the old game's
+			if (const auto generation = Originals::Generation(); generation != a_data.keptGeneration) {
+				a_data.keptGeneration = generation;
+				a_data.ownSkinTone.reset();
+				a_data.appliedSkinTone.reset();
+				a_data.ownBodyTint.reset();
+				if (const auto kept = Originals::Get().skinTone; kept && SameColour(mask->color, kept->applied)) {
+					a_data.ownSkinTone = kept->original;
+					a_data.appliedSkinTone = kept->applied;
+					a_data.ownBodyTint = kept->bodyOriginal;
+					// What the save holds of the record's body colour is what the game made of our tone
+					if (auto* base = RE::PlayerCharacter::GetSingleton()->GetActorBase()) {
+						a_data.appliedBodyTint = base->bodyTintColor;
+					}
+				}
+			}
+			if (a_held) {
+				const auto byte = [](float a_value) { return static_cast<std::uint8_t>(std::clamp(std::lround(a_value * 255.f), 0l, 255l)); };
+				const RE::Color wanted(byte(a_held->red), byte(a_held->green), byte(a_held->blue), mask->color.alpha);
+				if (!a_data.ownSkinTone) {
+					a_data.ownSkinTone = mask->color;
+				}
+				// The record's body colour too, so the body the rebuild makes already has it: worked out from the tone by the
+				// game, as RaceMenu has it done
+				auto* base = RE::PlayerCharacter::GetSingleton()->GetActorBase();
+				if (base && !a_data.ownBodyTint) {
+					a_data.ownBodyTint = base->bodyTintColor;
+				}
+				if (base && (!a_data.appliedSkinTone || !SameColour(*a_data.appliedSkinTone, wanted))) {
+					RE::TintMask tone = *mask;
+					tone.color = wanted;
+					tone.type = RE::TintMask::Type::kSkinTone;
+					RE::NiColorA result;
+					base->SetSkinFromTint(&result, &tone, true);
+					a_data.appliedBodyTint = base->bodyTintColor;
+				}
+				if (!SameColour(mask->color, wanted)) {
+					mask->color = wanted;
+					a_data.appliedSkinTone = wanted;
+					return true;
+				}
+				return false;
+			}
+			bool bChanged = false;
+			if (a_data.appliedSkinTone && a_data.ownSkinTone && SameColour(mask->color, *a_data.appliedSkinTone)) {
+				mask->color = *a_data.ownSkinTone;
+				bChanged = true;
+				auto* base = RE::PlayerCharacter::GetSingleton()->GetActorBase();
+				if (base && a_data.ownBodyTint && a_data.appliedBodyTint && SameColour(base->bodyTintColor, *a_data.appliedBodyTint)) {
+					base->bodyTintColor = *a_data.ownBodyTint;
+				}
+			}
+			a_data.ownSkinTone.reset();
+			a_data.appliedSkinTone.reset();
+			a_data.ownBodyTint.reset();
+			a_data.appliedBodyTint.reset();
+			return bChanged;
+		}
+
 		// Writes what is held onto one target, or its original back
-		void Write(MaterialTarget& a_target, const std::vector<ColourSample>& a_colours, const std::vector<NumberSample>& a_numbers, bool a_bLetGo)
+		void Write(MaterialTarget& a_target, const std::vector<ColourSample>& a_colours, const std::vector<NumberSample>& a_numbers, bool a_bLetGo, const ColourSample* a_skinTone = nullptr)
 		{
 			auto* shader = ShaderOf(a_target.geometry.get());
 			auto* material = shader ? shader->material : nullptr;
@@ -197,6 +344,11 @@ namespace Apply
 				lighting->rimLightPower = rim ? rim->value : a_target.rimLightPower;
 				// The gloss only shows with the specular flag on; a skin shipped without it gets it while driven
 				shader->SetFlags(RE::BSShaderProperty::EShaderPropertyFlag8::kSpecular, (gloss || specular) ? true : a_target.bSpecular);
+				// The skin's colour with the face's tone: the body's, hands' and feet's tint, the player's own back without one
+				if (a_target.kind == MaterialTarget::Kind::kSkin && material->GetFeature() == RE::BSShaderMaterial::Feature::kFaceGenRGBTint) {
+					const auto* tone = a_bLetGo ? nullptr : a_skinTone;
+					static_cast<RE::BSLightingShaderMaterialFacegenTint*>(material)->tintColor = tone ? RE::NiColor(tone->red, tone->green, tone->blue) : a_target.tint;
+				}
 				break;
 			}
 			default:
@@ -226,6 +378,22 @@ namespace Apply
 			}
 			Bind(data, a_actor, root, a_actor->GetFaceNodeSkinned());
 		}
+		// The skin tone the player's own: what was under ours, or the layer as it is
+		if (a_slot == Slot::kSkinTone) {
+			if (!a_actor->IsPlayerRef()) {
+				return std::nullopt;
+			}
+			std::optional<RE::Color> own;
+			if (const auto state = ActorState::Get(a_actor->GetHandle())) {
+				state->material.With([&](const MaterialData& a_data) { own = a_data.ownSkinTone; });
+			}
+			if (!own) {
+				if (const auto* mask = SkinToneMask()) {
+					own = mask->color;
+				}
+			}
+			return own ? std::optional(RE::NiColor{ own->red / 255.f, own->green / 255.f, own->blue / 255.f }) : std::nullopt;
+		}
 		const auto kind = a_slot == Slot::kHairTint ? MaterialTarget::Kind::kHair :
 		                  a_slot == Slot::kBrowsTint ? MaterialTarget::Kind::kBrows :
 		                  a_slot == Slot::kBeardTint ? MaterialTarget::Kind::kBeard :
@@ -240,8 +408,14 @@ namespace Apply
 		return std::nullopt;
 	}
 
-	void Material::Apply(Pass, ActorState::State& a_state)
+	void Material::Apply(Pass a_pass, ActorState::State& a_state)
 	{
+		// After animation, only when the 3D changed since the frame began: the rebuilt shapes written before they are drawn;
+		// the body morph pass may have read the parts already this frame
+		const bool bLate = a_pass == Pass::kFadeNode;
+		if (bLate) {
+			ActorState::RefreshParts(a_state);
+		}
 		const auto refr = a_state.handle.get();
 		auto* actor = refr ? refr->As<RE::Actor>() : nullptr;
 		auto* face = actor ? actor->GetFaceNodeSkinned() : nullptr;
@@ -250,10 +424,24 @@ namespace Apply
 		const auto sampled = a_state.sampled.With([](const auto& a_sampled) { return a_sampled; });
 		const bool bRetired = a_state.bRetired.load();
 
+		// The tint painted again once the material is let go: the rebuild it asks runs the late pass at once, which takes the
+		// material too
+		bool bRepaint = false;
 		a_state.material.With([&](MaterialData& a_data) {
 			const auto& colours = sampled ? sampled->colours[static_cast<std::size_t>(Kind::kMaterial)] : std::vector<ColourSample>{};
 			const auto& numbers = sampled ? sampled->numbers[static_cast<std::size_t>(Kind::kMaterial)] : std::vector<NumberSample>{};
 			const bool bLetGo = bRetired || !root || !parts || !parts->bLoaded || (colours.empty() && numbers.empty());
+			// Late, only new shapes with something to write on them; no skin tone change there, which would rebuild again
+			if (bLate && (bLetGo || a_data.boundGeneration == parts->generation)) {
+				return;
+			}
+
+			// The player's skin tone apart from the shapes: a layer the game paints from, not a material
+			// Her 3D to be rebuilt for it: nothing written on what is about to go, the next pass binds the new shapes
+			if (!bLate && actor && actor->IsPlayerRef() && SkinTone(a_data, bRetired ? nullptr : ColourFor(colours, Material::Slot::kSkinTone))) {
+				bRepaint = true;
+				return;
+			}
 
 			if (bLetGo) {
 				if (a_data.bWritten) {
@@ -263,7 +451,18 @@ namespace Apply
 						}
 					}
 				}
+				// What the shapes had goes; the skin tone's hold stays with it
+				const auto ownSkinTone = a_data.ownSkinTone;
+				const auto appliedSkinTone = a_data.appliedSkinTone;
+				const auto ownBodyTint = a_data.ownBodyTint;
+				const auto appliedBodyTint = a_data.appliedBodyTint;
+				const auto keptGeneration = a_data.keptGeneration;
 				a_data = {};
+				a_data.ownSkinTone = ownSkinTone;
+				a_data.appliedSkinTone = appliedSkinTone;
+				a_data.ownBodyTint = ownBodyTint;
+				a_data.appliedBodyTint = appliedBodyTint;
+				a_data.keptGeneration = keptGeneration;
 				return;
 			}
 
@@ -285,12 +484,24 @@ namespace Apply
 				return;
 			}
 
+			// The skin tone on the skin's own tint too, the player's alone, as the face takes it from its layer
+			const auto* skinTone = actor && actor->IsPlayerRef() ? ColourFor(colours, Material::Slot::kSkinTone) : nullptr;
 			for (auto& target : a_data.targets) {
-				Write(target, colours, numbers, false);
+				Write(target, colours, numbers, false, skinTone);
 			}
-			a_data.appliedColours = colours;
-			a_data.appliedNumbers = numbers;
+			// Late, written again by the next update too: a rebuild still setting the new shapes up puts their own colour back
+			// after this pass
+			if (bLate) {
+				a_data.appliedColours.clear();
+				a_data.appliedNumbers.clear();
+			} else {
+				a_data.appliedColours = colours;
+				a_data.appliedNumbers = numbers;
+			}
 			a_data.bWritten = true;
 		});
+		if (bRepaint) {
+			RepaintPlayerTint();
+		}
 	}
 }

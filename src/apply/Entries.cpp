@@ -131,6 +131,17 @@ namespace Apply
 			entry.neutral = -1.f;  // no value means not driven; every real value is
 			Add(Kind::kMaterial, std::move(entry));
 		}
+		{
+			// The player's skin tone: the face's tint the game paints again from its layers, set at once
+			Entry entry;
+			entry.name = "skin.tone";
+			entry.display = "skin.tone";
+			entry.description = "The player's skin tone, the face's tint painted again from it; set at once, never eased.";
+			entry.group = partGroup("skin");
+			entry.type = ValueType::kColour;
+			entry.bStepped = true;
+			Add(Kind::kMaterial, std::move(entry));
+		}
 
 		{
 			Entry weight;

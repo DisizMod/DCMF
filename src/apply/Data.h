@@ -264,6 +264,13 @@ namespace Apply
 		std::vector<ColourSample> appliedColours;
 		std::vector<NumberSample> appliedNumbers;
 		bool bWritten = false;
+
+		// The player's skin tone held: its own, ours, and the load whose kept one it was taken from
+		std::optional<RE::Color> ownSkinTone;
+		std::optional<RE::Color> appliedSkinTone;
+		std::optional<RE::Color> ownBodyTint;      // her record's body colour under ours, what a rebuilt body is made with
+		std::optional<RE::Color> appliedBodyTint;  // what the game made of our tone for it
+		std::uint32_t keptGeneration = 0;
 	};
 
 	// One overlay on the actor: a clone of the part's skin drawing the slot's texture, and for a face the skin's

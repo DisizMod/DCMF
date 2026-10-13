@@ -24,6 +24,7 @@ namespace Apply
 			kSpecular,      // number: specular strength
 			kSoftLighting,  // number: subsurface rolloff
 			kRimLighting,   // number: rim light power
+			kSkinTone,      // colour: the player's skin tone, set at once
 			kTotal
 		};
 

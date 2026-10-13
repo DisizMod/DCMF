@@ -764,7 +764,8 @@ namespace ClipPlayer
 					if (a_running.bExiting) {
 						const auto it = a_running.lastColours.find(id.raw);
 						if (it != a_running.lastColours.end() && underlay) {
-							value = Channels::MixColour({ it->second[0], it->second[1], it->second[2] }, *underlay, exitU, "sRGB"sv);
+							// A stepped colour goes back at once
+							value = entry.bStepped ? *underlay : Channels::MixColour({ it->second[0], it->second[1], it->second[2] }, *underlay, exitU, "sRGB"sv);
 						}
 					} else {
 						const auto start = a_running.startColours.find(id.raw);
@@ -807,10 +808,13 @@ namespace ClipPlayer
 			// The ways in and out read once, a colour's defaults a gradient in sRGB
 			// A stepped number steps
 			const bool bColour = dynamic_cast<Channels::ColourChannel*>(row) != nullptr;
-			const auto way = bColour ? "Gradient"sv : Apply::Entries::GetSingleton().Get(a_id).type == Apply::ValueType::kSteppedNumber ? "Instant"sv : "Ease in out"sv;
+			const auto entry = Apply::Entries::GetSingleton().Get(a_id);
+			const auto way = bColour ? "Gradient"sv : entry.type == Apply::ValueType::kSteppedNumber ? "Instant"sv : "Ease in out"sv;
+			// A stepped colour steps, whatever its row says
+			const auto wayOf = [&](std::string_view a_name) { return entry.bStepped ? std::string("Instant") : ModeNamed(row, a_name, way); };
 			out.keys.push_back({ keyframe->time, keyframe->time + (keyframe->bHold ? keyframe->holdTime : 0.f), row, keyframe.get(),
-				ModeNamed(row, "Transition"sv, way), NumberNamed(row, "Strength"sv, 0.3f), ModeNamed(row, "Colour space"sv, "sRGB"sv),
-				ModeNamed(row, "Exit transition"sv, way), NumberNamed(row, "Exit strength"sv, 0.3f), ModeNamed(row, "Exit colour space"sv, "sRGB"sv) });
+				wayOf("Transition"sv), NumberNamed(row, "Strength"sv, 0.3f), ModeNamed(row, "Colour space"sv, "sRGB"sv),
+				wayOf("Exit transition"sv), NumberNamed(row, "Exit strength"sv, 0.3f), ModeNamed(row, "Exit colour space"sv, "sRGB"sv) });
 		}
 		return out;
 	}

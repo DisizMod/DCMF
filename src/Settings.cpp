@@ -105,6 +105,10 @@ void Settings::ReadSettings()
 		ReadFloatSetting(ini, "Patches", "fPatchCbpcSkinOffset", fPatchCbpcSkinOffset);
 		ReadFloatSetting(ini, "Patches", "fPatchCbpcBreastOffset", fPatchCbpcBreastOffset);
 		ReadBoolSetting(ini, "Patches", "bDrawCBPCColliders", bDrawCBPCColliders);
+		ReadBoolSetting(ini, "Patches", "bPatchClearObodyMorphsChosen", bPatchClearObodyMorphsChosen);
+		if (bPatchClearObodyMorphsChosen) {
+			ReadBoolSetting(ini, "Patches", "bPatchClearObodyMorphs", bPatchClearObodyMorphs);
+		}
 
 		// UI
 		ReadBoolSetting(ini, "UI", "bEnableUI", bEnableUI);
@@ -206,6 +210,8 @@ void Settings::WriteSettings()
 	ini.SetDoubleValue("Patches", "fPatchCbpcSkinOffset", fPatchCbpcSkinOffset);
 	ini.SetDoubleValue("Patches", "fPatchCbpcBreastOffset", fPatchCbpcBreastOffset);
 	ini.SetBoolValue("Patches", "bDrawCBPCColliders", bDrawCBPCColliders);
+	ini.SetBoolValue("Patches", "bPatchClearObodyMorphsChosen", bPatchClearObodyMorphsChosen);
+	ini.SetBoolValue("Patches", "bPatchClearObodyMorphs", bPatchClearObodyMorphs);
 
 	// UI
 	ini.SetBoolValue("UI", "bEnableUI", bEnableUI);
@@ -271,4 +277,11 @@ void Settings::ApplyLoadOrderDefaults()
 		bPatchCbpc = false;
 	}
 	logger::info("patches: CBPC {}, its fitted collider patch {}{}", bCbpcInstalled ? "found" : "not found", bPatchCbpc ? "on" : "off", bPatchCbpcChosen ? " by the user's choice" : "");
+
+	// OBody's leftover morphs: off until the user turns it on
+	bSkeeInstalled = GetModuleHandleW(L"skee64.dll") != nullptr;
+	if (!bPatchClearObodyMorphsChosen) {
+		bPatchClearObodyMorphs = false;
+	}
+	logger::info("patches: RaceMenu {}, its OBody morph clearing {}{}", bSkeeInstalled ? "found" : "not found", bPatchClearObodyMorphs ? "on" : "off", bPatchClearObodyMorphsChosen ? " by the user's choice" : "");
 }

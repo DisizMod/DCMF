@@ -45,6 +45,7 @@ namespace Apply
 		bool bRebuilds = false;  // taking it rebuilds the actor's 3D, so it is never blended
 		bool bRetired = false;   // its overlay slot was removed: kept so the id stays, out of the pickers
 		bool bHidden = false;    // driven only through another kind's channels: out of the pickers, still in the table
+		bool bStepped = false;   // a colour set at once, never eased by a transition: the player's skin tone
 		std::vector<std::string> modes;  // a mode's names, the first its rest
 	};
 

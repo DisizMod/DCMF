@@ -247,18 +247,7 @@ namespace Apply
 				actor->DoReset3D(false);
 			}
 
-			// TODO: temporary, what the record lists after a change, extra parts included
-			if (bChanged) {
-				std::string listed;
-				for (std::int8_t i = 0; base->headParts && i < base->numHeadParts; ++i) {
-					if (const auto* part = base->headParts[i]) {
-						listed += std::format(" {}({})", part->formEditorID.c_str(), static_cast<std::uint32_t>(part->type.get()));
-					}
-				}
-				logger::info("headpart: {:08X} lists{}", actor->GetFormID(), listed);
-			}
-
-			// TODO: experiment, an NPC whose parts were swapped this session keeps its baked tint on the rebuilt face
+			// An NPC whose parts were swapped this session keeps its baked tint on the rebuilt face
 			if (!actor->IsPlayerRef() && (!a_data.held.empty() || a_data.faceTint)) {
 				PutFaceTint(actor, a_data);
 			}

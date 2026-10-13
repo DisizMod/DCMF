@@ -11,7 +11,7 @@ namespace Apply::Originals
 	{
 		constexpr std::uint32_t kUniqueID = 'DCMF';
 		constexpr std::uint32_t kRecord = 'ORIG';
-		constexpr std::uint32_t kVersion = 1;
+		constexpr std::uint32_t kVersion = 3;  // 1 had no skin tone, 2 no body colour under it
 
 		std::mutex g_lock;
 		Kept g_kept;
@@ -42,6 +42,12 @@ namespace Apply::Originals
 				}
 				kept.weight = a_data.bWeightHeld ? std::optional(Weight{ a_data.originalWeight, a_data.appliedWeight }) : std::nullopt;
 			});
+			state->material.With([&](MaterialData& a_data) {
+				if (a_data.keptGeneration != kept.generation) {
+					return;
+				}
+				kept.skinTone = a_data.ownSkinTone && a_data.appliedSkinTone ? std::optional(SkinTone{ *a_data.ownSkinTone, *a_data.appliedSkinTone, a_data.ownBodyTint.value_or(*a_data.ownSkinTone) }) : std::nullopt;
+			});
 			return kept;
 		}
 
@@ -63,7 +69,13 @@ namespace Apply::Originals
 				a_interface->WriteRecordData(kept.weight->original);
 				a_interface->WriteRecordData(kept.weight->applied);
 			}
-			logger::info("originals: saved {} head part slot(s){} held on the player", kept.headParts.size(), kept.weight ? " and the weight" : "");
+			a_interface->WriteRecordData(static_cast<std::uint8_t>(kept.skinTone ? 1 : 0));
+			if (kept.skinTone) {
+				a_interface->WriteRecordData(kept.skinTone->original);
+				a_interface->WriteRecordData(kept.skinTone->applied);
+				a_interface->WriteRecordData(kept.skinTone->bodyOriginal);
+			}
+			logger::info("originals: saved {} head part slot(s){}{} held on the player", kept.headParts.size(), kept.weight ? ", the weight" : "", kept.skinTone ? ", the skin tone" : "");
 		}
 
 		void Load(SKSE::SerializationInterface* a_interface)
@@ -75,7 +87,7 @@ namespace Apply::Originals
 				if (type != kRecord) {
 					continue;
 				}
-				if (version != kVersion) {
+				if (version > kVersion || version < 1) {
 					logger::error("originals: record version {} is not {}; the player's own parts and weight are not read", version, kVersion);
 					continue;
 				}
@@ -104,10 +116,26 @@ namespace Apply::Originals
 					a_interface->ReadRecordData(read.applied);
 					weight = read;
 				}
-				logger::info("originals: loaded {} head part slot(s){} held on the player", parts.size(), weight ? " and the weight" : "");
+				std::optional<SkinTone> skinTone;
+				if (version >= 2) {
+					std::uint8_t bSkinTone = 0;
+					a_interface->ReadRecordData(bSkinTone);
+					if (bSkinTone) {
+						SkinTone read;
+						a_interface->ReadRecordData(read.original);
+						a_interface->ReadRecordData(read.applied);
+						read.bodyOriginal = read.original;
+						if (version >= 3) {
+							a_interface->ReadRecordData(read.bodyOriginal);
+						}
+						skinTone = read;
+					}
+				}
+				logger::info("originals: loaded {} head part slot(s){}{} held on the player", parts.size(), weight ? ", the weight" : "", skinTone ? ", the skin tone" : "");
 				std::scoped_lock lock(g_lock);
 				g_kept.headParts = std::move(parts);
 				g_kept.weight = weight;
+				g_kept.skinTone = skinTone;
 			}
 		}
 
@@ -116,6 +144,7 @@ namespace Apply::Originals
 			std::scoped_lock lock(g_lock);
 			g_kept.headParts.clear();
 			g_kept.weight.reset();
+			g_kept.skinTone.reset();
 			++g_kept.generation;
 		}
 	}

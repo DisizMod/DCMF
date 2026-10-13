@@ -48,6 +48,8 @@ namespace Apply
 			return bit(Pass::kUpdate) | bit(Pass::kFaceNode);  // built and written on the main thread, a face clone's block followed after the face animates
 		case Kind::kBodyMorph:
 			return bit(Pass::kUpdate) | bit(Pass::kFadeNode);  // again after animation when the actor's 3D changed since the frame began, as on an equip
+		case Kind::kMaterial:
+			return bit(Pass::kUpdate) | bit(Pass::kFadeNode);  // again after animation when the 3D was rebuilt, so the new skin never shows a frame of its own tint
 		default:
 			return bit(Pass::kUpdate);
 		}

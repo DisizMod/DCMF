@@ -36,6 +36,7 @@ add_commonlibsse_plugin(DCMF
     apply/ActorProperty.cpp
     apply/HeadPart.cpp
     apply/Originals.cpp
+    apply/RaceMenuMorphs.cpp
     apply/Material.cpp
     apply/Overlay.cpp
     apply/DynamicData.cpp

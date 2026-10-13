@@ -369,10 +369,12 @@ namespace UI
 		static RE::FormID pendingActor = 0;
 		static std::unordered_set<std::uint32_t> pending;
 		static std::unordered_map<std::uint32_t, float> rebuildPending;
+		static std::unordered_set<std::uint32_t> steppedPending;  // a colour set at once, taken once the mouse lets go
 		if (pendingActor != refr->GetFormID()) {
 			pendingActor = refr->GetFormID();
 			pending.clear();
 			rebuildPending.clear();
+			steppedPending.clear();
 		}
 
 		const auto liveNumber = [&](Apply::ChannelId a_id) -> std::optional<float> {
@@ -533,9 +535,11 @@ namespace UI
 				toggle->value->bValue = (bHeld ? it->second : liveNumber(a_row.id).value_or(0.f)) > 0.5f;
 			} else if (auto* colour = dynamic_cast<Channels::ColourChannel*>(channel)) {
 				const auto it = manual.colours.find(key);
-				bHeld = it != manual.colours.end();
-				const auto rgb = bHeld ? it->second : liveColour(a_row.id);
-				colour->value->value.SetValue({ rgb[0], rgb[1], rgb[2] });
+				bHeld = it != manual.colours.end() || steppedPending.contains(key);
+				if (!steppedPending.contains(key)) {
+					const auto rgb = it != manual.colours.end() ? it->second : liveColour(a_row.id);
+					colour->value->value.SetValue({ rgb[0], rgb[1], rgb[2] });
+				}
 			} else if (auto* headPart = dynamic_cast<Channels::HeadPartChannel*>(channel)) {
 				const auto it = manual.references.find(key);
 				bHeld = it != manual.references.end() || pending.contains(key);
@@ -640,6 +644,7 @@ namespace UI
 				});
 				pending.erase(key);
 				rebuildPending.erase(key);
+				steppedPending.erase(key);
 			};
 
 			ImGui::PushID(static_cast<int>(key));
@@ -705,10 +710,16 @@ namespace UI
 				// A slider that rebuilds the 3D waits for the mouse to let go; a pick is one change, taken at once
 				if (auto* number = dynamic_cast<Channels::NumberChannel*>(channel); number && a_row.entry.bRebuilds) {
 					rebuildPending[key] = number->value->value.GetValue(nullptr);
+				} else if (a_row.entry.bStepped && dynamic_cast<Channels::ColourChannel*>(channel)) {
+					steppedPending.insert(key);
 				} else if (hasValue()) {
 					take();
 					pending.erase(key);
 				}
+			}
+			if (steppedPending.contains(key) && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+				take();
+				steppedPending.erase(key);
 			}
 			if (const auto it = rebuildPending.find(key); it != rebuildPending.end() && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
 				state->manual.With([&](ActorState::Manual& a_manual) { a_manual.values[key] = it->second; });
