@@ -52,7 +52,6 @@ void Settings::ReadSettings()
 		ReadFloatSetting(ini, "General", "fMinEvaluationGap", fMinEvaluationGap);
 		ReadBoolSetting(ini, "General", "bPauseInRaceMenu", bPauseInRaceMenu);
 		ReadBoolSetting(ini, "General", "bHeadPartsFollowRaceAndSex", bHeadPartsFollowRaceAndSex);
-		ReadBoolSetting(ini, "General", "bCreateCustomMod", bCreateCustomMod);
 		ReadFloatSetting(ini, "General", "fDefaultTransitionTime", fDefaultTransitionTime);
 
 		// Tracking
@@ -165,7 +164,6 @@ void Settings::WriteSettings()
 	ini.SetDoubleValue("General", "fMinEvaluationGap", fMinEvaluationGap);
 	ini.SetBoolValue("General", "bPauseInRaceMenu", bPauseInRaceMenu);
 	ini.SetBoolValue("General", "bHeadPartsFollowRaceAndSex", bHeadPartsFollowRaceAndSex);
-	ini.SetBoolValue("General", "bCreateCustomMod", bCreateCustomMod);
 	ini.SetDoubleValue("General", "fDefaultTransitionTime", fDefaultTransitionTime);
 
 	// Tracking

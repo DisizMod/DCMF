@@ -488,12 +488,6 @@ namespace UI
 			ImGui::SameLine();
 			UICommon::HelpMarker("A head part made for the other sex, or whose races leave out the actor's, is never put on it: a value set to one keeps the actor's own part, and a random draw only picks among those that fit.\n\nOff, every part is put on whoever it is sent to, for a race its parts do not list.");
 
-			if (ImGui::Checkbox("Create the Custom mod", &Settings::bCreateCustomMod)) {
-				Settings::WriteSettings();
-			}
-			ImGui::SameLine();
-			UICommon::HelpMarker("At launch, an empty mod named Custom is made in Data/SKSE/Plugins/DCMF/DCMF Custom when there is none: a place for your own modifiers and clips, which DCMF's updates never touch. With Mod Organizer it lands in Overwrite.\n\nOff until you turn it on.");
-
 			constexpr uint32_t workerCountMin = 1;
 			constexpr uint32_t workerCountMax = 32;
 			if (ImGui::SliderScalar("Parsing worker count", ImGuiDataType_U32, &Settings::uParsingWorkerCount, &workerCountMin, &workerCountMax, "%d", ImGuiSliderFlags_AlwaysClamp)) {
