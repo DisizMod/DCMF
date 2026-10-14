@@ -364,16 +364,28 @@ namespace UI
 					comboData->filteredInfos.clear();
 					comboData->filterStatus = !comboData->filterString.empty();
 					if (comboData->filterStatus) {
-						constexpr int max_matches = 128;
-						unsigned char matches[max_matches];
-						int match_count;
-						int score = 0;
-
-						for (int i = 0; i < a_infos.size(); ++i) {
-							auto& info = a_infos[i];
-							if (UICommon::FuzzySearch(comboData->filterString.data(), info.name.data(), score, matches, max_matches, match_count)) {
-								comboData->filteredInfos.emplace_back(i, score);
+						// Every word typed found in the name, whatever the case and order; a name starting with the first word
+						// first, then the earlier the word sits, then the shorter
+						const auto lower = [](std::string_view a_text) {
+							std::string out(a_text);
+							std::ranges::transform(out, out.begin(), [](char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); });
+							return out;
+						};
+						std::vector<std::string> words;
+						for (const auto word : std::views::split(lower(comboData->filterString), ' ')) {
+							if (!word.empty()) {
+								words.emplace_back(word.begin(), word.end());
 							}
+						}
+						for (int i = 0; i < a_infos.size(); ++i) {
+							const auto name = lower(a_infos[i].name);
+							const bool bAll = !words.empty() && std::ranges::all_of(words, [&](const std::string& a_word) { return name.find(a_word) != std::string::npos; });
+							if (!bAll) {
+								continue;
+							}
+							const auto at = static_cast<int>(name.find(words.front()));
+							const int score = (at == 0 ? 100000 : 0) - at * 100 - static_cast<int>(name.size());
+							comboData->filteredInfos.emplace_back(i, score);
 						}
 						// Best first within each category, the categories in their own order, so the headings stay
 						std::sort(comboData->filteredInfos.rbegin(), comboData->filteredInfos.rend());

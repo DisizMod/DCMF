@@ -223,6 +223,7 @@ namespace Apply
 		};
 		std::unordered_map<std::uint32_t, Held> held;  // by the head part table's index
 		std::unordered_set<RE::FormID> refused;        // parts sent that are not made for the actor, said once each
+		std::uint32_t checkedGeneration = 0;           // the parts read last looked at for a slot something else changed
 		std::uint32_t keptGeneration = 0;  // the load whose kept slots the player's were taken from
 		std::vector<KeptPart> unresolved;  // kept slots of a type the table has no row for yet, before the scan adds it
 		RE::NiPointer<RE::NiSourceTexture> faceTint;  // an NPC's baked face tint, put back on the head its parts rebuilt

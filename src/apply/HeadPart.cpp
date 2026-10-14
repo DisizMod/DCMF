@@ -138,6 +138,8 @@ namespace Apply
 		}
 		const auto sampled = a_state.sampled.With([](const auto& a_sampled) { return a_sampled; });
 		const bool bRetired = a_state.bRetired.load();
+		const auto parts = a_state.parts.With([](const auto& a_parts) { return a_parts; });
+		const std::uint32_t generation = parts ? parts->generation : 0;
 
 		a_state.headPart.With([&](HeadPartData& a_data) {
 			// What is sent, less a part not made for the actor: its slot keeps the actor's own, said once per part
@@ -154,6 +156,9 @@ namespace Apply
 			}
 
 			bool bChanged = false;
+			// Whether the 3D or the face was rebuilt since the last look: the only time another's change to a slot shows
+			const bool bRecheck = generation != a_data.checkedGeneration;
+			a_data.checkedGeneration = generation;
 
 			// The player's slots the save kept, once per load, each where the record still has the part put over it; what
 			// was held before is the old game's and goes unrestored
@@ -192,11 +197,19 @@ namespace Apply
 					continue;
 				}
 				auto& held = a_data.held[sample.index];
+				const auto currentOf = [&] {
+					auto* current = base->GetCurrentHeadPartByType(*type);
+					return current ? current->GetFormID() : RE::FormID{ 0 };
+				};
 				if (!held.bHeld) {
-					auto* original = base->GetCurrentHeadPartByType(*type);
 					held.bHeld = true;
-					held.original = original ? original->GetFormID() : 0;
+					held.original = currentOf();
 					held.applied = held.original;
+				} else if (const auto currentID = bRecheck ? currentOf() : held.applied; currentID != held.applied) {
+					// Something else changed the slot under ours, a race switch putting its own part in: that is the actor's
+					// own now, given back on release, and ours goes on again
+					held.original = currentID;
+					held.applied = currentID;
 				}
 				if (held.applied != part->GetFormID()) {
 					base->ChangeHeadPart(part);
