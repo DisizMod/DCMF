@@ -253,36 +253,6 @@ namespace Jobs
 		void Run() override;
 	};
 
-	struct AddTriggerJob : GenericJob
-	{
-		AddTriggerJob(std::unique_ptr<Functions::IFunction>& a_function, Functions::FunctionSet* a_functionSet, const Functions::Trigger& a_trigger) :
-			func(a_function),
-			functionSet(a_functionSet),
-			trigger(a_trigger)
-		{}
-
-		std::unique_ptr<Functions::IFunction>& func;
-		Functions::FunctionSet* functionSet;
-		Functions::Trigger trigger;
-
-		void Run() override;
-	};
-
-	struct RemoveTriggerJob : GenericJob
-	{
-		RemoveTriggerJob(std::unique_ptr<Functions::IFunction>& a_function, Functions::FunctionSet* a_functionSet, const Functions::Trigger& a_trigger) :
-			func(a_function),
-			functionSet(a_functionSet),
-			trigger(a_trigger)
-		{}
-
-		std::unique_ptr<Functions::IFunction>& func;
-		Functions::FunctionSet* functionSet;
-		Functions::Trigger trigger;
-
-		void Run() override;
-	};
-
 	struct ClearConditionSetJob : GenericJob
 	{
 		ClearConditionSetJob(Conditions::ConditionSet* a_conditionSet) :

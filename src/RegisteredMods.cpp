@@ -35,8 +35,6 @@ Functions::FunctionSet* SubMod::GetFunctionSet(Functions::FunctionSetType a_setT
 		return _functionSetOnActivate.get();
 	case Functions::FunctionSetType::kOnDeactivate:
 		return _functionSetOnDeactivate.get();
-	case Functions::FunctionSetType::kOnTrigger:
-		return _functionSetOnTrigger.get();
 	default:
 		break;
 	}
@@ -51,8 +49,6 @@ bool SubMod::HasFunctionSet(Functions::FunctionSetType a_setType) const
 		return _functionSetOnActivate != nullptr;
 	case Functions::FunctionSetType::kOnDeactivate:
 		return _functionSetOnDeactivate != nullptr;
-	case Functions::FunctionSetType::kOnTrigger:
-		return _functionSetOnTrigger != nullptr;
 	default:
 		break;
 	}
@@ -73,11 +69,6 @@ bool SubMod::HasValidFunctionSet(Functions::FunctionSetType a_setType) const
 			return !_functionSetOnDeactivate->IsEmpty() && _functionSetOnDeactivate->IsValid();
 		}
 		break;
-	case Functions::FunctionSetType::kOnTrigger:
-		if (_functionSetOnTrigger) {
-			return !_functionSetOnTrigger->IsEmpty() && _functionSetOnTrigger->IsValid();
-		}
-		break;
 	default:
 		break;
 	}
@@ -87,7 +78,7 @@ bool SubMod::HasValidFunctionSet(Functions::FunctionSetType a_setType) const
 
 bool SubMod::HasAnyFunctionSet() const
 {
-	return _functionSetOnActivate || _functionSetOnDeactivate || _functionSetOnTrigger;
+	return _functionSetOnActivate || _functionSetOnDeactivate;
 }
 
 Functions::FunctionSet* SubMod::CreateOrGetFunctionSet(Functions::FunctionSetType a_setType)
@@ -103,11 +94,6 @@ Functions::FunctionSet* SubMod::CreateOrGetFunctionSet(Functions::FunctionSetTyp
 			_functionSetOnDeactivate = std::make_unique<Functions::FunctionSet>(this, a_setType);
 		}
 		return _functionSetOnDeactivate.get();
-	case Functions::FunctionSetType::kOnTrigger:
-		if (!_functionSetOnTrigger) {
-			_functionSetOnTrigger = std::make_unique<Functions::FunctionSet>(this, a_setType);
-		}
-		return _functionSetOnTrigger.get();
 	default:
 		break;
 	}
@@ -134,10 +120,6 @@ bool SubMod::IsDirty() const
 	}
 
 	if (_functionSetOnDeactivate && _functionSetOnDeactivate->IsDirtyRecursive()) {
-		return true;
-	}
-
-	if (_functionSetOnTrigger && _functionSetOnTrigger->IsDirtyRecursive()) {
 		return true;
 	}
 
@@ -512,9 +494,6 @@ void SubMod::SetDirtyRecursive(bool a_bDirty)
 	if (_functionSetOnDeactivate) {
 		_functionSetOnDeactivate->SetDirtyRecursive(a_bDirty);
 	}
-	if (_functionSetOnTrigger) {
-		_functionSetOnTrigger->SetDirtyRecursive(a_bDirty);
-	}
 }
 
 bool SubMod::HasInvalidConditions() const
@@ -525,8 +504,7 @@ bool SubMod::HasInvalidConditions() const
 bool SubMod::HasInvalidFunctions() const
 {
 	return (_functionSetOnActivate && !_functionSetOnActivate->IsValid()) ||
-	       (_functionSetOnDeactivate && !_functionSetOnDeactivate->IsValid()) ||
-	       (_functionSetOnTrigger && !_functionSetOnTrigger->IsValid());
+	       (_functionSetOnDeactivate && !_functionSetOnDeactivate->IsValid());
 }
 
 // One clip or modifier is a part of its mod's file: read again from it, and saved with the rest of it
@@ -591,8 +569,7 @@ namespace
 		return rapidjson::Value(a_text.data(), static_cast<rapidjson::SizeType>(a_text.size()), a_allocator);
 	}
 
-	constexpr std::array kFunctionSets{ std::pair{ Functions::FunctionSetType::kOnActivate, "onActivate" }, std::pair{ Functions::FunctionSetType::kOnDeactivate, "onDeactivate" },
-		std::pair{ Functions::FunctionSetType::kOnTrigger, "onTrigger" } };
+	constexpr std::array kFunctionSets{ std::pair{ Functions::FunctionSetType::kOnActivate, "onActivate" }, std::pair{ Functions::FunctionSetType::kOnDeactivate, "onDeactivate" } };
 
 	void ParseConditions(Conditions::ConditionSet* a_set, rapidjson::Value* a_array)
 	{
@@ -710,6 +687,10 @@ void SubMod::Parse(rapidjson::Value& a_value)
 				set->Add(function);
 			}
 		}
+	}
+	// The On Trigger set is no longer run: said, and dropped
+	if (a_value.IsObject() && a_value.HasMember("onTrigger")) {
+		logger::warn("storage: '{}' has an On Trigger function set, which is no longer read", _name);
 	}
 }
 

@@ -144,7 +144,6 @@ private:
 	std::unique_ptr<Channels::ChannelSet> _channelSet;
 	std::unique_ptr<Functions::FunctionSet> _functionSetOnActivate = nullptr;
 	std::unique_ptr<Functions::FunctionSet> _functionSetOnDeactivate = nullptr;
-	std::unique_ptr<Functions::FunctionSet> _functionSetOnTrigger = nullptr;
 	bool _bDirty = false;
 };
 

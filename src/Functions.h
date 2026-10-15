@@ -31,7 +31,7 @@ namespace Functions
 		ConditionFunctionComponent* conditionComponent;
 
 	protected:
-		bool RunImpl(RE::TESObjectREFR* a_refr, void* a_parentSubMod, Trigger* a_trigger) const override;
+		bool RunImpl(RE::TESObjectREFR* a_refr, void* a_parentSubMod) const override;
 	};
 
 	class RANDOMFunctionComponent : public MultiFunctionComponent
@@ -49,7 +49,7 @@ namespace Functions
 
 		bool DisplayInUI(bool a_bEditable, float a_firstColumnWidthPercent) override;
 
-		bool Run(RE::TESObjectREFR* a_refr, void* a_parentSubMod, void* a_trigger) const override;
+		bool Run(RE::TESObjectREFR* a_refr, void* a_parentSubMod) const override;
 
 		void UpdateWeightCache();
 
@@ -79,7 +79,7 @@ namespace Functions
 		RANDOMFunctionComponent* functionsComponent;
 
 	protected:
-		bool RunImpl(RE::TESObjectREFR* a_refr, void* a_parentSubMod, Trigger* a_trigger) const override;
+		bool RunImpl(RE::TESObjectREFR* a_refr, void* a_parentSubMod) const override;
 	};
 
 	class ONEFunction : public FunctionBase
@@ -98,7 +98,7 @@ namespace Functions
 		MultiFunctionComponent* functionsComponent;
 
 	protected:
-		bool RunImpl(RE::TESObjectREFR* a_refr, void* a_parentSubMod, Trigger* a_trigger) const override;
+		bool RunImpl(RE::TESObjectREFR* a_refr, void* a_parentSubMod) const override;
 	};
 
 	// ---- leaves ----------------------------------------------------------
@@ -119,7 +119,7 @@ namespace Functions
 		FormFunctionComponent* formComponent;
 
 	protected:
-		bool RunImpl(RE::TESObjectREFR* a_refr, void* a_parentSubMod, Trigger* a_trigger) const override;
+		bool RunImpl(RE::TESObjectREFR* a_refr, void* a_parentSubMod) const override;
 	};
 
 	class SendAnimEventFunction : public FunctionBase
@@ -135,7 +135,7 @@ namespace Functions
 		TextFunctionComponent* eventNameComponent;
 
 	protected:
-		bool RunImpl(RE::TESObjectREFR* a_refr, void* a_parentSubMod, Trigger* a_trigger) const override;
+		bool RunImpl(RE::TESObjectREFR* a_refr, void* a_parentSubMod) const override;
 	};
 
 	class PlayDialogueFunction : public FunctionBase
@@ -152,6 +152,6 @@ namespace Functions
 		BoolFunctionComponent* inHeadComponent;
 
 	protected:
-		bool RunImpl(RE::TESObjectREFR* a_refr, void* a_parentSubMod, Trigger* a_trigger) const override;
+		bool RunImpl(RE::TESObjectREFR* a_refr, void* a_parentSubMod) const override;
 	};
 }

@@ -2182,10 +2182,6 @@ namespace UI
 					functionsTreeNodeLabel = "On Deactivate##";
 					helpMarkerText = std::format("Functions from this set will run when this {} ends.", kindWord);
 					break;
-				case Functions::FunctionSetType::kOnTrigger:
-					functionsTreeNodeLabel = "On Trigger##";
-					helpMarkerText = std::format("Functions from this set will run when a specified animation event is called while this {} is active.", kindWord);
-					break;
 				}
 
 				ImGuiTreeNodeFlags_ treeNodeFlags = a_subMod->GetFunctionSet(a_functionSetType) ? ImGuiTreeNodeFlags_DefaultOpen : ImGuiTreeNodeFlags_None;
@@ -4651,83 +4647,6 @@ namespace UI
 								a_bOutSetDirty = true;
 							}
 						}
-					}
-				}
-
-				// triggers
-				if (a_functionSetType == Functions::FunctionSetType::kOnTrigger) {
-					std::string triggersLabel = std::format("Triggers##{}", reinterpret_cast<uintptr_t>(a_function.get()));
-					bool bIsOpen = ImGui::CollapsingHeader(triggersLabel.data(), ImGuiTreeNodeFlags_DefaultOpen);
-					ImGui::SameLine();
-					UICommon::HelpMarker("Animation events with an optional payload that will trigger this function.");
-					if (bIsOpen) {
-						ImGui::Indent();
-						uint32_t i = 0;
-						a_function->ForEachTrigger([&](const auto& a_trigger) {
-							// draw trigger
-							ImGui::TextUnformatted(a_trigger.event.data());
-							if (a_trigger.payload.length() > 0) {
-								ImGui::SameLine(0.f, 0.f);
-								ImGui::PushStyleColor(ImGuiCol_Text, UICommon::EVENT_LOG_PAYLOAD_COLOR);
-								ImGui::TextUnformatted(".");
-								ImGui::SameLine(0.f, 0.f);
-								UICommon::TextUnformattedEllipsis(a_trigger.payload.data());
-								ImGui::PopStyleColor();
-							}
-
-							// remove trigger button
-							UICommon::SecondColumn(_firstColumnWidthPercent);
-							std::string buttonLabel = std::format("Delete trigger##{}{}", reinterpret_cast<uintptr_t>(a_function.get()), i++);
-							if (ImGui::Button(buttonLabel.data())) {
-								ModRegistry::GetSingleton().QueueJob<Jobs::RemoveTriggerJob>(a_function, a_functionSet, a_trigger);
-								a_functionSet->SetDirty(true);
-								a_bOutSetDirty = true;
-							}
-							return RE::BSVisit::BSVisitControl::kContinue;
-						});
-
-						// add new trigger
-						if (a_editMode > EditMode::kNone) {
-							constexpr auto popupName = "Adding new trigger"sv;
-							std::string buttonLabel = std::format("Add new trigger##{}", reinterpret_cast<uintptr_t>(a_function.get()));
-							if (ImGui::Button(buttonLabel.data())) {
-								const auto popupPos = ImGui::GetCursorScreenPos();
-								ImGui::SetNextWindowPos(popupPos);
-								ImGui::OpenPopup(popupName.data());
-							}
-
-							if (ImGui::BeginPopupModal(popupName.data(), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-								static std::string eventBuffer;
-								static std::string payloadBuffer;
-								ImGui::InputTextWithHint("##NewTriggerEvent", "Event name", &eventBuffer, ImGuiInputTextFlags_CharsNoBlank);
-								ImGui::SameLine();
-								ImGui::TextUnformatted(".");
-								ImGui::SameLine();
-								ImGui::InputTextWithHint("##NewTriggerPayload", "Payload (optional)", &payloadBuffer, ImGuiInputTextFlags_CharsNoBlank);
-								std::string addButtonLabel = std::format("Add trigger##{}", reinterpret_cast<uintptr_t>(a_function.get()));
-								ImGui::BeginDisabled(eventBuffer.empty());
-								if (ImGui::Button(addButtonLabel.data())) {
-									auto trigger = Functions::Trigger(eventBuffer.data(), payloadBuffer.data());
-									ModRegistry::GetSingleton().QueueJob<Jobs::AddTriggerJob>(a_function, a_functionSet, trigger);
-									a_functionSet->SetDirty(true);
-									a_bOutSetDirty = true;
-									eventBuffer.clear();
-									payloadBuffer.clear();
-									ImGui::CloseCurrentPopup();
-								}
-								ImGui::EndDisabled();
-								ImGui::SetItemDefaultFocus();
-								ImGui::SameLine();
-								if (ImGui::Button("Cancel")) {
-									eventBuffer.clear();
-									payloadBuffer.clear();
-									ImGui::CloseCurrentPopup();
-								}
-								ImGui::EndPopup();
-							}
-						}
-
-						ImGui::Unindent();
 					}
 				}
 

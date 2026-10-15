@@ -27,20 +27,9 @@ namespace Functions
 			component->InitializeComponent(a_value);
 		}
 
-		// triggers
-		if (const auto triggersIt = object.FindMember("triggers"); triggersIt != object.MemberEnd() && triggersIt->value.IsArray()) {
-			for (const auto& triggerObject : triggersIt->value.GetArray()) {
-				if (triggerObject.IsObject()) {
-					Trigger trigger;
-					if (const auto eventIt = triggerObject.FindMember("event"); eventIt != triggerObject.MemberEnd() && eventIt->value.IsString()) {
-						trigger.event = eventIt->value.GetString();
-					}
-					if (const auto payloadIt = triggerObject.FindMember("payload"); payloadIt != triggerObject.MemberEnd() && payloadIt->value.IsString()) {
-						trigger.payload = payloadIt->value.GetString();
-					}
-					_triggers.emplace(trigger);
-				}
-			}
+		// Animation event triggers are no longer run: said, and dropped
+		if (object.HasMember("triggers")) {
+			logger::warn("storage: function '{}' has animation event triggers, which are no longer read", GetName().data());
 		}
 	}
 
@@ -75,27 +64,6 @@ namespace Functions
 		for (auto& component : _components) {
 			component->SerializeComponent(&value, a_allocator);
 		}
-
-		// triggers
-		if (!_triggers.empty()) {
-			if (!GetParentSet() || GetParentSet()->GetFunctionSetType() == Functions::FunctionSetType::kOnTrigger || GetParentSet()->GetFunctionSetType() == Functions::FunctionSetType::kNone) {
-				rapidjson::Value triggersValue = rapidjson::Value(rapidjson::kArrayType);
-
-				for (auto& trigger : _triggers) {
-					rapidjson::Value triggerValue = rapidjson::Value(rapidjson::kObjectType);
-
-					rapidjson::Value eventValue(trigger.event.data(), static_cast<rapidjson::SizeType>(trigger.event.length()), allocator);
-					triggerValue.AddMember("event", eventValue, allocator);
-
-					rapidjson::Value payloadValue(trigger.payload.data(), static_cast<rapidjson::SizeType>(trigger.payload.length()), allocator);
-					triggerValue.AddMember("payload", payloadValue, allocator);
-
-					triggersValue.PushBack(triggerValue, allocator);
-				}
-
-				value.AddMember("triggers", triggersValue, allocator);
-			}
-		}
 	}
 
 	void FunctionBase::PostInitialize()
@@ -120,62 +88,15 @@ namespace Functions
 		return result.get();
 	}
 
-	bool FunctionBase::HasTrigger(const RE::BSString& a_trigger, const RE::BSString& a_payload) const
-	{
-		ReadLocker locker(_triggersLock);
-
-		return _triggers.contains({ a_trigger, a_payload });
-	}
-
-	void FunctionBase::AddTrigger(const RE::BSString& a_trigger, const RE::BSString& a_payload)
-	{
-		WriteLocker locker(_triggersLock);
-
-		_triggers.emplace(Trigger(a_trigger, a_payload));
-	}
-
-	void FunctionBase::RemoveTrigger(const RE::BSString& a_trigger, const RE::BSString& a_payload)
-	{
-		WriteLocker locker(_triggersLock);
-
-		_triggers.erase({ a_trigger, a_payload });
-	}
-
-	RE::BSVisit::BSVisitControl FunctionBase::ForEachTrigger(const std::function<RE::BSVisit::BSVisitControl(const Trigger&)>& a_func) const
-	{
-		using Result = RE::BSVisit::BSVisitControl;
-
-		ReadLocker locker(_triggersLock);
-
-		auto result = Result::kContinue;
-
-		for (auto& trigger : _triggers) {
-			result = a_func(trigger);
-			if (result == Result::kStop) {
-				return result;
-			}
-		}
-
-		return result;
-	}
-
-	bool FunctionSet::Run(RE::TESObjectREFR* a_refr, SubMod* a_parentSubMod, Trigger* a_trigger) const
+	bool FunctionSet::Run(RE::TESObjectREFR* a_refr, SubMod* a_parentSubMod) const
 	{
 		ReadLocker locker(_lock);
 
 		bool bRanFunction = false;
 
 		for (auto& function : _entries) {
-			if (GetFunctionSetType() == FunctionSetType::kOnTrigger) {
-				if (a_trigger && function->HasTrigger(a_trigger->event, a_trigger->payload)) {
-					if (function->Run(a_refr, a_parentSubMod, a_trigger)) {
-						bRanFunction = true;
-					}
-				}
-			} else {
-				if (function->Run(a_refr, a_parentSubMod, a_trigger)) {
-					bRanFunction = true;
-				}
+			if (function->Run(a_refr, a_parentSubMod)) {
+				bRanFunction = true;
 			}
 		}
 
@@ -325,9 +246,9 @@ namespace Functions
 		return functionSet->NumText().data();
 	}
 
-	bool MultiFunctionComponent::Run(RE::TESObjectREFR* a_refr, void* a_parentSubMod, void* a_trigger) const
+	bool MultiFunctionComponent::Run(RE::TESObjectREFR* a_refr, void* a_parentSubMod) const
 	{
-		return functionSet->Run(a_refr, static_cast<SubMod*>(a_parentSubMod), static_cast<Trigger*>(a_trigger));
+		return functionSet->Run(a_refr, static_cast<SubMod*>(a_parentSubMod));
 	}
 
 	RE::BSVisit::BSVisitControl MultiFunctionComponent::ForEachFunction(const std::function<RE::BSVisit::BSVisitControl(std::unique_ptr<IFunction>&)>& a_func) const
@@ -508,11 +429,11 @@ namespace Functions
 		return !conditionSet->IsEmpty() && conditionSet->IsValid() && !functionSet->IsEmpty() && functionSet->IsValid();
 	}
 
-	bool ConditionFunctionComponent::TryRun(RE::TESObjectREFR* a_refr, void* a_parentSubMod, Trigger* a_trigger /*= nullptr*/) const
+	bool ConditionFunctionComponent::TryRun(RE::TESObjectREFR* a_refr, void* a_parentSubMod) const
 	{
 		// As the actor's latest tick answered the list
 		if (Scheduler::FunctionConditionsHold(conditionSet.get(), a_refr)) {
-			return functionSet->Run(a_refr, static_cast<SubMod*>(a_parentSubMod), a_trigger);
+			return functionSet->Run(a_refr, static_cast<SubMod*>(a_parentSubMod));
 		}
 
 		return false;

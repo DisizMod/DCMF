@@ -120,9 +120,9 @@ namespace Functions
 
 	// ---- structure -------------------------------------------------------
 
-	bool CONDITIONFunction::RunImpl(RE::TESObjectREFR* a_refr, void* a_parentSubMod, Trigger* a_trigger) const
+	bool CONDITIONFunction::RunImpl(RE::TESObjectREFR* a_refr, void* a_parentSubMod) const
 	{
-		return conditionComponent->TryRun(a_refr, a_parentSubMod, a_trigger);
+		return conditionComponent->TryRun(a_refr, a_parentSubMod);
 	}
 
 	void RANDOMFunctionComponent::InitializeComponent(void* a_value)
@@ -200,7 +200,7 @@ namespace Functions
 		return bSetDirty;
 	}
 
-	bool RANDOMFunctionComponent::Run(RE::TESObjectREFR* a_refr, void* a_parentSubMod, void* a_trigger) const
+	bool RANDOMFunctionComponent::Run(RE::TESObjectREFR* a_refr, void* a_parentSubMod) const
 	{
 		ReadLocker locker(_lock);
 
@@ -217,7 +217,7 @@ namespace Functions
 		size_t i = 0;
 		functionSet->ForEach([&](const std::unique_ptr<IFunction>& a_function) {
 			if (i == index) {
-				if (a_function->Run(a_refr, a_parentSubMod, static_cast<Trigger*>(a_trigger))) {
+				if (a_function->Run(a_refr, a_parentSubMod)) {
 					bRanFunction = true;
 				}
 				return RE::BSVisit::BSVisitControl::kStop;
@@ -266,17 +266,17 @@ namespace Functions
 		}
 	}
 
-	bool RANDOMFunction::RunImpl(RE::TESObjectREFR* a_refr, void* a_parentSubMod, Trigger* a_trigger) const
+	bool RANDOMFunction::RunImpl(RE::TESObjectREFR* a_refr, void* a_parentSubMod) const
 	{
-		return functionsComponent->Run(a_refr, a_parentSubMod, a_trigger);
+		return functionsComponent->Run(a_refr, a_parentSubMod);
 	}
 
-	bool ONEFunction::RunImpl(RE::TESObjectREFR* a_refr, void* a_parentSubMod, Trigger* a_trigger) const
+	bool ONEFunction::RunImpl(RE::TESObjectREFR* a_refr, void* a_parentSubMod) const
 	{
-		return functionsComponent->Run(a_refr, a_parentSubMod, a_trigger);
+		return functionsComponent->Run(a_refr, a_parentSubMod);
 	}
 
-	bool PlaySoundFunction::RunImpl(RE::TESObjectREFR* a_refr, void*, Trigger*) const
+	bool PlaySoundFunction::RunImpl(RE::TESObjectREFR* a_refr, void*) const
 	{
 		// The descriptor's sound, following the ref's 3D
 		if (const auto form = formComponent->GetTESFormValue()) {
@@ -300,7 +300,7 @@ namespace Functions
 		AnimationGraph::SetEventPicker(eventNameComponent->text);
 	}
 
-	bool SendAnimEventFunction::RunImpl(RE::TESObjectREFR* a_refr, void*, Trigger*) const
+	bool SendAnimEventFunction::RunImpl(RE::TESObjectREFR* a_refr, void*) const
 	{
 		if (!a_refr) {
 			logger::warn("SendAnimEvent: no reference to send '{}' to", eventNameComponent->GetTextValue().c_str());
@@ -374,7 +374,7 @@ namespace Functions
 		inHeadComponent = AddComponent<BoolFunctionComponent>("In head", "Spoken in the player's head, as a thought, rather than from the ref.");
 	}
 
-	bool PlayDialogueFunction::RunImpl(RE::TESObjectREFR* a_refr, void* a_parentSubMod, Trigger*) const
+	bool PlayDialogueFunction::RunImpl(RE::TESObjectREFR* a_refr, void* a_parentSubMod) const
 	{
 		auto* topic = topicComponent->GetTESFormValue() ? topicComponent->GetTESFormValue()->As<RE::TESTopic>() : nullptr;
 		if (!a_refr || !topic) {

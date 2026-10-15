@@ -82,26 +82,6 @@ namespace Jobs
 		targetSet->Move(sourceFunction, sourceSet, targetFunction, bInsertAfter);
 	}
 
-	void AddTriggerJob::Run()
-	{
-		if (func) {
-			func->AddTrigger(trigger.event, trigger.payload);
-			if (functionSet) {
-				functionSet->SetDirty(true);
-			}
-		}
-	}
-
-	void RemoveTriggerJob::Run()
-	{
-		if (func) {
-			func->RemoveTrigger(trigger.event, trigger.payload);
-			if (functionSet) {
-				functionSet->SetDirty(true);
-			}
-		}
-	}
-
 	void ClearConditionSetJob::Run()
 	{
 		conditionSet->Clear();

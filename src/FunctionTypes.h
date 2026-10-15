@@ -34,33 +34,13 @@ namespace Functions
 		kCustom
 	};
 
-	struct Trigger
-	{
-		RE::BSString event{};
-		RE::BSString payload{};
-
-		Trigger() = default;
-
-		Trigger(const RE::BSString& a_event, const RE::BSString& a_payload) :
-			event(a_event), payload(a_payload)
-		{}
-
-		bool operator<(const Trigger& a_other) const
-		{
-			if (std::string_view(event.data()) == std::string_view(a_other.event.data())) {
-				return std::string_view(payload.data()) < std::string_view(a_other.payload.data());
-			}
-			return std::string_view(event.data()) < std::string_view(a_other.event.data());
-		}
-	};
-
 	// The parent class of all functions
 	class IFunction
 	{
 	public:
 		virtual ~IFunction() = default;
 
-		virtual bool Run(RE::TESObjectREFR* a_refr, void* a_parentSubMod, Trigger* a_trigger = nullptr) const = 0;
+		virtual bool Run(RE::TESObjectREFR* a_refr, void* a_parentSubMod) const = 0;
 
 		virtual void Initialize(void* a_value) = 0;                                                                // rapidjson::Value* a_value
 		virtual void Serialize(void* a_value, void* a_allocator) = 0;  // rapidjson::Value* a_value, rapidjson::Document::AllocatorType* a_allocator
@@ -88,16 +68,11 @@ namespace Functions
 		[[nodiscard]] virtual bool IsDeprecated() const { return false; }
 		[[nodiscard]] virtual RE::TESObjectREFR* GetRefrToEvaluate(RE::TESObjectREFR* a_refr) const { return a_refr; }
 
-		[[nodiscard]] virtual bool HasTrigger(const RE::BSString& a_trigger, const RE::BSString& a_payload = nullptr) const = 0;
-		virtual void AddTrigger(const RE::BSString& a_trigger, const RE::BSString& a_payload = nullptr) = 0;
-		virtual void RemoveTrigger(const RE::BSString& a_trigger, const RE::BSString& a_payload = nullptr) = 0;
-		virtual RE::BSVisit::BSVisitControl ForEachTrigger(const std::function<RE::BSVisit::BSVisitControl(const Trigger&)>& a_func) const = 0;
-
 		[[nodiscard]] FunctionSet* GetParentSet() const { return _parentSet; }
 		void SetParentSet(FunctionSet* a_set) { _parentSet = a_set; }
 
 	protected:
-		virtual bool RunImpl(RE::TESObjectREFR* a_refr, void* a_subMod, Trigger* a_trigger = nullptr) const = 0;
+		virtual bool RunImpl(RE::TESObjectREFR* a_refr, void* a_subMod) const = 0;
 
 		FunctionSet* _parentSet = nullptr;
 
@@ -161,7 +136,7 @@ namespace Functions
 		[[nodiscard]] RE::BSString GetDefaultDescription() const override { return DEFAULT_DESCRIPTION; }
 
 		[[nodiscard]] virtual FunctionSet* GetFunctions() const = 0;
-		[[nodiscard]] virtual bool Run(RE::TESObjectREFR* a_refr, void* a_parentSubMod, void* a_trigger) const = 0;
+		[[nodiscard]] virtual bool Run(RE::TESObjectREFR* a_refr, void* a_parentSubMod) const = 0;
 		virtual RE::BSVisit::BSVisitControl ForEachFunction(const std::function<RE::BSVisit::BSVisitControl(std::unique_ptr<IFunction>&)>& a_func) const = 0;
 	};
 
@@ -281,7 +256,7 @@ namespace Functions
 
 		[[nodiscard]] virtual Conditions::ConditionSet* GetConditions() const = 0;
 		[[nodiscard]] virtual FunctionSet* GetFunctions() const = 0;
-		virtual bool TryRun(RE::TESObjectREFR* a_refr, void* a_parentSubMod, Trigger* a_trigger = nullptr) const = 0;
+		virtual bool TryRun(RE::TESObjectREFR* a_refr, void* a_parentSubMod) const = 0;
 		virtual RE::BSVisit::BSVisitControl ForEachCondition(const std::function<RE::BSVisit::BSVisitControl(std::unique_ptr<Conditions::ICondition>&)>& a_func) const = 0;
 		virtual RE::BSVisit::BSVisitControl ForEachFunction(const std::function<RE::BSVisit::BSVisitControl(std::unique_ptr<IFunction>&)>& a_func) const = 0;
 	};

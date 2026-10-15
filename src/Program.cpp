@@ -426,7 +426,7 @@ namespace Program
 						return RE::BSVisit::BSVisitControl::kContinue;
 					});
 				};
-				for (const auto type : { Functions::FunctionSetType::kOnActivate, Functions::FunctionSetType::kOnDeactivate, Functions::FunctionSetType::kOnTrigger }) {
+				for (const auto type : { Functions::FunctionSetType::kOnActivate, Functions::FunctionSetType::kOnDeactivate }) {
 					functions(a_subMod->GetFunctionSet(type));
 				}
 				if (a_subMod->GetKind() == SubModKind::kClip) {

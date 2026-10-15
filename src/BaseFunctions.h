@@ -14,10 +14,10 @@ namespace Functions
 	class FunctionBase : public IFunction
 	{
 	public:
-		bool Run(RE::TESObjectREFR* a_refr, void* a_parentSubMod, Trigger* a_trigger = nullptr) const override
+		bool Run(RE::TESObjectREFR* a_refr, void* a_parentSubMod) const override
 		{
 			if (!_bDisabled) {
-				return RunImpl(a_refr, a_parentSubMod, a_trigger);
+				return RunImpl(a_refr, a_parentSubMod);
 			}
 
 			return false;
@@ -40,10 +40,6 @@ namespace Functions
 		[[nodiscard]] IFunctionComponent* GetComponent(uint32_t a_index) const override;
 		IFunctionComponent* AddComponent(FunctionComponentFactory a_factory, const char* a_name, const char* a_description = "") override;
 
-		[[nodiscard]] bool HasTrigger(const RE::BSString& a_trigger, const RE::BSString& a_payload) const override;
-		void AddTrigger(const RE::BSString& a_trigger, const RE::BSString& a_payload) override;
-		void RemoveTrigger(const RE::BSString& a_trigger, const RE::BSString& a_payload) override;
-		RE::BSVisit::BSVisitControl ForEachTrigger(const std::function<RE::BSVisit::BSVisitControl(const Trigger&)>& a_func) const override;
 
 		// Anything past the description goes to the component's own constructor,
 		// as it does on the condition side.
@@ -73,14 +69,11 @@ namespace Functions
 	protected:
 		FunctionBase() = default;
 
-		bool RunImpl(RE::TESObjectREFR* a_refr, void* a_parentSubMod, Trigger* a_trigger) const override = 0;
+		bool RunImpl(RE::TESObjectREFR* a_refr, void* a_parentSubMod) const override = 0;
 
 		bool _bDisabled = false;
 
 		std::vector<std::unique_ptr<IFunctionComponent>> _components;
-
-		mutable SharedLock _triggersLock;
-		std::set<Trigger> _triggers;
 
 		std::string _comment;
 	};
@@ -89,8 +82,7 @@ namespace Functions
 	{
 		kNone,
 		kOnActivate,
-		kOnDeactivate,
-		kOnTrigger
+		kOnDeactivate
 	};
 
 	class FunctionSet : public Set<IFunction, FunctionSet>
@@ -107,7 +99,7 @@ namespace Functions
 		FunctionSet(IMultiFunctionComponent* a_parentMultiFunctionComponent) :
 			_parentMultiFunctionComponent(a_parentMultiFunctionComponent) {}
 
-		bool Run(RE::TESObjectREFR* a_refr, SubMod* a_parentSubMod, Trigger* a_trigger = nullptr) const;
+		bool Run(RE::TESObjectREFR* a_refr, SubMod* a_parentSubMod) const;
 
 		void SetAsParentImpl(std::unique_ptr<IFunction>& a_function);
 		[[nodiscard]] bool IsChildOfImpl(IFunction* a_function);
@@ -145,7 +137,7 @@ namespace Functions
 		[[nodiscard]] bool IsValid() const override { return !functionSet->IsEmpty() && functionSet->IsValid(); }
 
 		[[nodiscard]] FunctionSet* GetFunctions() const override { return functionSet.get(); }
-		bool Run(RE::TESObjectREFR* a_refr, void* a_parentSubMod, void* a_trigger) const override;
+		bool Run(RE::TESObjectREFR* a_refr, void* a_parentSubMod) const override;
 		RE::BSVisit::BSVisitControl ForEachFunction(const std::function<RE::BSVisit::BSVisitControl(std::unique_ptr<IFunction>&)>& a_func) const override;
 
 		std::unique_ptr<FunctionSet> functionSet;
@@ -313,7 +305,7 @@ namespace Functions
 
 		[[nodiscard]] Conditions::ConditionSet* GetConditions() const { return conditionSet.get(); }
 		[[nodiscard]] FunctionSet* GetFunctions() const { return functionSet.get(); }
-		bool TryRun(RE::TESObjectREFR* a_refr, void* a_parentSubMod, Trigger* a_trigger = nullptr) const override;
+		bool TryRun(RE::TESObjectREFR* a_refr, void* a_parentSubMod) const override;
 		RE::BSVisit::BSVisitControl ForEachCondition(const std::function<RE::BSVisit::BSVisitControl(std::unique_ptr<Conditions::ICondition>&)>& a_func) const override;
 		RE::BSVisit::BSVisitControl ForEachFunction(const std::function<RE::BSVisit::BSVisitControl(std::unique_ptr<IFunction>&)>& a_func) const override;
 
