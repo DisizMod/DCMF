@@ -1,0 +1,22 @@
+{
+  "bodies": [
+    {
+      "name": "COCO CBBE",
+      "uv": "CBBE",
+      "matches": [
+        "[COCO 3BBB V6]Body_A",
+        "[COCO]3Bsmp_BodyV4_A",
+        "[COCO]CBBE_Vagina_03"
+      ]
+    },
+    {
+      "name": "COCO UNP",
+      "uv": "UNP",
+      "matches": [
+        "[COCO 3BBB V6]Body_B",
+        "[COCO]3Bsmp_BodyV4_B",
+        "[COCO]UUNP_Vagina_02"
+      ]
+    }
+  ]
+}

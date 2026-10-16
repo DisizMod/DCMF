@@ -27,14 +27,19 @@ namespace Conditions
 
 namespace Program
 {
-	// Who a reading is taken off: the actor, the player, or a target of the one before, as TARGET and PLAYER nest
+	// Who a reading is taken off: the actor, the player, or a target of the one before, as TARGET and PLAYER nest; or each
+	// actor detecting the one before, or each it detects, as DETECTED_BY and DETECTS nest
 	struct Step
 	{
 		enum class Kind : std::uint8_t
 		{
 			kPlayer,
-			kTarget
+			kTarget,
+			kDetectors,
+			kDetected
 		};
+
+		[[nodiscard]] bool IsGroup() const { return kind == Kind::kDetectors || kind == Kind::kDetected; }
 
 		Kind kind = Kind::kPlayer;
 		std::int32_t targetType = 0;  // Utils::TargetType, for a target
@@ -53,6 +58,9 @@ namespace Program
 		std::function<float(RE::TESObjectREFR*)> read;
 		bool bSet = false;  // read into the facts' sets rather than their values
 		std::function<void(RE::TESObjectREFR*, std::vector<std::uint64_t>&)> readSet;
+		std::int32_t group = -1;  // into Compiled::groups: read once per member of the detection block it sits in
+		// A pair's reading: the actor the block is about, and the member
+		std::function<float(RE::TESObjectREFR* a_self, RE::TESObjectREFR* a_other)> readPair;
 	};
 
 	// One step of a test, answered in Evaluate from the probes' values and nothing else
@@ -68,7 +76,8 @@ namespace Program
 		kOne,       // exactly one of children; none is false
 		kHasAny,    // the set probe holds any member of set
 		kHasAll,    // the set probe holds every member of set
-		kMeets      // the set probe and the set probe at set share a member
+		kMeets,     // the set probe and the set probe at set share a member
+		kSome       // a, answered once per member of the group at set; any holds
 	};
 
 	struct Node
@@ -81,6 +90,7 @@ namespace Program
 		std::uint32_t b = 0;
 		std::uint32_t set = 0;  // into Compiled::sets
 		std::vector<std::uint32_t> children;
+		std::int32_t group = -1;  // reads a member of this group: answered by the kSome over it, not in the pass
 	};
 
 	// A node, as the builder hands it back
@@ -103,6 +113,8 @@ namespace Program
 	struct Compiled
 	{
 		std::vector<std::vector<Step>> subjects{ {} };  // the actor itself first
+		std::vector<std::int32_t> subjectGroups{ -1 };   // each subject's detection block, -1 when it sits in none
+		std::vector<std::vector<Step>> groups;          // the steps to each detection block, its own last
 		std::vector<Probe> probes;
 		std::vector<Node> nodes;  // each after the nodes it reads
 		std::vector<Rule> rules;
@@ -133,6 +145,13 @@ namespace Program
 		[[nodiscard]] Expr Read(std::string a_key, std::function<float(RE::TESObjectREFR*)> a_read);
 		// A reading off the world, the same for every actor
 		[[nodiscard]] Expr ReadWorld(std::string a_key, std::function<float()> a_read);
+		// A reading off the actor a detection block is about and each of its members; none outside a block
+		[[nodiscard]] std::optional<Expr> ReadPair(std::string a_key, std::function<float(RE::TESObjectREFR* a_self, RE::TESObjectREFR* a_other)> a_read);
+
+		// The detection block the rows being compiled sit in, if any
+		[[nodiscard]] std::optional<std::int32_t> Group();
+		// Whether any member of the group answers the child
+		[[nodiscard]] Expr Some(Expr a_child, std::int32_t a_group);
 
 		[[nodiscard]] Expr Constant(float a_value);
 		[[nodiscard]] Expr True() { return Constant(1.f); }
@@ -195,8 +214,19 @@ namespace Program
 	// Main thread: walks the registered mods and compiles every clip and modifier's conditions
 	void Compile(Compiled& a_out);
 
-	// Main thread: the subjects an actor's readings are taken off, the actor first; empty where there is none
+	// Main thread: the subjects an actor's readings are taken off, the actor first; empty where there is none, and for a
+	// subject in a detection block, whose readings are taken off each member
 	void ResolveSubjects(const Compiled& a_program, RE::TESObjectREFR* a_actor, std::vector<RE::TESObjectREFRPtr>& a_out);
+
+	// Main thread: who a step after the first names, from the one before; none for a detection block's step
+	[[nodiscard]] RE::TESObjectREFRPtr Follow(const Step& a_step, RE::TESObjectREFRPtr a_from);
+
+	// Pure. A node inside a detection block answered for each member of its group: the first member it holds for, and
+	// the value it has there; none when it holds for no member
+	[[nodiscard]] std::optional<std::pair<std::uint32_t, float>> MemberAnswer(const Compiled& a_program, const Facts::WorldFacts& a_world, const Facts::ActorFacts& a_actor, const std::vector<float>& a_nodeValues, std::uint32_t a_node);
+
+	// Pure. The first member of a detection block's group answering it, by FormID; none when no member does
+	[[nodiscard]] std::optional<std::uint32_t> FirstMember(const Compiled& a_program, const Facts::WorldFacts& a_world, const Facts::ActorFacts& a_actor, const std::vector<float>& a_nodeValues, std::uint32_t a_node);
 
 	// Pure. Answers the nodes for one actor from the world's and the actor's readings, then every rule: the live nodes, or
 	// every node when the actor is traced, so a row merged away still shows its own answer

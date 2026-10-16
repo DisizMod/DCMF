@@ -251,7 +251,7 @@ namespace Conditions
 	};
 
 	// The worn pickers' group on top: what the reference the editor inspects wears now
-	void SetWornFormPicker(FormConditionComponent* a_component);
+	void SetWornFormPicker(Components::TESFormValue<RE::TESForm>& a_form);
 	void SetWornNamePicker(TextConditionComponent* a_component);
 
 	class IsWornCondition : public ConditionBase
@@ -261,7 +261,7 @@ namespace Conditions
 		{
 			formComponent = AddComponent<FormConditionComponent>("Form", "The form that should be worn.");
 			formComponent->form.SetFormTypeFilter({ RE::FormType::Armor, RE::FormType::Weapon, RE::FormType::Ammo, RE::FormType::Light });
-			SetWornFormPicker(formComponent);
+			SetWornFormPicker(formComponent->form);
 		}
 
 		void InitializeLegacy(const char* a_argument) override { formComponent->form.ParseLegacy(a_argument); }
@@ -2192,6 +2192,124 @@ namespace Conditions
 		[[nodiscard]] Program::Expr Compile(Program::Builder& a_builder) const override;
 
 		RE::TESObjectREFRPtr GetTarget(RE::TESObjectREFR* a_refr) const;
+	};
+
+	// DETECTED_BY and DETECTS: the rows inside answered for each actor detecting the ref, or each it detects; any holds
+	class DetectionBlockCondition : public ConditionBase
+	{
+	public:
+		explicit DetectionBlockCondition(bool a_bDetectedBy) :
+			_bDetectedBy(a_bDetectedBy)
+		{
+			conditionsComponent = AddComponent<MultiConditionComponent>("Conditions");
+		}
+
+		[[nodiscard]] RE::BSString GetArgument() const override { return conditionsComponent->GetArgument(); }
+		[[nodiscard]] constexpr REL::Version GetRequiredVersion() const override { return { 1, 4, 0 }; }
+
+		// Not inside another: its actors are found off one actor, not off each of a block's
+		[[nodiscard]] bool IsValid() const override;
+
+		MultiConditionComponent* conditionsComponent;
+
+	protected:
+		[[nodiscard]] Program::Expr Compile(Program::Builder& a_builder) const override;
+
+		bool _bDetectedBy;
+	};
+
+	class DETECTED_BYCondition : public DetectionBlockCondition
+	{
+	public:
+		DETECTED_BYCondition() :
+			DetectionBlockCondition(true) {}
+
+		[[nodiscard]] RE::BSString GetName() const override { return "DETECTED_BY"sv.data(); }
+		[[nodiscard]] RE::BSString GetDescription() const override { return "Checks if an actor that fulfills all of the child conditions detects the ref. The child conditions are evaluated for that actor."sv.data(); }
+	};
+
+	class DETECTSCondition : public DetectionBlockCondition
+	{
+	public:
+		DETECTSCondition() :
+			DetectionBlockCondition(false) {}
+
+		[[nodiscard]] RE::BSString GetName() const override { return "DETECTS"sv.data(); }
+		[[nodiscard]] RE::BSString GetDescription() const override { return "Checks if the ref detects an actor that fulfills all of the child conditions. The child conditions are evaluated for that actor."sv.data(); }
+	};
+
+	// A test of the ref and the actor a detection block is answering for; never true outside one
+	class DetectionPairCondition : public ConditionBase
+	{
+	public:
+		[[nodiscard]] constexpr REL::Version GetRequiredVersion() const override { return { 1, 4, 0 }; }
+		[[nodiscard]] bool IsValid() const override;
+	};
+
+	class DetectionDistanceCondition : public DetectionPairCondition
+	{
+	public:
+		DetectionDistanceCondition()
+		{
+			comparisonComponent = AddComponent<ComparisonConditionComponent>("Comparison");
+			numericComponent = AddComponent<NumericConditionComponent>("Distance");
+		}
+
+		[[nodiscard]] RE::BSString GetArgument() const override;
+		[[nodiscard]] RE::BSString GetName() const override { return "DetectionDistance"sv.data(); }
+		[[nodiscard]] RE::BSString GetDescription() const override { return "Tests the distance between the ref and the detecting or detected actor. Only usable inside DETECTED_BY or DETECTS."sv.data(); }
+
+		ComparisonConditionComponent* comparisonComponent;
+		NumericConditionComponent* numericComponent;
+
+	protected:
+		[[nodiscard]] Program::Expr Compile(Program::Builder& a_builder) const override;
+	};
+
+	class DetectionRelationshipCondition : public DetectionPairCondition
+	{
+	public:
+		DetectionRelationshipCondition()
+		{
+			comparisonComponent = AddComponent<ComparisonConditionComponent>("Comparison");
+			numericComponent = AddComponent<NumericConditionComponent>("Relationship", "-4 archnemesis, -3 enemy, -2 foe, -1 rival, 0 acquaintance, 1 friend, 2 confidant, 3 ally, 4 lover.");
+		}
+
+		[[nodiscard]] RE::BSString GetArgument() const override;
+		[[nodiscard]] RE::BSString GetName() const override { return "DetectionRelationship"sv.data(); }
+		[[nodiscard]] RE::BSString GetDescription() const override { return "Tests the relationship between the ref and the detecting or detected actor. Only usable inside DETECTED_BY or DETECTS."sv.data(); }
+
+		ComparisonConditionComponent* comparisonComponent;
+		NumericConditionComponent* numericComponent;
+
+	protected:
+		[[nodiscard]] Program::Expr Compile(Program::Builder& a_builder) const override;
+	};
+
+	class DetectionAngleCondition : public DetectionPairCondition
+	{
+	public:
+		DetectionAngleCondition()
+		{
+			swapComponent = AddComponent<BoolConditionComponent>("Swap actor", "Off, the angle is from the ref. On, from the detecting actor in DETECTED_BY, or the detected one in DETECTS.");
+			comparisonComponent = AddComponent<ComparisonConditionComponent>("Comparison");
+			numericComponent = AddComponent<NumericConditionComponent>("Angle in degrees", "The absolute angle from the direction the actor faces.");
+			rightComponent = AddComponent<BoolConditionComponent>("Right side only", "Only when the other actor is on the actor's right.");
+			leftComponent = AddComponent<BoolConditionComponent>("Left side only", "Only when the other actor is on the actor's left.");
+		}
+
+		[[nodiscard]] RE::BSString GetArgument() const override;
+		[[nodiscard]] RE::BSString GetName() const override { return "DetectionAngle"sv.data(); }
+		[[nodiscard]] RE::BSString GetDescription() const override { return "Tests the angle from the ref to the detecting or detected actor. Only usable inside DETECTED_BY or DETECTS."sv.data(); }
+
+		BoolConditionComponent* swapComponent;
+		ComparisonConditionComponent* comparisonComponent;
+		NumericConditionComponent* numericComponent;
+		BoolConditionComponent* rightComponent;
+		BoolConditionComponent* leftComponent;
+
+	protected:
+		[[nodiscard]] Program::Expr Compile(Program::Builder& a_builder) const override;
 	};
 
 	class PLAYERCondition : public ConditionBase

@@ -37,7 +37,8 @@ namespace ClipPlayer
 		kAnimationEnd,
 		kAnimationEvent,  // the graph sent an event, its name lowercase in the firing's animation
 		kModifierActivated,
-		kModifierDeactivated
+		kModifierDeactivated,
+		kModEvent  // an SKSE mod event, its name in the firing's animation and its text argument in the replacer
 	};
 
 	// Main thread, once the game's data is loaded: the hit, death and dialogue events listened to

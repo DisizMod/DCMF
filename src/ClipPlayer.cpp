@@ -182,6 +182,11 @@ namespace ClipPlayer
 			if (auto* graphEvent = dynamic_cast<Triggers::OnAnimationEventTrigger*>(a_trigger)) {
 				return event == Event::kAnimationEvent && Utils::CompareStringsIgnoreCase(graphEvent->event->value.GetValue(), a_firing.animation);
 			}
+			if (auto* modEvent = dynamic_cast<Triggers::OnModEventTrigger*>(a_trigger)) {
+				const auto text = modEvent->text->value.GetValue();
+				return event == Event::kModEvent && Utils::CompareStringsIgnoreCase(modEvent->event->value.GetValue(), a_firing.animation) &&
+				       (text.empty() || Utils::CompareStringsIgnoreCase(text, a_firing.replacer));
+			}
 			if (auto* activated = dynamic_cast<Triggers::OnModifierActivatedTrigger*>(a_trigger)) {
 				return event == Event::kModifierActivated && activated->modifier->Names(a_firing.modifier, a_mod);
 			}
@@ -361,9 +366,23 @@ namespace ClipPlayer
 		class Sink :
 			public RE::BSTEventSink<RE::TESHitEvent>,
 			public RE::BSTEventSink<RE::TESDeathEvent>,
-			public RE::BSTEventSink<RE::TESTopicInfoEvent>
+			public RE::BSTEventSink<RE::TESTopicInfoEvent>,
+			public RE::BSTEventSink<SKSE::ModCallbackEvent>
 		{
 		public:
+			// The actor that sent it, else the player: a quest's event is about the player
+			RE::BSEventNotifyControl ProcessEvent(const SKSE::ModCallbackEvent* a_event, RE::BSTEventSource<SKSE::ModCallbackEvent>*) override
+			{
+				if (a_event && !a_event->eventName.empty()) {
+					RE::TESObjectREFR* actor = a_event->sender ? a_event->sender->As<RE::Actor>() : nullptr;
+					if (!actor) {
+						actor = RE::PlayerCharacter::GetSingleton();
+					}
+					QueueAnimation(actor, Event::kModEvent, a_event->eventName.c_str(), a_event->strArg.c_str());
+				}
+				return RE::BSEventNotifyControl::kContinue;
+			}
+
 			RE::BSEventNotifyControl ProcessEvent(const RE::TESHitEvent* a_event, RE::BSTEventSource<RE::TESHitEvent>*) override
 			{
 				if (a_event && a_event->target) {
@@ -402,6 +421,11 @@ namespace ClipPlayer
 			logger::info("clips: listening for hits, deaths and dialogue lines");
 		} else {
 			logger::error("clips: no script event source; OnHit, OnDeath and dialogue triggers never fire");
+		}
+		if (auto* modEvents = SKSE::GetModCallbackEventSource()) {
+			modEvents->AddEventSink(&sink);
+		} else {
+			logger::error("clips: no SKSE mod event source; OnModEvent triggers never fire");
 		}
 	}
 
@@ -489,6 +513,7 @@ namespace ClipPlayer
 			return std::nullopt;
 		};
 
+		std::vector<std::pair<Functions::FunctionSet*, Clip*>> lastFrames;
 		std::vector<std::pair<Functions::FunctionSet*, Clip*>> deactivated;
 		std::vector<std::pair<Functions::FunctionSet*, Clip*>> activated;
 		std::vector<std::pair<Functions::FunctionSet*, SubMod*>> modifiersOff;
@@ -530,6 +555,15 @@ namespace ClipPlayer
 			std::erase_if(a_clips.running, [&](const ActorState::RunningClip& a_running) {
 				const bool bDone = a_running.bExiting ? a_now >= a_running.exitStart + a_running.exitLength : a_now >= a_running.startedAt + a_running.length;
 				if (bDone) {
+					// Played to its end: the frames the fold had not reached yet run their functions before it goes
+					if (!a_running.bExiting && a_running.variant < a_running.clip->GetTracks().size()) {
+						const auto& keyframes = a_running.clip->GetTracks()[a_running.variant].keyframes;
+						for (auto i = a_running.nextFunctionFrame; i < keyframes.size() && keyframes[i]->time <= a_running.length; ++i) {
+							if (keyframes[i]->functions && !keyframes[i]->functions->IsEmpty()) {
+								lastFrames.emplace_back(keyframes[i]->functions.get(), a_running.clip);
+							}
+						}
+					}
 					deactivated.emplace_back(a_running.clip->GetFunctionSet(Functions::FunctionSetType::kOnDeactivate), a_running.clip);
 					if (!a_running.bExiting) {
 						report(a_running.clip, ActorState::ClipReport::Kind::kEnd, {}, a_running.variant);
@@ -677,9 +711,16 @@ namespace ClipPlayer
 
 		// Outside the lock: a function may reach back into the actor's state
 		for (const auto& [set, modifier] : modifiersOff) {
+			Functions::StopSounds(a_refr, modifier);
+			Functions::StopEquips(a_refr, modifier);
 			RunSet(set, a_refr, modifier);
 		}
+		for (const auto& [set, clip] : lastFrames) {
+			RunSet(set, a_refr, clip);
+		}
 		for (const auto& [set, clip] : deactivated) {
+			Functions::StopSounds(a_refr, clip);
+			Functions::StopEquips(a_refr, clip);
 			RunSet(set, a_refr, clip);
 		}
 		for (const auto& [set, modifier] : modifiersOn) {

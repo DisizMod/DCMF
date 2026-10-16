@@ -88,7 +88,8 @@ namespace Apply
 				}
 			};
 			if (const auto& biped = a_actor->GetCurrentBiped()) {
-				for (const auto [slot, part] : { std::pair{ RE::BIPED_OBJECT::kBody, Scan::SkinPart::kBody }, std::pair{ RE::BIPED_OBJECT::kHands, Scan::SkinPart::kHands }, std::pair{ RE::BIPED_OBJECT::kFeet, Scan::SkinPart::kFeet } }) {
+				for (const auto [slot, part] : { std::pair{ RE::BIPED_OBJECT::kBody, Scan::SkinPart::kBody }, std::pair{ RE::BIPED_OBJECT::kHands, Scan::SkinPart::kHands }, std::pair{ RE::BIPED_OBJECT::kFeet, Scan::SkinPart::kFeet },
+					     std::pair{ RE::BIPED_OBJECT::kModPelvisSecondary, Scan::SkinPart::kPenis } }) {
 					visit(visit, biped->objects[slot].partClone.get(), part);
 				}
 			}

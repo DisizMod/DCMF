@@ -13,12 +13,20 @@ namespace Facts
 		std::vector<float> values;
 		std::vector<std::vector<std::uint64_t>> sets;  // a set probe's members, sorted; empty for every other probe
 
+		// Each detection block's members, then a probe inside one read once per member, in the same order
+		std::vector<std::vector<std::uint32_t>> members;
+		std::vector<std::vector<float>> memberValues;
+		std::vector<std::vector<std::vector<std::uint64_t>>> memberSets;
+
 		// Back to nothing with the room kept, for the next tick
 		void Reset()
 		{
 			formID = 0;
 			values.clear();
 			sets.clear();
+			members.clear();
+			memberValues.clear();
+			memberSets.clear();
 		}
 	};
 

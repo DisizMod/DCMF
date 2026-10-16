@@ -6,6 +6,7 @@
 #include "ModifierLog.h"
 #include "apply/Entries.h"
 #include "Facts.h"
+#include "Functions.h"
 #include "Program.h"
 #include "ClipPlayer.h"
 #include "Resolve.h"
@@ -59,10 +60,23 @@ namespace Scheduler
 			std::map<std::pair<const void*, const void*>, RowAnswer> rows;
 			for (const auto& [key, index] : g_program.rowNodes) {
 				RowAnswer answer{ .bHolds = holds(g_nodeValues[index]) };
+				// A row inside a detection block: true when any member answers it, read off the first that does
+				std::optional<std::uint32_t> member;
+				if (g_program.nodes[index].group >= 0) {
+					const auto first = Program::MemberAnswer(g_program, a_world, a_actor, g_nodeValues, index);
+					answer.bHolds = first.has_value();
+					member = first ? std::optional(first->first) : std::nullopt;
+				}
 				// Through a NOT to the comparison, and the reading it made
 				auto node = index;
 				if (g_program.nodes[node].op == Program::Op::kNot) {
 					node = g_program.nodes[node].a;
+				}
+				// A detection block: the first actor answering it
+				if (g_program.nodes[node].op == Program::Op::kSome) {
+					const auto member = Program::FirstMember(g_program, a_world, a_actor, g_nodeValues, node);
+					auto* other = member ? RE::TESForm::LookupByID<RE::Actor>(*member) : nullptr;
+					answer.current = other ? std::format("{} ({:08X})", other->GetName(), *member) : "(none)";
 				}
 				if (g_program.nodes[node].op == Program::Op::kCompare) {
 					const auto& reading = g_program.nodes[g_program.nodes[node].a];
@@ -75,7 +89,14 @@ namespace Scheduler
 							}
 							continue;
 						}
-						const float value = values[reading.probe];
+						float value = values[reading.probe];
+						// Inside a detection block: off the member answering the row, else the first
+						if (const auto group = g_program.probes[reading.probe].group; group >= 0 && static_cast<std::size_t>(group) < a_actor.members.size()) {
+							const auto& members = a_actor.members[group];
+							const auto at = member ? static_cast<std::size_t>(std::ranges::find(members, *member) - members.begin()) : 0;
+							const auto& read = a_actor.memberValues[reading.probe];
+							value = at < read.size() ? read[at] : std::numeric_limits<float>::quiet_NaN();
+						}
 						answer.current = std::isnan(value) ? "(none)" : std::format("{:g}", value);
 					}
 				}
@@ -105,9 +126,16 @@ namespace Scheduler
 		Facts::WorldFacts g_lastWorld;
 
 		// Readings the same to the bit, a NaN equal to itself
-		bool SameReadings(const std::vector<float>& a_values, const std::vector<std::vector<std::uint64_t>>& a_sets, const std::vector<float>& b_values, const std::vector<std::vector<std::uint64_t>>& b_sets)
+		bool SameValues(const std::vector<float>& a_left, const std::vector<float>& a_right)
 		{
-			return a_values.size() == b_values.size() && std::memcmp(a_values.data(), b_values.data(), a_values.size() * sizeof(float)) == 0 && a_sets == b_sets;
+			return a_left.size() == a_right.size() && std::memcmp(a_left.data(), a_right.data(), a_left.size() * sizeof(float)) == 0;
+		}
+
+		// The actor's readings, and each detection block's members and what was read off each, the same
+		bool SameReadings(const Facts::ActorFacts& a_left, const Facts::ActorFacts& a_right)
+		{
+			return SameValues(a_left.values, a_right.values) && a_left.sets == a_right.sets && a_left.members == a_right.members &&
+			       std::ranges::equal(a_left.memberValues, a_right.memberValues, SameValues) && a_left.memberSets == a_right.memberSets;
 		}
 
 		// How many rules held for the actor drained most recently -- the
@@ -235,6 +263,8 @@ namespace Scheduler
 			}
 
 			const float now = Resolve::Now();
+			Functions::UpdateSounds(now);
+			Functions::UpdateEquips(now);
 			const float gap = (std::max)(Settings::fMinEvaluationGap, 0.f) / 1000.f;
 
 			// The world's readings: taken by the tick, again between ticks when one held for every actor changed
@@ -243,7 +273,7 @@ namespace Scheduler
 			}
 			bool bWorldChanged = false;
 			if (a_bTick || a_bWorldTouched) {
-				bWorldChanged = !SameReadings(g_lastWorld.values, g_lastWorld.sets, frame.world.values, frame.world.sets);
+				bWorldChanged = !SameValues(g_lastWorld.values, frame.world.values) || g_lastWorld.sets != frame.world.sets;
 				if (bWorldChanged) {
 					g_lastWorld = frame.world;
 				}
@@ -300,7 +330,7 @@ namespace Scheduler
 						continue;
 					}
 					auto& kept = g_kept[facts.formID];
-					if (bWorldChanged || !kept.bAnswered || !SameReadings(kept.facts.values, kept.facts.sets, facts.values, facts.sets)) {
+					if (bWorldChanged || !kept.bAnswered || !SameReadings(kept.facts, facts)) {
 						kept.facts = facts;
 						kept.bPending = true;
 					}

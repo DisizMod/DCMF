@@ -2,9 +2,11 @@
 
 #include "AnimationGraph.h"
 #include "ClipPlayer.h"
+#include "Conditions.h"
 #include "Offsets.h"
 #include "ModRegistry.h"
 #include "RegisteredMods.h"
+#include "Resolve.h"
 #include "Triggers.h"
 #include "UI/UIManager.h"
 #include "UI/UICommon.h"
@@ -38,6 +40,8 @@ namespace Functions
 		registry.AddFunctionFactory("PlaySound"sv, []() -> IFunction* { return new PlaySoundFunction(); });
 		registry.AddFunctionFactory("SendAnimEvent"sv, []() -> IFunction* { return new SendAnimEventFunction(); });
 		registry.AddFunctionFactory("PlayDialogue"sv, []() -> IFunction* { return new PlayDialogueFunction(); });
+		registry.AddFunctionFactory("EquipItem"sv, []() -> IFunction* { return new EquipItemFunction(); });
+		registry.AddFunctionFactory("UnequipSlot"sv, []() -> IFunction* { return new UnequipSlotFunction(); });
 	}
 
 	std::unique_ptr<IFunction> CreateFunction(std::string_view a_functionName)
@@ -276,7 +280,402 @@ namespace Functions
 		return functionsComponent->Run(a_refr, a_parentSubMod);
 	}
 
-	bool PlaySoundFunction::RunImpl(RE::TESObjectREFR* a_refr, void*) const
+	namespace
+	{
+		struct PlayingSound
+		{
+			RE::BSSoundHandle handle;
+			RE::ObjectRefHandle refr;
+			const SubMod* subMod = nullptr;
+			std::optional<float> endsAt;
+		};
+
+		std::mutex g_soundsLock;
+		std::vector<PlayingSound> g_sounds;
+		constexpr std::uint16_t kSoundFadeMS = 250;
+
+		// The set a function sits in at the top, through any CONDITION, RANDOM or ONE above it
+		FunctionSetType RootSetType(const IFunction* a_function)
+		{
+			for (auto* set = a_function ? a_function->GetParentSet() : nullptr; set;) {
+				if (set->GetFunctionSetType() != FunctionSetType::kNone) {
+					return set->GetFunctionSetType();
+				}
+				const auto* parent = set->GetParentFunction();
+				set = parent ? parent->GetParentSet() : nullptr;
+			}
+			return FunctionSetType::kNone;
+		}
+
+		bool Loops(const RE::BGSSoundDescriptorForm* a_descriptor)
+		{
+			using Looping = RE::BGSStandardSoundDef::LengthCharacteristics::Looping;
+			const auto* standard = a_descriptor ? skyrim_cast<RE::BGSStandardSoundDef*>(a_descriptor->soundDescriptor) : nullptr;
+			return standard && standard->lengthCharacteristics.looping.any(Looping::kLoop, Looping::kEnvelopeFast, Looping::kEnvelopeSlow);
+		}
+	}
+
+	void StopSounds(RE::TESObjectREFR* a_refr, const SubMod* a_subMod)
+	{
+		if (!a_refr || !a_subMod) {
+			return;
+		}
+		const auto refr = a_refr->GetHandle();
+		std::scoped_lock guard(g_soundsLock);
+		std::erase_if(g_sounds, [&](PlayingSound& a_sound) {
+			if (a_sound.subMod != a_subMod || a_sound.refr != refr || a_sound.endsAt) {
+				return false;
+			}
+			a_sound.handle.FadeOutAndRelease(kSoundFadeMS);
+			return true;
+		});
+	}
+
+	void UpdateSounds(float a_now)
+	{
+		std::scoped_lock guard(g_soundsLock);
+		std::erase_if(g_sounds, [&](PlayingSound& a_sound) {
+			if (!a_sound.handle.IsValid()) {
+				return true;
+			}
+			if (a_sound.endsAt && a_now >= *a_sound.endsAt) {
+				a_sound.handle.FadeOutAndRelease(kSoundFadeMS);
+				return true;
+			}
+			return false;
+		});
+	}
+
+	void SoundStopFunctionComponent::InitializeComponent(void* a_value)
+	{
+		auto& value = *static_cast<rapidjson::Value*>(a_value);
+		if (const auto it = value.FindMember(rapidjson::StringRef(_name.data(), _name.length())); it != value.MemberEnd() && it->value.IsString()) {
+			stop = std::string_view(it->value.GetString()) == "time"sv ? Stop::kTime : Stop::kDeactivate;
+		}
+	}
+
+	void SoundStopFunctionComponent::SerializeComponent(void* a_value, void* a_allocator)
+	{
+		auto& value = *static_cast<rapidjson::Value*>(a_value);
+		auto& allocator = *static_cast<rapidjson::Document::AllocatorType*>(a_allocator);
+		value.AddMember(rapidjson::StringRef(_name.data(), _name.length()), rapidjson::StringRef(stop == Stop::kTime ? "time" : "deactivate"), allocator);
+	}
+
+	bool SoundStopFunctionComponent::DisplayInUI(bool a_bEditable, float a_firstColumnWidthPercent)
+	{
+		static constexpr std::array kStopNames{ "Until deactivate", "After time" };
+		const bool bOnDeactivate = RootSetType(_parentFunction) == FunctionSetType::kOnDeactivate;
+		int index = static_cast<int>(GetStop());
+		bool bEdited = false;
+		ImGui::PushID(this);
+		ImGui::BeginDisabled(!a_bEditable);
+		ImGui::SetNextItemWidth(UI::UICommon::FirstColumnWidth(a_firstColumnWidthPercent));
+		if (ImGui::SliderInt("##stop", &index, bOnDeactivate ? 1 : 0, 1, kStopNames[index]) && !bOnDeactivate) {
+			stop = static_cast<Stop>(index);
+			bEdited = true;
+		}
+		ImGui::EndDisabled();
+		ImGui::PopID();
+		return bEdited;
+	}
+
+	RE::BSString SoundStopFunctionComponent::GetArgument() const
+	{
+		return GetStop() == Stop::kTime ? "after time"sv.data() : "until deactivate"sv.data();
+	}
+
+	bool SoundStopFunctionComponent::IsShown() const
+	{
+		const auto* sound = static_cast<const PlaySoundFunction*>(_parentFunction);
+		return sound && sound->IsLooping();
+	}
+
+	SoundStopFunctionComponent::Stop SoundStopFunctionComponent::GetStop() const
+	{
+		return RootSetType(_parentFunction) == FunctionSetType::kOnDeactivate ? Stop::kTime : stop;
+	}
+
+	bool SoundDurationFunctionComponent::IsShown() const
+	{
+		const auto* sound = static_cast<const PlaySoundFunction*>(_parentFunction);
+		return sound && sound->IsLooping() && sound->stopComponent->GetStop() == SoundStopFunctionComponent::Stop::kTime;
+	}
+
+	void ChoiceFunctionComponent::InitializeComponent(void* a_value)
+	{
+		auto& value = *static_cast<rapidjson::Value*>(a_value);
+		if (const auto it = value.FindMember(rapidjson::StringRef(_name.data(), _name.length())); it != value.MemberEnd() && it->value.IsString()) {
+			const std::string_view key = it->value.GetString();
+			if (const auto found = std::ranges::find(choices, key, &Choice::key); found != choices.end()) {
+				index = static_cast<std::size_t>(std::distance(choices.begin(), found));
+			} else {
+				logger::warn("storage: '{}' has no choice '{}'; '{}' kept", _name, key, choices[index].key);
+			}
+		}
+	}
+
+	void ChoiceFunctionComponent::SerializeComponent(void* a_value, void* a_allocator)
+	{
+		auto& value = *static_cast<rapidjson::Value*>(a_value);
+		auto& allocator = *static_cast<rapidjson::Document::AllocatorType*>(a_allocator);
+		const auto key = choices[index].key;
+		value.AddMember(rapidjson::StringRef(_name.data(), _name.length()), rapidjson::StringRef(key.data(), key.size()), allocator);
+	}
+
+	bool ChoiceFunctionComponent::DisplayInUI(bool a_bEditable, float a_firstColumnWidthPercent)
+	{
+		const auto first = firstAllowed ? firstAllowed() : 0;
+		int at = static_cast<int>(Get());
+		bool bEdited = false;
+		ImGui::PushID(this);
+		ImGui::BeginDisabled(!a_bEditable);
+		ImGui::SetNextItemWidth(UI::UICommon::FirstColumnWidth(a_firstColumnWidthPercent));
+		if (ImGui::SliderInt("##choice", &at, static_cast<int>(first), static_cast<int>(choices.size()) - 1, choices[at].label.data()) && at >= static_cast<int>(first)) {
+			index = static_cast<std::size_t>(at);
+			bEdited = true;
+		}
+		ImGui::EndDisabled();
+		ImGui::PopID();
+		return bEdited;
+	}
+
+	std::size_t ChoiceFunctionComponent::Get() const
+	{
+		const auto first = firstAllowed ? firstAllowed() : 0;
+		return (std::max)(index, first);
+	}
+
+	namespace
+	{
+		struct EquippedItem
+		{
+			RE::ActorHandle actor;
+			RE::TESBoundObject* object = nullptr;
+			const RE::BGSEquipSlot* slot = nullptr;
+			const SubMod* subMod = nullptr;
+			std::optional<float> endsAt;
+			bool bAdded = false;
+			bool bRemoveAdded = true;
+			bool bLocked = false;
+			bool bSkipLocked = false;
+		};
+
+		std::mutex g_equippedLock;
+		std::vector<EquippedItem> g_equipped;
+
+		// Equipped with prevent removal: the engine marks the item's entry so it cannot be taken off
+		bool IsLocked(RE::Actor* a_actor, RE::TESBoundObject* a_object)
+		{
+			const auto inventory = a_actor->GetInventory([&](RE::TESBoundObject& a_candidate) { return &a_candidate == a_object; });
+			for (const auto& [object, data] : inventory) {
+				if (const auto& entry = data.second; entry && entry->extraLists) {
+					for (auto* list : *entry->extraLists) {
+						if (list && list->HasType(RE::ExtraDataType::kCannotWear)) {
+							return true;
+						}
+					}
+				}
+			}
+			return false;
+		}
+
+		bool IsOneHanded(const RE::TESBoundObject* a_object)
+		{
+			const auto* weapon = a_object ? a_object->As<RE::TESObjectWEAP>() : nullptr;
+			return weapon && (weapon->IsHandToHandMelee() || weapon->IsOneHandedSword() || weapon->IsOneHandedDagger() || weapon->IsOneHandedAxe() || weapon->IsOneHandedMace() || weapon->IsStaff());
+		}
+
+		// Main thread: taken off unless someone else locked it and that is to be left alone; the item added for it, removed
+		void TakeOff(const EquippedItem& a_item)
+		{
+			const auto actor = a_item.actor.get();
+			if (!actor) {
+				return;
+			}
+			if (!a_item.bLocked && a_item.bSkipLocked && IsLocked(actor.get(), a_item.object)) {
+				logger::info("EquipItem: {:08X} left on {:08X}: it is locked", a_item.object->GetFormID(), actor->GetFormID());
+				return;
+			}
+			RE::ActorEquipManager::GetSingleton()->UnequipObject(actor.get(), a_item.object, nullptr, 1, a_item.slot, false, true, true, true);
+			if (a_item.bAdded && a_item.bRemoveAdded) {
+				actor->RemoveItem(a_item.object, 1, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
+			}
+		}
+	}
+
+	void StopEquips(RE::TESObjectREFR* a_refr, const SubMod* a_subMod)
+	{
+		if (!a_refr || !a_subMod) {
+			return;
+		}
+		// Queued behind any equip still waiting, so one made this frame is taken off too
+		const auto refr = a_refr->GetHandle();
+		SKSE::GetTaskInterface()->AddTask([refr, a_subMod] {
+			std::vector<EquippedItem> due;
+			{
+				std::scoped_lock guard(g_equippedLock);
+				std::erase_if(g_equipped, [&](const EquippedItem& a_item) {
+					if (a_item.subMod != a_subMod || a_item.endsAt || a_item.actor.native_handle() != refr.native_handle()) {
+						return false;
+					}
+					due.push_back(a_item);
+					return true;
+				});
+			}
+			for (const auto& item : due) {
+				TakeOff(item);
+			}
+		});
+	}
+
+	void UpdateEquips(float a_now)
+	{
+		std::vector<EquippedItem> due;
+		{
+			std::scoped_lock guard(g_equippedLock);
+			std::erase_if(g_equipped, [&](const EquippedItem& a_item) {
+				if (!a_item.endsAt || a_now < *a_item.endsAt) {
+					return false;
+				}
+				due.push_back(a_item);
+				return true;
+			});
+		}
+		if (!due.empty()) {
+			SKSE::GetTaskInterface()->AddTask([due = std::move(due)] {
+				for (const auto& item : due) {
+					TakeOff(item);
+				}
+			});
+		}
+	}
+
+	EquipItemFunction::EquipItemFunction()
+	{
+		itemComponent = AddComponent<FormFunctionComponent>("Item", "The item to equip. Pick lists what the reference wears on top.");
+		itemComponent->form.SetFormTypeFilter({ RE::FormType::Armor, RE::FormType::Weapon, RE::FormType::Ammo, RE::FormType::Light });
+		Conditions::SetWornFormPicker(itemComponent->form);
+		handComponent = AddComponent<ChoiceFunctionComponent>("Hand", "The hand a one-handed weapon goes in.", std::vector<ChoiceFunctionComponent::Choice>{ { "right", "Right" }, { "left", "Left" } });
+		handComponent->shownWhen = [this] { return IsOneHanded(itemComponent->GetTESFormValue() ? itemComponent->GetTESFormValue()->As<RE::TESBoundObject>() : nullptr); };
+		addComponent = AddComponent<BoolFunctionComponent>("Add if missing", "Adds the item when the ref does not have it.");
+		addComponent->bValue = true;
+		unequipComponent = AddComponent<ChoiceFunctionComponent>("Unequip", "When the item comes off: as this clip or modifier ends, after a time, or never by this function. In On Deactivate, not as it ends.",
+			std::vector<ChoiceFunctionComponent::Choice>{ { "deactivate", "Until deactivate" }, { "time", "After time" }, { "unequipped", "Until unequipped" } });
+		unequipComponent->firstAllowed = [this]() -> std::size_t { return RootSetType(this) == FunctionSetType::kOnDeactivate ? kAfterTime : kUntilDeactivate; };
+		durationComponent = AddComponent<ShownWhenFunctionComponent<NumericFunctionComponent>>("Duration", "Seconds the item stays on. Right click to type a longer time.");
+		durationComponent->SetForcedType(Components::NumericValue::Type::kStaticValue);
+		durationComponent->SetStaticRange(0.f, 10.f);
+		durationComponent->SetStaticValue(1.f);
+		durationComponent->shownWhen = [this] { return unequipComponent->Get() == kAfterTime; };
+		removeAddedComponent = AddComponent<ShownWhenFunctionComponent<BoolFunctionComponent>>("Remove added", "Removes the item again as it comes off, when it was added for this.");
+		removeAddedComponent->bValue = true;
+		removeAddedComponent->shownWhen = [this] { return addComponent->bValue && unequipComponent->Get() != kUntilUnequipped; };
+		lockedComponent = AddComponent<ShownWhenFunctionComponent<BoolFunctionComponent>>("Locked", "The item cannot be taken off until this function takes it off.");
+		lockedComponent->shownWhen = [this] { return unequipComponent->Get() != kUntilUnequipped; };
+		skipLockedComponent = AddComponent<ShownWhenFunctionComponent<BoolFunctionComponent>>("Skip locked", "Leaves the item on when something else locked it.");
+		skipLockedComponent->shownWhen = [this] { return unequipComponent->Get() != kUntilUnequipped && !lockedComponent->bValue; };
+	}
+
+	bool EquipItemFunction::RunImpl(RE::TESObjectREFR* a_refr, void* a_parentSubMod) const
+	{
+		auto* actor = a_refr ? a_refr->As<RE::Actor>() : nullptr;
+		auto* form = itemComponent->GetTESFormValue();
+		auto* object = form ? form->As<RE::TESBoundObject>() : nullptr;
+		if (!actor || !object) {
+			logger::warn("EquipItem: {}", !actor ? "the reference is not an actor" : "its item is not in the load order");
+			return false;
+		}
+		const auto unequip = unequipComponent->Get();
+		EquippedItem item{ actor->GetHandle(), object, nullptr, static_cast<const SubMod*>(a_parentSubMod) };
+		if (IsOneHanded(object)) {
+#pragma push_macro("GetObject")
+#undef GetObject
+			item.slot = RE::BGSDefaultObjectManager::GetSingleton()->GetObject<RE::BGSEquipSlot>(handComponent->Get() == 1 ? RE::DEFAULT_OBJECT::kLeftHandEquip : RE::DEFAULT_OBJECT::kRightHandEquip);
+#pragma pop_macro("GetObject")
+		}
+		item.bRemoveAdded = removeAddedComponent->bValue;
+		item.bLocked = unequip != kUntilUnequipped && lockedComponent->bValue;
+		item.bSkipLocked = skipLockedComponent->bValue;
+		if (unequip == kAfterTime) {
+			item.endsAt = Resolve::Now() + (std::max)(durationComponent->GetNumericValue(a_refr), 0.f);
+		}
+		bool bKeep = unequip != kUntilUnequipped;
+		if (unequip == kUntilDeactivate && !item.subMod) {
+			logger::warn("EquipItem: {:08X} has no clip or modifier to take it off; it stays on", object->GetFormID());
+			bKeep = false;
+		}
+		const bool bAdd = addComponent->bValue;
+		SKSE::GetTaskInterface()->AddTask([item, bAdd, bKeep]() mutable {
+			const auto actor = item.actor.get();
+			if (!actor) {
+				return;
+			}
+			const auto counts = actor->GetInventoryCounts([&](RE::TESBoundObject& a_candidate) { return &a_candidate == item.object; });
+			if (counts.empty() || counts.begin()->second <= 0) {
+				if (!bAdd) {
+					logger::warn("EquipItem: {:08X} does not have {:08X}; not equipped", actor->GetFormID(), item.object->GetFormID());
+					return;
+				}
+				actor->AddObjectToContainer(item.object, nullptr, 1, nullptr);
+				item.bAdded = true;
+			}
+			RE::ActorEquipManager::GetSingleton()->EquipObject(actor.get(), item.object, nullptr, 1, item.slot, false, item.bLocked, true, true);
+			logger::info("EquipItem: {:08X} on {:08X}{}{}", item.object->GetFormID(), actor->GetFormID(), item.bAdded ? ", added" : "", item.bLocked ? (IsLocked(actor.get(), item.object) ? ", locked" : ", asked locked but not marked") : "");
+			if (bKeep) {
+				std::scoped_lock guard(g_equippedLock);
+				g_equipped.push_back(item);
+			}
+		});
+		return true;
+	}
+
+	void UnequipSlotFunction::PostInitialize()
+	{
+		FunctionBase::PostInitialize();
+		slotComponent->value.getEnumMap = &Conditions::IsWornInSlotHasKeywordCondition::GetEnumMap;
+	}
+
+	RE::BSString UnequipSlotFunction::GetArgument() const
+	{
+		const auto& map = Conditions::IsWornInSlotHasKeywordCondition::GetEnumMap();
+		const auto it = map.find(static_cast<std::int32_t>(slotComponent->GetNumericValue(nullptr)));
+		return it != map.end() ? it->second.data() : "(Invalid)";
+	}
+
+	bool UnequipSlotFunction::RunImpl(RE::TESObjectREFR* a_refr, void*) const
+	{
+		auto* actor = a_refr ? a_refr->As<RE::Actor>() : nullptr;
+		const auto slot = static_cast<std::int32_t>(slotComponent->GetNumericValue(a_refr));
+		if (!actor || slot < 0 || slot > 31) {
+			logger::warn("UnequipSlot: {}", !actor ? "the reference is not an actor" : "its slot is not one of the 32");
+			return false;
+		}
+		const bool bSkipLocked = skipLockedComponent->bValue;
+		SKSE::GetTaskInterface()->AddTask([handle = actor->GetHandle(), slot, bSkipLocked] {
+			const auto actor = handle.get();
+			if (!actor) {
+				return;
+			}
+			auto* armor = actor->GetWornArmor(static_cast<RE::BGSBipedObjectForm::BipedObjectSlot>(1u << slot));
+			if (!armor) {
+				return;
+			}
+			if (bSkipLocked && IsLocked(actor.get(), armor)) {
+				logger::info("UnequipSlot: {:08X} left on {:08X}: it is locked", armor->GetFormID(), actor->GetFormID());
+				return;
+			}
+			RE::ActorEquipManager::GetSingleton()->UnequipObject(actor.get(), armor, nullptr, 1, nullptr, false, true, true, true);
+		});
+		return true;
+	}
+
+	bool PlaySoundFunction::IsLooping() const
+	{
+		const auto form = formComponent->GetTESFormValue();
+		return form && Loops(form->As<RE::BGSSoundDescriptorForm>());
+	}
+
+	bool PlaySoundFunction::RunImpl(RE::TESObjectREFR* a_refr, void* a_parentSubMod) const
 	{
 		// The descriptor's sound, following the ref's 3D
 		if (const auto form = formComponent->GetTESFormValue()) {
@@ -287,6 +686,18 @@ namespace Functions
 					handle.SetObjectToFollow(a_refr->Get3D());
 				}
 				handle.Play();
+				// A looping one kept, to be stopped as its clip or modifier ends or after its time
+				if (a_refr && Loops(descriptor)) {
+					PlayingSound playing{ handle, a_refr->GetHandle(), static_cast<const SubMod*>(a_parentSubMod) };
+					if (stopComponent->GetStop() == SoundStopFunctionComponent::Stop::kTime) {
+						playing.endsAt = Resolve::Now() + (std::max)(durationComponent->GetNumericValue(a_refr), 0.f);
+					} else if (!playing.subMod) {
+						logger::warn("PlaySound: looping sound {:08X} has no clip or modifier to end it", descriptor->GetFormID());
+						return true;
+					}
+					std::scoped_lock guard(g_soundsLock);
+					g_sounds.push_back(std::move(playing));
+				}
 				return true;
 			}
 		}

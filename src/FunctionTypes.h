@@ -113,6 +113,8 @@ namespace Functions
 
 		[[nodiscard]] virtual RE::BSString GetDefaultDescription() const = 0;
 		[[nodiscard]] virtual bool IsValid() const = 0;
+		// Drawn in the editor: false hides a component that does not apply to the rest of the function
+		[[nodiscard]] virtual bool IsShown() const { return true; }
 
 		[[nodiscard]] const IFunction* GetParentFunction() const { return _parentFunction; }
 

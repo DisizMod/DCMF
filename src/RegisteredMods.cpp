@@ -848,6 +848,7 @@ bool RegisteredMod::IsDirty() const
 namespace
 {
 	constexpr auto kModsFolder = "Data\\SKSE\\Plugins\\DCMF"sv;
+	constexpr auto kPersonalFolder = "Personal"sv;
 	constexpr auto kAuthorFile = "config.json"sv;
 	constexpr auto kUserFile = "user.json"sv;
 
@@ -1602,15 +1603,15 @@ void RegisteredMod::LoadAll()
 
 	std::error_code ec;
 	// The user's own empty mod, made where there is none, so their modifiers have a home DCMF's files never overwrite
-	if (Settings::bCreateCustomMod) {
-		const auto folder = std::filesystem::path(kModsFolder) / "DCMF Custom";
+	if (Settings::bCreatePersonalMod) {
+		const auto folder = std::filesystem::path(kModsFolder) / kPersonalFolder;
 		if (!std::filesystem::exists(folder / "config.json", ec)) {
 			std::filesystem::create_directories(folder, ec);
 			if (std::ofstream file(folder / "config.json", std::ios::binary); file) {
-				file << std::format(R"({{"dcmfVersion": "{}", "name": "Custom", "author": "", "description": "Your own modifiers and clips, kept apart from any mod DCMF updates.", "modifiers": [], "clips": []}})", Migrations::CurrentVersionText());
-				logger::info("storage: the empty Custom mod made in {}", folder.string());
+				file << std::format(R"({{"dcmfVersion": "{}", "name": "Personal", "author": "", "description": "", "modifiers": [], "clips": []}})", Migrations::CurrentVersionText());
+				logger::info("storage: the empty Personal mod made in {}", folder.string());
 			} else {
-				logger::error("storage: the Custom mod could not be written to {}", folder.string());
+				logger::error("storage: the Personal mod could not be written to {}", folder.string());
 			}
 		}
 	}
@@ -2045,6 +2046,11 @@ RE::BSVisit::BSVisitControl RegisteredMod::ForEachReferencePool(const std::funct
 		}
 	}
 	return Result::kContinue;
+}
+
+bool RegisteredMod::IsPersonal() const
+{
+	return Utils::CompareStringsIgnoreCase(_path, std::format("{}\\{}", kModsFolder, kPersonalFolder));
 }
 
 void RegisteredMod::AddTriggerPreset(std::unique_ptr<Triggers::TriggerPreset>& a_preset)

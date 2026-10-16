@@ -2,6 +2,7 @@
 #include "BuiltinResources.h"
 
 #include <bit>
+#include <numbers>
 #include "Resources.h"
 #include "Program.h"
 #include "ActorState.h"
@@ -491,6 +492,11 @@ namespace Conditions
 		registry.AddConditionFactory("IsHeadUVLayoutType"sv, []() -> ICondition* { return new UVLayoutCondition(Scan::SkinPart::kHead); });
 		registry.AddConditionFactory("TARGET"sv, []() -> ICondition* { return new TARGETCondition(); });
 		registry.AddConditionFactory("PLAYER"sv, []() -> ICondition* { return new PLAYERCondition(); });
+		registry.AddConditionFactory("DETECTED_BY"sv, []() -> ICondition* { return new DETECTED_BYCondition(); });
+		registry.AddConditionFactory("DETECTS"sv, []() -> ICondition* { return new DETECTSCondition(); });
+		registry.AddConditionFactory("DetectionDistance"sv, []() -> ICondition* { return new DetectionDistanceCondition(); });
+		registry.AddConditionFactory("DetectionRelationship"sv, []() -> ICondition* { return new DetectionRelationshipCondition(); });
+		registry.AddConditionFactory("DetectionAngle"sv, []() -> ICondition* { return new DetectionAngleCondition(); });
 		registry.AddConditionFactory("LightLevel"sv, []() -> ICondition* { return new LightLevelCondition(); });
 		registry.AddConditionFactory("LocationHasKeyword"sv, []() -> ICondition* { return new LocationHasKeywordCondition(); });
 		registry.AddConditionFactory("LifeState"sv, []() -> ICondition* { return new LifeStateCondition(); });
@@ -2521,10 +2527,10 @@ namespace Conditions
 		SetPluginPicker(textComponent, true);
 	}
 
-	void SetWornFormPicker(FormConditionComponent* a_component)
+	void SetWornFormPicker(Components::TESFormValue<RE::TESForm>& a_form)
 	{
 		// The plugins' groups as any form picker has them, what the reference wears on top
-		a_component->form.pickOverride = [](RE::FormID a_current, std::uint64_t& a_picked) {
+		a_form.pickOverride = [](RE::FormID a_current, std::uint64_t& a_picked) {
 			static const std::vector<RE::FormType> types{ RE::FormType::Armor, RE::FormType::Weapon, RE::FormType::Ammo, RE::FormType::Light };
 			constexpr std::uint64_t kWorn = UINT64_MAX;
 			return UI::UICommon::AsyncPicker("WornForm", [] {
@@ -3484,6 +3490,115 @@ namespace Conditions
 		const auto answer = a_builder.All(conditionsComponent->conditionSet.get());
 		a_builder.PopSubject();
 		return answer;
+	}
+
+	namespace
+	{
+		// Somewhere under a DETECTED_BY or DETECTS, however deep
+		bool InDetectionBlock(const ICondition* a_condition)
+		{
+			for (auto* set = a_condition ? a_condition->GetParentConditionSet() : nullptr; set;) {
+				const auto* parent = set->GetParentCondition();
+				if (!parent) {
+					return false;
+				}
+				if (dynamic_cast<const DetectionBlockCondition*>(parent)) {
+					return true;
+				}
+				set = parent->GetParentConditionSet();
+			}
+			return false;
+		}
+
+		float DetectionAngle(RE::TESObjectREFR* a_from, RE::TESObjectREFR* a_to, bool a_bRight, bool a_bLeft)
+		{
+			if (!a_from || !a_to) {
+				return std::numeric_limits<float>::quiet_NaN();
+			}
+			// The heading in degrees, and the bearing to the other, both from north
+			float heading = a_from->GetAngleZ() / std::numbers::pi_v<float> * 180.f;
+			const auto offset = a_to->GetPosition() - a_from->GetPosition();
+			if (offset.x == 0.f && offset.y == 0.f) {
+				return 0.f;
+			}
+			float bearing = std::atan2(offset.x, offset.y) / std::numbers::pi_v<float> * 180.f;
+			bearing = bearing < 0.f ? bearing + 360.f : bearing;
+			if (std::fabs(heading - bearing) > 180.f) {
+				heading < bearing ? heading += 360.f : bearing += 360.f;
+			}
+			const bool bOnRight = heading - bearing < 0.f;
+			if ((a_bRight && !bOnRight) || (a_bLeft && bOnRight)) {
+				return std::numeric_limits<float>::quiet_NaN();
+			}
+			const float angle = std::fabs(heading - bearing);
+			return angle > 180.f ? 360.f - angle : angle;
+		}
+	}
+
+	bool DetectionBlockCondition::IsValid() const
+	{
+		return conditionsComponent->IsValid() && !InDetectionBlock(this);
+	}
+
+	Program::Expr DetectionBlockCondition::Compile(Program::Builder& a_builder) const
+	{
+		// The rows inside read off each actor detecting the ref, or each it detects
+		a_builder.PushSubject({ _bDetectedBy ? Program::Step::Kind::kDetectors : Program::Step::Kind::kDetected });
+		const auto group = a_builder.Group();
+		const auto inner = a_builder.All(conditionsComponent->conditionSet.get());
+		a_builder.PopSubject();
+		return group ? a_builder.Some(inner, *group) : a_builder.False();
+	}
+
+	bool DetectionPairCondition::IsValid() const
+	{
+		return ConditionBase::IsValid() && InDetectionBlock(this);
+	}
+
+	RE::BSString DetectionDistanceCondition::GetArgument() const
+	{
+		return std::format("distance {} {}", comparisonComponent->GetArgument().c_str(), numericComponent->GetArgument().c_str()).c_str();
+	}
+
+	Program::Expr DetectionDistanceCondition::Compile(Program::Builder& a_builder) const
+	{
+		const auto reading = a_builder.ReadPair("detectionDistance", [](RE::TESObjectREFR* a_self, RE::TESObjectREFR* a_other) {
+			return a_self && a_other ? a_self->GetPosition().GetDistance(a_other->GetPosition()) : std::numeric_limits<float>::quiet_NaN();
+		});
+		return reading ? a_builder.Compare(*reading, comparisonComponent, numericComponent) : a_builder.False();
+	}
+
+	RE::BSString DetectionRelationshipCondition::GetArgument() const
+	{
+		return std::format("relationship {} {}", comparisonComponent->GetArgument().c_str(), numericComponent->GetArgument().c_str()).c_str();
+	}
+
+	Program::Expr DetectionRelationshipCondition::Compile(Program::Builder& a_builder) const
+	{
+		const auto reading = a_builder.ReadPair("detectionRelationship", [](RE::TESObjectREFR* a_self, RE::TESObjectREFR* a_other) {
+			auto* self = ActorOf(a_self);
+			auto* other = ActorOf(a_other);
+			std::int32_t rank = 0;
+			return self && other && Utils::GetRelationshipRank(self->GetActorBase(), other->GetActorBase(), rank) ? static_cast<float>(rank) : std::numeric_limits<float>::quiet_NaN();
+		});
+		return reading ? a_builder.Compare(*reading, comparisonComponent, numericComponent) : a_builder.False();
+	}
+
+	RE::BSString DetectionAngleCondition::GetArgument() const
+	{
+		const auto side = rightComponent->GetBoolValue() ? ", right side" : leftComponent->GetBoolValue() ? ", left side" : "";
+		return std::format("angle {} {}{}{}", comparisonComponent->GetArgument().c_str(), numericComponent->GetArgument().c_str(), side, swapComponent->GetBoolValue() ? ", swapped" : "").c_str();
+	}
+
+	Program::Expr DetectionAngleCondition::Compile(Program::Builder& a_builder) const
+	{
+		const bool bSwap = swapComponent->GetBoolValue();
+		const bool bRight = rightComponent->GetBoolValue();
+		const bool bLeft = leftComponent->GetBoolValue();
+		const auto reading = a_builder.ReadPair(std::format("detectionAngle.{}{}{}", bSwap, bRight, bLeft), [bSwap, bRight, bLeft](RE::TESObjectREFR* a_self, RE::TESObjectREFR* a_other) {
+			return bSwap ? DetectionAngle(a_other, a_self, bRight, bLeft) : DetectionAngle(a_self, a_other, bRight, bLeft);
+		});
+		return reading ? a_builder.Compare(*reading, comparisonComponent, numericComponent) : a_builder.False();
 	}
 
 	Program::Expr PLAYERCondition::Compile(Program::Builder& a_builder) const

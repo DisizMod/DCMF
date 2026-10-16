@@ -33,6 +33,7 @@ namespace Scan
 		kBody,
 		kHands,
 		kFeet,
+		kPenis,  // biped slot 52, where SOS and TNG put it; a skin part only, RaceMenu has no overlay layer for it
 
 		kTotal
 	};

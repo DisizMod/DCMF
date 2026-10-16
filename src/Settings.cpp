@@ -52,6 +52,9 @@ void Settings::ReadSettings()
 		ReadFloatSetting(ini, "General", "fMinEvaluationGap", fMinEvaluationGap);
 		ReadBoolSetting(ini, "General", "bPauseInRaceMenu", bPauseInRaceMenu);
 		ReadBoolSetting(ini, "General", "bHeadPartsFollowRaceAndSex", bHeadPartsFollowRaceAndSex);
+		ReadBoolSetting(ini, "General", "bCreatePersonalMod", bCreatePersonalMod);
+		ReadUInt32Setting(ini, "General", "uDefaultEditMode", uDefaultEditMode);
+		uDefaultEditMode = (std::min)(uDefaultEditMode, 2u);
 		ReadFloatSetting(ini, "General", "fDefaultTransitionTime", fDefaultTransitionTime);
 
 		// Tracking
@@ -164,6 +167,8 @@ void Settings::WriteSettings()
 	ini.SetDoubleValue("General", "fMinEvaluationGap", fMinEvaluationGap);
 	ini.SetBoolValue("General", "bPauseInRaceMenu", bPauseInRaceMenu);
 	ini.SetBoolValue("General", "bHeadPartsFollowRaceAndSex", bHeadPartsFollowRaceAndSex);
+	ini.SetBoolValue("General", "bCreatePersonalMod", bCreatePersonalMod);
+	ini.SetLongValue("General", "uDefaultEditMode", uDefaultEditMode);
 	ini.SetDoubleValue("General", "fDefaultTransitionTime", fDefaultTransitionTime);
 
 	// Tracking

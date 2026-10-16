@@ -367,6 +367,13 @@ namespace Triggers
 		AnimationGraph::SetEventPicker(event->value);
 	}
 
+	OnModEventTrigger::OnModEventTrigger()
+	{
+		event = AddComponent<TextTriggerComponent>("Event"sv, "The mod event's name, as the mod sends it; any case."sv);
+		text = AddComponent<TextTriggerComponent>("Text"sv, "Only when the event's text argument is this; any case. Empty for any."sv);
+		text->value.SetAllowSpaces(true);
+	}
+
 	namespace
 	{
 		constexpr std::array kIntervalTypeNames{ "Static Value", "Global Variable", "Actor Value", "Random" };
@@ -521,6 +528,7 @@ namespace Triggers
 		Add("OnAnimationStart"sv, []() { return std::make_unique<OnAnimationStartTrigger>(); });
 		Add("OnAnimationEnd"sv, []() { return std::make_unique<OnAnimationEndTrigger>(); });
 		Add("OnAnimationEvent"sv, []() { return std::make_unique<OnAnimationEventTrigger>(); });
+		Add("OnModEvent"sv, []() { return std::make_unique<OnModEventTrigger>(); });
 		Add("OnModifierActivated"sv, []() { return std::make_unique<OnModifierActivatedTrigger>(); });
 		Add("OnModifierDeactivated"sv, []() { return std::make_unique<OnModifierDeactivatedTrigger>(); });
 		Add("PRESET"sv, []() { return std::make_unique<PresetTrigger>(); });

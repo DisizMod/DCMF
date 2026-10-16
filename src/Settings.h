@@ -19,8 +19,8 @@ struct Settings
 	static inline float fDefaultTransitionTime = 0.3f;
 	static inline bool bPauseInRaceMenu = true;  // every actor let go while RaceMenu is open, so what it reads and saves is the actor's own
 	static inline bool bHeadPartsFollowRaceAndSex = true;  // a head part not made for the actor's sex or race is never applied nor drawn
-	// TODO: an empty mod of the user's own made at launch when there is none; not offered yet, neither read nor shown
-	static inline bool bCreateCustomMod = false;
+	static inline bool bCreatePersonalMod = true;  // the user's own empty mod made at launch when there is none
+	static inline uint32_t uDefaultEditMode = 0;   // EditMode the editor opens in at launch
 
 	// Tracking: how a turn is shared down the spine, sequential gains, and how far each bone may go, degrees
 	static inline float fTrackSpine1Share = 0.15f;

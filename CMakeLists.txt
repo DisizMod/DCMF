@@ -23,4 +23,10 @@ if(DCMF_BUILD_PLUGIN)
     # The plugin.
     add_subdirectory(src)
 
+    # The small plugins beside it, each its own DLL.
+    option(DCMF_BUILD_PLUGINS "Build the small plugins in plugins/" ON)
+    if(DCMF_BUILD_PLUGINS)
+        add_subdirectory(plugins)
+    endif()
+
 endif()

@@ -150,6 +150,8 @@ if(DCMF_DEPLOY_DIR)
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different
                 "${CMAKE_CURRENT_SOURCE_DIR}/../dist/NeCoco.bodytypes.json" "${DCMF_DEPLOY_DIR}/SKSE/Plugins/DCMF/"
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${CMAKE_CURRENT_SOURCE_DIR}/../dist/COCO.bodytypes.json" "${DCMF_DEPLOY_DIR}/SKSE/Plugins/DCMF/"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
                 "${CMAKE_CURRENT_SOURCE_DIR}/../dist/DCMF.esp" "${DCMF_DEPLOY_DIR}/"
         COMMAND "${CMAKE_COMMAND}" -E copy_directory
                 "${CMAKE_CURRENT_SOURCE_DIR}/../dist/Scripts" "${DCMF_DEPLOY_DIR}/Scripts"

@@ -28,6 +28,10 @@ namespace Actors
 	// Main thread. The program's world readings, as the world is at the moment the tick fires.
 	void CaptureWorld(const Program::Compiled& a_program, Facts::WorldFacts& a_out);
 
+	// Main thread. The actors detecting the actor, or the ones it detects: every processed actor's knowledge, untracked
+	// ones too, and the player's asked of the engine.
+	[[nodiscard]] std::vector<RE::ActorPtr> Detection(RE::Actor* a_actor, bool a_bDetectors);
+
 	// Main thread. The program's readings off one actor and the subjects its
 	// TARGET and PLAYER rows name. False when the handle no longer resolves or
 	// the actor has gone, which the drain reads as "skip".

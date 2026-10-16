@@ -9,6 +9,7 @@
 #include "Utils.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -65,6 +66,8 @@ namespace Program
 	void Compiled::Clear()
 	{
 		subjects = { {} };
+		subjectGroups = { -1 };
+		groups.clear();
 		probes.clear();
 		nodes.clear();
 		rules.clear();
@@ -88,6 +91,32 @@ namespace Program
 		if (const auto it = _nodeIndex.find(key); it != _nodeIndex.end()) {
 			return { it->second };
 		}
+		// A node reading a member of a detection block is answered per member, as anything reading one is; the block's own
+		// answer is not
+		const auto groupOf = [&](std::uint32_t a_index) { return a_index < _out.nodes.size() ? _out.nodes[a_index].group : -1; };
+		switch (a_node.op) {
+		case Op::kConstant:
+		case Op::kSome:
+			break;
+		case Op::kProbe:
+			a_node.group = _out.probes[a_node.probe].group;
+			break;
+		case Op::kCompare:
+		case Op::kMeets:
+			a_node.group = (std::max)(groupOf(a_node.a), groupOf(a_node.b));
+			break;
+		case Op::kTruthy:
+		case Op::kNot:
+		case Op::kHasAny:
+		case Op::kHasAll:
+			a_node.group = groupOf(a_node.a);
+			break;
+		default:
+			for (const auto child : a_node.children) {
+				a_node.group = (std::max)(a_node.group, groupOf(child));
+			}
+			break;
+		}
 		const auto index = static_cast<std::uint32_t>(_out.nodes.size());
 		_out.nodes.push_back(std::move(a_node));
 		_nodeIndex.emplace(std::move(key), index);
@@ -101,7 +130,51 @@ namespace Program
 			return static_cast<std::uint32_t>(it - _out.subjects.begin());
 		}
 		_out.subjects.push_back(_subject);
+		_out.subjectGroups.push_back(Group().value_or(-1));
 		return static_cast<std::uint32_t>(_out.subjects.size() - 1);
+	}
+
+	std::optional<std::int32_t> Builder::Group()
+	{
+		const auto last = std::ranges::find_if(_subject.rbegin(), _subject.rend(), [](const Step& a_step) { return a_step.IsGroup(); });
+		if (last == _subject.rend()) {
+			return std::nullopt;
+		}
+		const std::vector<Step> chain(_subject.begin(), last.base());
+		if (const auto it = std::ranges::find(_out.groups, chain); it != _out.groups.end()) {
+			return static_cast<std::int32_t>(it - _out.groups.begin());
+		}
+		_out.groups.push_back(chain);
+		return static_cast<std::int32_t>(_out.groups.size() - 1);
+	}
+
+	Expr Builder::Some(Expr a_child, std::int32_t a_group)
+	{
+		return Intern({ .op = Op::kSome, .a = a_child.node, .set = static_cast<std::uint32_t>(a_group) });
+	}
+
+	std::optional<Expr> Builder::ReadPair(std::string a_key, std::function<float(RE::TESObjectREFR* a_self, RE::TESObjectREFR* a_other)> a_read)
+	{
+		const auto group = Group();
+		if (!group) {
+			return std::nullopt;
+		}
+		// Off the block's own subject, whatever TARGET or PLAYER sits between: the pair is the block's
+		const auto subject = Subject();
+		auto key = std::format("pair|{}@{}", a_key, *group);
+		std::uint32_t probe = 0;
+		if (const auto it = _probeIndex.find(key); it != _probeIndex.end()) {
+			probe = it->second;
+		} else {
+			probe = static_cast<std::uint32_t>(_out.probes.size());
+			Probe one{ .key = key, .subject = subject };
+			one.group = *group;
+			one.readPair = std::move(a_read);
+			_out.probes.push_back(std::move(one));
+			_out.actorProbes.push_back(probe);
+			_probeIndex.emplace(std::move(key), probe);
+		}
+		return Intern({ .op = Op::kProbe, .probe = probe });
 	}
 
 	Expr Builder::Read(std::string a_key, std::function<float(RE::TESObjectREFR*)> a_read)
@@ -114,6 +187,7 @@ namespace Program
 		} else {
 			probe = static_cast<std::uint32_t>(_out.probes.size());
 			_out.probes.push_back({ key, false, subject, std::move(a_read) });
+			_out.probes.back().group = _out.subjectGroups[subject];
 			_out.actorProbes.push_back(probe);
 			_probeIndex.emplace(std::move(key), probe);
 		}
@@ -148,6 +222,7 @@ namespace Program
 			one.readSet = [resource = a_key](RE::TESObjectREFR* a_refr, std::vector<std::uint64_t>& a_out) {
 				Resources::GetSet(resource, a_refr, a_out);
 			};
+			one.group = _out.subjectGroups[subject];
 			_out.probes.push_back(std::move(one));
 			_out.actorProbes.push_back(probe);
 			_probeIndex.emplace(std::move(key), probe);
@@ -469,6 +544,7 @@ namespace Program
 			case Op::kNot:
 			case Op::kHasAny:
 			case Op::kHasAll:
+			case Op::kSome:
 				pending.push_back(node.a);
 				break;
 			default:
@@ -483,51 +559,162 @@ namespace Program
 		}
 	}
 
+	RE::TESObjectREFRPtr Follow(const Step& a_step, RE::TESObjectREFRPtr a_from)
+	{
+		if (!a_from || a_step.IsGroup()) {
+			return nullptr;
+		}
+		if (a_step.kind == Step::Kind::kPlayer) {
+			return RE::TESObjectREFRPtr(RE::PlayerCharacter::GetSingleton());
+		}
+		// The target, as its resource holds it for whoever the step before named
+		auto* form = Resources::GetForm(BuiltinResources::TargetKey(a_step.targetType), a_from.get());
+		return RE::TESObjectREFRPtr(form ? form->As<RE::TESObjectREFR>() : nullptr);
+	}
+
 	void ResolveSubjects(const Compiled& a_program, RE::TESObjectREFR* a_actor, std::vector<RE::TESObjectREFRPtr>& a_out)
 	{
 		a_out.resize(a_program.subjects.size());
 		for (std::size_t s = 0; s < a_program.subjects.size(); ++s) {
 			RE::TESObjectREFRPtr current(a_actor);
 			for (const auto& step : a_program.subjects[s]) {
+				current = Follow(step, current);
 				if (!current) {
 					break;
 				}
-				if (step.kind == Step::Kind::kPlayer) {
-					current = RE::TESObjectREFRPtr(RE::PlayerCharacter::GetSingleton());
-					continue;
-				}
-				// The target, as its resource holds it for whoever the step before named
-				auto* form = Resources::GetForm(BuiltinResources::TargetKey(step.targetType), current.get());
-				current = RE::TESObjectREFRPtr(form ? form->As<RE::TESObjectREFR>() : nullptr);
 			}
 			a_out[s] = current;
 		}
 	}
 
-	void Evaluate(const Compiled& a_program, const Facts::WorldFacts& a_world, const Facts::ActorFacts& a_actor, bool a_bEveryNode,
-		std::vector<float>& a_nodeValues, std::vector<std::uint8_t>& a_ruleAnswers)
+	namespace
 	{
-		static const std::vector<std::uint64_t> kNone;
-		const auto setOf = [&](std::uint32_t a_probe) -> const std::vector<std::uint64_t>& {
+		const std::vector<std::uint64_t> kNoMembers;
+
+		const std::vector<std::uint64_t>& SetOf(const Compiled& a_program, const Facts::WorldFacts& a_world, const Facts::ActorFacts& a_actor, std::uint32_t a_probe)
+		{
 			const auto& sets = a_program.probes[a_probe].bWorld ? a_world.sets : a_actor.sets;
 			if (a_probe >= sets.size()) {
 				if (static bool bSaid = false; !bSaid) {
 					bSaid = true;
 					logger::error("program: set probe {} is past the {} sets gathered for this program; it reads as empty", a_probe, sets.size());
 				}
-				return kNone;
+				return kNoMembers;
 			}
 			return sets[a_probe];
-		};
+		}
+
+		// A member's set, for a probe in a detection block; the actor's own for one outside
+		const std::vector<std::uint64_t>& MemberSetOf(const Compiled& a_program, const Facts::WorldFacts& a_world, const Facts::ActorFacts& a_actor, std::uint32_t a_probe, std::size_t a_member)
+		{
+			if (a_program.probes[a_probe].group < 0) {
+				return SetOf(a_program, a_world, a_actor, a_probe);
+			}
+			if (a_probe >= a_actor.memberSets.size() || a_member >= a_actor.memberSets[a_probe].size()) {
+				return kNoMembers;
+			}
+			return a_actor.memberSets[a_probe][a_member];
+		}
+
+		bool Shares(const std::vector<std::uint64_t>& a_left, const std::vector<std::uint64_t>& a_right)
+		{
+			auto l = a_left.begin();
+			auto r = a_right.begin();
+			while (l != a_left.end() && r != a_right.end() && *l != *r) {
+				*l < *r ? ++l : ++r;
+			}
+			return l != a_left.end() && r != a_right.end();
+		}
+
+		// A node inside a detection block, answered for one member; one outside it as the pass answered it
+		float AtMember(const Compiled& a_program, const Facts::WorldFacts& a_world, const Facts::ActorFacts& a_actor, const std::vector<float>& a_nodeValues, std::uint32_t a_index, std::size_t a_member)
+		{
+			const auto& node = a_program.nodes[a_index];
+			if (node.group < 0) {
+				return a_nodeValues[a_index];
+			}
+			const auto holds = [&](std::uint32_t a_child) { return Holds(AtMember(a_program, a_world, a_actor, a_nodeValues, a_child, a_member)); };
+			switch (node.op) {
+			case Op::kProbe:
+				if (a_program.probes[node.probe].bSet || node.probe >= a_actor.memberValues.size() || a_member >= a_actor.memberValues[node.probe].size()) {
+					return kNoAnswer;
+				}
+				return a_actor.memberValues[node.probe][a_member];
+			case Op::kHasAny:
+				return Shares(MemberSetOf(a_program, a_world, a_actor, node.probe, a_member), a_program.sets[node.set]) ? 1.f : 0.f;
+			case Op::kHasAll:
+				return std::ranges::includes(MemberSetOf(a_program, a_world, a_actor, node.probe, a_member), a_program.sets[node.set]) ? 1.f : 0.f;
+			case Op::kMeets:
+				return Shares(MemberSetOf(a_program, a_world, a_actor, node.probe, a_member), MemberSetOf(a_program, a_world, a_actor, node.set, a_member)) ? 1.f : 0.f;
+			case Op::kCompare:
+				return Compares(AtMember(a_program, a_world, a_actor, a_nodeValues, node.a, a_member), node.comparison, AtMember(a_program, a_world, a_actor, a_nodeValues, node.b, a_member)) ? 1.f : 0.f;
+			case Op::kTruthy:
+				return holds(node.a) ? 1.f : 0.f;
+			case Op::kNot:
+				return holds(node.a) ? 0.f : 1.f;
+			case Op::kAll:
+				return std::ranges::all_of(node.children, holds) ? 1.f : 0.f;
+			case Op::kAny:
+				return node.children.empty() || std::ranges::any_of(node.children, holds) ? 1.f : 0.f;
+			case Op::kOne:
+				return std::ranges::count_if(node.children, holds) == 1 ? 1.f : 0.f;
+			default:
+				return kNoAnswer;
+			}
+		}
+	}
+
+	std::optional<std::pair<std::uint32_t, float>> MemberAnswer(const Compiled& a_program, const Facts::WorldFacts& a_world, const Facts::ActorFacts& a_actor, const std::vector<float>& a_nodeValues, std::uint32_t a_node)
+	{
+		const auto group = a_program.nodes[a_node].group;
+		if (group < 0 || static_cast<std::size_t>(group) >= a_actor.members.size()) {
+			return std::nullopt;
+		}
+		const auto& members = a_actor.members[group];
+		for (std::size_t m = 0; m < members.size(); ++m) {
+			if (const float value = AtMember(a_program, a_world, a_actor, a_nodeValues, a_node, m); Holds(value)) {
+				return std::pair{ members[m], value };
+			}
+		}
+		return std::nullopt;
+	}
+
+	std::optional<std::uint32_t> FirstMember(const Compiled& a_program, const Facts::WorldFacts& a_world, const Facts::ActorFacts& a_actor, const std::vector<float>& a_nodeValues, std::uint32_t a_node)
+	{
+		const auto& node = a_program.nodes[a_node];
+		if (node.op != Op::kSome || node.set >= a_actor.members.size()) {
+			return std::nullopt;
+		}
+		const auto& members = a_actor.members[node.set];
+		for (std::size_t m = 0; m < members.size(); ++m) {
+			if (Holds(AtMember(a_program, a_world, a_actor, a_nodeValues, node.a, m))) {
+				return members[m];
+			}
+		}
+		return std::nullopt;
+	}
+
+	void Evaluate(const Compiled& a_program, const Facts::WorldFacts& a_world, const Facts::ActorFacts& a_actor, bool a_bEveryNode,
+		std::vector<float>& a_nodeValues, std::vector<std::uint8_t>& a_ruleAnswers)
+	{
+		const auto setOf = [&](std::uint32_t a_probe) -> const std::vector<std::uint64_t>& { return SetOf(a_program, a_world, a_actor, a_probe); };
 		// Each node once, in order: each reads only nodes before it
 		const auto count = a_bEveryNode ? a_program.nodes.size() : a_program.live.size();
 		for (std::size_t n = 0; n < count; ++n) {
 			const auto i = a_bEveryNode ? n : a_program.live[n];
 			const auto& node = a_program.nodes[i];
 			float value = 0.f;
+			// Answered member by member, by the block over it
+			if (node.group >= 0) {
+				a_nodeValues[i] = kNoAnswer;
+				continue;
+			}
 			switch (node.op) {
 			case Op::kConstant:
 				value = node.value;
+				break;
+			case Op::kSome:
+				value = FirstMember(a_program, a_world, a_actor, a_nodeValues, static_cast<std::uint32_t>(i)) ? 1.f : 0.f;
 				break;
 			case Op::kProbe:
 				value = a_program.probes[node.probe].bWorld ? a_world.values[node.probe] : a_actor.values[node.probe];

@@ -488,6 +488,19 @@ namespace UI
 			ImGui::SameLine();
 			UICommon::HelpMarker("A head part made for the other sex, or whose races leave out the actor's, is never put on it: a value set to one keeps the actor's own part, and a random draw only picks among those that fit.\n\nOff, every part is put on whoever it is sent to, for a race its parts do not list.");
 
+			if (ImGui::Checkbox("Create the Personal mod", &Settings::bCreatePersonalMod)) {
+				Settings::WriteSettings();
+			}
+			ImGui::SameLine();
+			UICommon::HelpMarker("At launch, an empty mod named Personal is made in Data/SKSE/Plugins/DCMF/Personal when there is none: a place for your own modifiers and clips, which DCMF's updates never touch. With Mod Organizer it lands in Overwrite. It is listed on top, apart from the authored mods, and is editable in every edit mode.");
+
+			constexpr const char* editModes[] = { "Inspect", "User", "Author" };
+			if (ImGui::SliderInt("Default edit mode", reinterpret_cast<int*>(&Settings::uDefaultEditMode), 0, 2, editModes[Settings::uDefaultEditMode])) {
+				Settings::WriteSettings();
+			}
+			ImGui::SameLine();
+			UICommon::HelpMarker("The edit mode the editor is in when the game starts.");
+
 			constexpr uint32_t workerCountMin = 1;
 			constexpr uint32_t workerCountMax = 32;
 			if (ImGui::SliderScalar("Parsing worker count", ImGuiDataType_U32, &Settings::uParsingWorkerCount, &workerCountMin, &workerCountMax, "%d", ImGuiSliderFlags_AlwaysClamp)) {
@@ -949,6 +962,11 @@ namespace UI
 
 	void UIMain::DrawRegisteredMods()
 	{
+		// The edit mode the settings name, once per launch
+		[[maybe_unused]] static const bool bDefaultEditMode = [this] {
+			_editMode = static_cast<EditMode>(Settings::uDefaultEditMode);
+			return true;
+		}();
 		static char nameFilterBuf[32] = "";
 		ImGui::SetNextItemWidth(ImGui::GetFontSize() * 18);
 		ImGui::InputTextWithHint("Filter", "Mod/clip or modifier/author name...", nameFilterBuf, IM_ARRAYSIZE(nameFilterBuf));
@@ -971,34 +989,47 @@ namespace UI
 		DrawNewEntryPopup();
 
 		if (ImGui::BeginChild("Mods")) {
-			ModRegistry::GetSingleton().ForEachSortedRegisteredMod([&](RegisteredMod* a_registeredMod) {
-				// Parse names for filtering and duplicate names
-				std::unordered_map<std::string, SubModNameFilterResult> subModNameFilterResults{};
-				const bool bEntireRegisteredModMatchesFilter = !std::strlen(nameFilterBuf) || Utils::ContainsStringIgnoreCase(a_registeredMod->GetName(), nameFilterBuf) || Utils::ContainsStringIgnoreCase(a_registeredMod->GetAuthor(), nameFilterBuf);
-				bool bDisplayMod = bEntireRegisteredModMatchesFilter;
-
-				a_registeredMod->ForEachSubMod([&](const SubMod* a_subMod) {
-					SubModNameFilterResult res;
-					const auto subModName = a_subMod->GetName();
-					res.bDisplay = bEntireRegisteredModMatchesFilter || Utils::ContainsStringIgnoreCase(subModName, nameFilterBuf);
-
-					// if at least one clip or modifier matches filter, display the registered mod
-					if (res.bDisplay) {
-						bDisplayMod = true;
+			// The Personal mod on top, a line between it and the authored ones
+			bool bPersonalDrawn = false;
+			const auto drawMods = [&](bool a_bPersonal) {
+				ModRegistry::GetSingleton().ForEachSortedRegisteredMod([&](RegisteredMod* a_registeredMod) {
+					if (a_registeredMod->IsPersonal() != a_bPersonal) {
+						return;
 					}
+					// Parse names for filtering and duplicate names
+					std::unordered_map<std::string, SubModNameFilterResult> subModNameFilterResults{};
+					const bool bEntireRegisteredModMatchesFilter = !std::strlen(nameFilterBuf) || Utils::ContainsStringIgnoreCase(a_registeredMod->GetName(), nameFilterBuf) || Utils::ContainsStringIgnoreCase(a_registeredMod->GetAuthor(), nameFilterBuf);
+					bool bDisplayMod = bEntireRegisteredModMatchesFilter;
 
-					auto [it, bInserted] = subModNameFilterResults.try_emplace(subModName.data(), res);
-					if (!bInserted) {
-						subModNameFilterResults[subModName.data()].bDuplicateName = true;
+					a_registeredMod->ForEachSubMod([&](const SubMod* a_subMod) {
+						SubModNameFilterResult res;
+						const auto subModName = a_subMod->GetName();
+						res.bDisplay = bEntireRegisteredModMatchesFilter || Utils::ContainsStringIgnoreCase(subModName, nameFilterBuf);
+
+						// if at least one clip or modifier matches filter, display the registered mod
+						if (res.bDisplay) {
+							bDisplayMod = true;
+						}
+
+						auto [it, bInserted] = subModNameFilterResults.try_emplace(subModName.data(), res);
+						if (!bInserted) {
+							subModNameFilterResults[subModName.data()].bDuplicateName = true;
+						}
+
+						return RE::BSVisit::BSVisitControl::kContinue;
+					});
+
+					if (bDisplayMod) {
+						DrawRegisteredMod(a_registeredMod, subModNameFilterResults);
+						bPersonalDrawn |= a_bPersonal;
 					}
-
-					return RE::BSVisit::BSVisitControl::kContinue;
 				});
-
-				if (bDisplayMod) {
-					DrawRegisteredMod(a_registeredMod, subModNameFilterResults);
-				}
-			});
+			};
+			drawMods(true);
+			if (bPersonalDrawn) {
+				ImGui::Separator();
+			}
+			drawMods(false);
 
 			// A new mod, named in a popup
 			if (_editMode == EditMode::kAuthor) {
@@ -1010,6 +1041,9 @@ namespace UI
 		}
 		ImGui::EndChild();
 	}
+
+	// A first modifier or clip in the Personal mod starts this high; the next ones follow as anywhere
+	constexpr std::int32_t kPersonalStartPriority = 10000000;
 
 	// The name box for a mod, modifier or clip about to be made; Enter or Create makes it and opens it
 	void UIMain::DrawNewEntryPopup()
@@ -1060,7 +1094,7 @@ namespace UI
 						highest = highest ? (std::max)(*highest, a_other->GetPriority()) : a_other->GetPriority();
 						return RE::BSVisit::BSVisitControl::kContinue;
 					});
-					subMod->SetPriority(highest ? *highest + 1 : 0);
+					subMod->SetPriority(highest ? *highest + 1 : parent->IsPersonal() ? kPersonalStartPriority : 0);
 					subMod->SetPath(parent->GetPath());
 					subMod->SetDirty(true);
 					_openSubMod = subMod.get();
@@ -1102,6 +1136,14 @@ namespace UI
 			return;
 		}
 
+		// The Personal mod is edited in every mode, and saved to its own file
+		const bool bPersonal = a_registeredMod->IsPersonal();
+		const auto chosenEditMode = _editMode;
+		if (bPersonal) {
+			_editMode = EditMode::kAuthor;
+		}
+		const auto restoreEditMode = std::unique_ptr<EditMode, std::function<void(EditMode*)>>(&_editMode, [chosenEditMode](EditMode* a_mode) { *a_mode = chosenEditMode; });
+
 		if (_openMod == a_registeredMod) {
 			ImGui::SetNextItemOpen(true);
 			_openMod = nullptr;
@@ -1128,7 +1170,7 @@ namespace UI
 
 		if (bNodeOpen) {
 			// Mod name
-			if (_editMode == EditMode::kAuthor) {
+			if (_editMode == EditMode::kAuthor && !bPersonal) {
 				const std::string nameId = "Mod name##" + std::to_string(reinterpret_cast<std::uintptr_t>(a_registeredMod)) + "name";
 				ImGui::SetNextItemWidth(-150.f);
 				std::string tempName(a_registeredMod->GetName());
@@ -1140,7 +1182,8 @@ namespace UI
 
 			// Mod author
 			const std::string authorId = "Author##" + std::to_string(reinterpret_cast<std::uintptr_t>(a_registeredMod)) + "author";
-			if (_editMode == EditMode::kAuthor) {
+			if (bPersonal) {
+			} else if (_editMode == EditMode::kAuthor) {
 				ImGui::SetNextItemWidth(250.f);
 				std::string tempAuthor(a_registeredMod->GetAuthor());
 				if (ImGui::InputTextWithHint(authorId.data(), "Author", &tempAuthor)) {
@@ -1160,7 +1203,8 @@ namespace UI
 
 			// Mod description
 			const std::string descriptionId = "Mod description##" + std::to_string(reinterpret_cast<std::uintptr_t>(a_registeredMod)) + "description";
-			if (_editMode == EditMode::kAuthor) {
+			if (bPersonal) {
+			} else if (_editMode == EditMode::kAuthor) {
 				ImGui::SetNextItemWidth(-150.f);
 				std::string tempDescription(a_registeredMod->GetDescription());
 				if (ImGui::InputTextMultiline(descriptionId.data(), &tempDescription, ImVec2(0, ImGui::GetTextLineHeight() * 5))) {
@@ -4631,7 +4675,7 @@ namespace UI
 								a_functionSet->SetDirty(true);
 								a_bOutSetDirty = true;
 							}
-						} else {
+						} else if (component->IsShown()) {
 							ImGui::Spacing();
 							// write component name aligned to the right
 							const auto componentName = component->GetName();
@@ -6177,7 +6221,7 @@ namespace UI
 					ImGui::SetNextItemWidth(UICommon::FirstColumnWidth(_firstColumnWidthPercent));
 					ImGui::PushID(a_slot);
 					if (ImGui::BeginCombo("##part", Scan::SkinPartName(part).data())) {
-						for (std::uint8_t p = 0; p < static_cast<std::uint8_t>(Scan::SkinPart::kTotal); ++p) {
+						for (std::uint8_t p = 0; p < static_cast<std::uint8_t>(Scan::SkinPart::kPenis); ++p) {
 							const auto candidate = static_cast<Scan::SkinPart>(p);
 							const bool bIsCurrent = candidate == part;
 							if (ImGui::Selectable(Scan::SkinPartName(candidate).data(), bIsCurrent) && !bIsCurrent) {

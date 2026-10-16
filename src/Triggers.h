@@ -120,6 +120,18 @@ namespace Triggers
 		TextTriggerComponent* event;
 	};
 
+	class OnModEventTrigger : public Trigger
+	{
+	public:
+		OnModEventTrigger();
+
+		[[nodiscard]] std::string_view GetTypeName() const override { return "OnModEvent"sv; }
+		[[nodiscard]] std::string_view GetDescription() const override { return "Fires when a mod sends the SKSE mod event, for the actor that sent it, or for the player when no actor did. Events built with ModEvent.Create reach only Papyrus and never fire it."sv; }
+
+		TextTriggerComponent* event;
+		TextTriggerComponent* text;
+	};
+
 	// A modifier of the clip's own mod, or of one of the mods the clip requires
 	class ModifierTriggerComponent : public ITriggerComponent
 	{

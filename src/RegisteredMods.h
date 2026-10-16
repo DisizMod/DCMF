@@ -296,6 +296,8 @@ public:
 	void SetDescription(std::string_view a_description) { _description = a_description; }
 
 	std::string_view GetPath() const { return _path; }
+	// The user's own mod: its own section, always editable, no name or description
+	bool IsPersonal() const;
 
 	Parsing::ConfigSource GetConfigSource() const { return _configSource; }
 
