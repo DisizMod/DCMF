@@ -33,6 +33,7 @@ void MessageHandler(SKSE::MessagingInterface::Message* a_msg)
 	case SKSE::MessagingInterface::kDataLoaded:
 		UI::UIManager::GetSingleton().DisplayWelcomeBanner();
 		BuiltinResources::Register();
+		DialoguePlay::WatchDialogueClicks();
 		Settings::ApplyLoadOrderDefaults();
 		Conditions::RegisterConditions();
 		Functions::RegisterFunctions();

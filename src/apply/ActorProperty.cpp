@@ -146,7 +146,7 @@ namespace Apply
 		}
 
 		// The neck morph counts from the head as built, not from the last fit: an NPC's baked head is built at its record's
-		// weight, the player's at the weight it had when built
+		// weight; the player's is left to the game
 		void FitNeck(RE::Actor* a_actor, ActorPropertyData& a_data, float a_from, float a_to)
 		{
 			using AdjustHeadMorph_t = void(RE::BSFaceGenNiNode*, std::uint32_t, std::uint32_t, float);
@@ -155,13 +155,17 @@ namespace Apply
 			static REL::Relocation<UpdateModelFace_t> updateModelFace{ RELOCATION_ID(26458, 27044) };
 			constexpr std::uint32_t kNeck = 3;
 
+			// The player's head is generated, not baked: the game rebuilds it at the weight with its neck fitted
+			if (a_actor->IsPlayerRef()) {
+				return;
+			}
 			auto* face = a_actor->GetFaceNode();
 			if (!face) {
 				return;
 			}
 			if (face != a_data.neckFace) {
 				a_data.neckFace = face;
-				a_data.neckBuiltWeight = a_actor->IsPlayerRef() ? a_from : a_data.originalWeight;
+				a_data.neckBuiltWeight = a_data.originalWeight;
 			}
 			adjustHeadMorph(face, kNeck, 0, (a_data.neckBuiltWeight - a_to) / 100.f);
 			updateModelFace(face);

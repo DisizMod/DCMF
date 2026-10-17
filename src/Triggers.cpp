@@ -333,7 +333,7 @@ namespace Triggers
 			}
 			const auto pack = DialoguePlay::ActivePack();
 			const auto greyed = [&](std::string_view a_text) -> std::string {
-				return pack.empty() ? std::string("No DBVO voice pack is installed.") : DialoguePlay::PackLineFile(a_text).empty() ? std::format("'{}' has not recorded it.", pack) : std::string{};
+				return pack.empty() ? std::string("The save names no installed DBVO voice pack.") : DialoguePlay::PackLineFile(a_text).empty() ? std::format("'{}' has not recorded it.", pack) : std::string{};
 			};
 			// The reference actor's last lines on top, the player's when none is picked
 			constexpr std::string_view kRecent = "Recently played";

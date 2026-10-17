@@ -44,6 +44,9 @@ namespace DialoguePlay
 		std::mutex g_talkingLock;
 		std::unordered_set<RE::FormID> g_talking;
 
+		// Lines another mod plays that the engine does not count as talking: the actor and when its audio ends
+		std::unordered_map<RE::FormID, std::chrono::steady_clock::time_point> g_talkingUntil;
+
 		// Main thread, after g_playing changed: IsTalking read again for an actor that began or stopped
 		void RefreshTalking()
 		{
@@ -52,6 +55,11 @@ namespace DialoguePlay
 				if (const auto actor = playing.actor.get(); actor && !playing.bInHead) {
 					talking.insert(actor->GetFormID());
 				}
+			}
+			const auto now = std::chrono::steady_clock::now();
+			std::erase_if(g_talkingUntil, [&](const auto& a_entry) { return a_entry.second <= now; });
+			for (const auto& [id, until] : g_talkingUntil) {
+				talking.insert(id);
 			}
 			std::vector<RE::FormID> changed;
 			{
@@ -310,6 +318,41 @@ namespace DialoguePlay
 			return hash;
 		}
 
+		// A FUZ's audio in seconds, from its xWMA header: the last decoded-size entry over the bytes a second; none when unread
+		std::optional<float> FuzSeconds(const std::string& a_path)
+		{
+			// Read as the scanner reads a file, loose or from an archive
+			const auto raw = Scan::Files::Read("Sound/" + a_path);
+			const std::vector<char> bytes(reinterpret_cast<const char*>(raw.data()), reinterpret_cast<const char*>(raw.data()) + raw.size());
+			const auto u32 = [&](std::size_t a_at) { std::uint32_t v = 0; if (a_at + 4 <= bytes.size()) std::memcpy(&v, bytes.data() + a_at, 4); return v; };
+			if (bytes.size() < 12 || std::memcmp(bytes.data(), "FUZE", 4) != 0) {
+				return std::nullopt;
+			}
+			// FUZE, version, LIP size, the LIP, then the RIFF xWMA
+			std::size_t at = 12 + u32(8);
+			if (at + 12 > bytes.size() || std::memcmp(bytes.data() + at, "RIFF", 4) != 0) {
+				return std::nullopt;
+			}
+			std::uint32_t perSecond = 0, decoded = 0;
+			for (at += 12; at + 8 <= bytes.size();) {
+				const auto size = u32(at + 4);
+				if (std::memcmp(bytes.data() + at, "fmt ", 4) == 0 && size >= 16) {
+					const auto rate = u32(at + 12);
+					std::uint16_t channels = 0, bits = 0;
+					std::memcpy(&channels, bytes.data() + at + 10, 2);
+					std::memcpy(&bits, bytes.data() + at + 22, 2);
+					perSecond = rate * channels * (bits ? bits : 16) / 8;
+				} else if (std::memcmp(bytes.data() + at, "dpds", 4) == 0 && size >= 4) {
+					decoded = u32(at + 8 + size - 4);
+				}
+				at += 8 + size + (size & 1);
+			}
+			if (!perSecond || !decoded) {
+				return std::nullopt;
+			}
+			return static_cast<float>(decoded) / static_cast<float>(perSecond);
+		}
+
 		bool SoundFileThere(const std::string& a_path)
 		{
 			RE::BSResourceNiBinaryStream stream("Sound\\" + a_path);
@@ -389,14 +432,8 @@ namespace DialoguePlay
 
 	std::string ActivePack()
 	{
-		{
-			std::scoped_lock lock(g_packLock);
-			if (!g_savePack.empty()) {
-				return g_savePack;
-			}
-		}
-		static const auto installed = InstalledPacks();
-		return installed.empty() ? std::string{} : installed.front();
+		std::scoped_lock lock(g_packLock);
+		return g_savePack;
 	}
 
 	std::string PackLineFile(std::string_view a_text)
@@ -785,36 +822,102 @@ namespace DialoguePlay
 
 	namespace
 	{
-		// The topic the player last clicked in the dialogue menu: a new click with a DBVO recording fires OnDialogueLine's
-		// DBVO source
-		void WatchDbvoClicks()
+		// Topics the player clicked, read as the menu sends the click, before DBVO holds it back for its line
+		std::mutex g_clickLock;
+		std::vector<std::string> g_clicked;
+		RE::FxDelegateHandler::CallbackFn* g_topicClicked = nullptr;  // the callback the menu had
+
+		void TopicClickedHook(const RE::FxDelegateArgs& a_params)
 		{
-			static const bool bDbvo = GetModuleHandleW(L"DBVO.dll") != nullptr;
-			auto* topics = bDbvo ? RE::MenuTopicManager::GetSingleton() : nullptr;
-			if (!topics) {
-				return;
+			// The clicked topic's place in the menu's list, as DBReV's API documents it
+			if (a_params.GetArgCount() > 0 && a_params[0].IsNumber()) {
+				const auto index = static_cast<std::int32_t>(a_params[0].GetNumber());
+				if (auto* topics = RE::MenuTopicManager::GetSingleton(); topics && topics->dialogueList && index >= 0) {
+					REX::W32::EnterCriticalSection(&topics->criticalSection);
+					std::int32_t at = 0;
+					for (auto* dialogue : *topics->dialogueList) {
+						if (at++ == index) {
+							if (dialogue) {
+								std::scoped_lock lock(g_clickLock);
+								g_clicked.emplace_back(dialogue->topicText.c_str());
+							}
+							break;
+						}
+					}
+					REX::W32::LeaveCriticalSection(&topics->criticalSection);
+				}
 			}
-			static const void* lastDialogue = nullptr;
-			static std::uint32_t lastHistory = 0;
-			std::string text;
-			REX::W32::EnterCriticalSection(&topics->criticalSection);
-			const auto* dialogue = topics->menuOpen ? topics->lastSelectedDialogue : nullptr;
-			const auto history = topics->topicHistory.size();
-			if (dialogue && (dialogue != lastDialogue || history != lastHistory)) {
-				text = dialogue->topicText.c_str();
+			if (g_topicClicked) {
+				g_topicClicked(a_params);
 			}
-			lastDialogue = dialogue;
-			lastHistory = history;
-			REX::W32::LeaveCriticalSection(&topics->criticalSection);
-			if (!text.empty() && !PackLineFile(text).empty()) {
-				ClipPlayer::QueueAnimation(RE::PlayerCharacter::GetSingleton(), ClipPlayer::Event::kVoiceOver, std::move(text), "dbvo");
+		}
+
+		// The dialogue menu's TopicClicked wrapped each time it opens, once its other wrappers are in
+		class DialogueMenuSink : public RE::BSTEventSink<RE::MenuOpenCloseEvent>
+		{
+		public:
+			RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* a_event, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override
+			{
+				if (a_event && a_event->opening && a_event->menuName == RE::DialogueMenu::MENU_NAME) {
+					SKSE::GetTaskInterface()->AddTask([] {
+						auto* ui = RE::UI::GetSingleton();
+						const auto menu = ui ? ui->GetMenu(RE::DialogueMenu::MENU_NAME) : nullptr;
+						auto* delegate = menu ? menu->fxDelegate.get() : nullptr;
+						auto* defn = delegate ? delegate->callbacks.GetAlt("TopicClicked") : nullptr;
+						if (!defn || !defn->callback) {
+							logger::warn("dialogue: the dialogue menu has no TopicClicked; OnDialogueLine's DBVO source cannot fire");
+							return;
+						}
+						if (defn->callback != &TopicClickedHook) {
+							g_topicClicked = defn->callback;
+							defn->callback = &TopicClickedHook;
+						}
+					});
+				}
+				return RE::BSEventNotifyControl::kContinue;
 			}
+		};
+
+		// A clicked topic DBVO recorded fires OnDialogueLine's DBVO source, the player talking for its audio's length
+		void FireDbvoClicks()
+		{
+			std::vector<std::string> clicked;
+			{
+				std::scoped_lock lock(g_clickLock);
+				clicked.swap(g_clicked);
+			}
+			auto* player = RE::PlayerCharacter::GetSingleton();
+			for (auto& text : clicked) {
+				const auto file = PackLineFile(text);
+				if (file.empty()) {
+					continue;
+				}
+				// The engine does not count DBVO's line as talking
+				if (const auto seconds = FuzSeconds(file)) {
+					g_talkingUntil[player->GetFormID()] = std::chrono::steady_clock::now() + std::chrono::milliseconds(static_cast<std::int64_t>(*seconds * 1000.f));
+					RefreshTalking();
+				} else {
+					logger::warn("dialogue: '{}' has no audio length DCMF can read; IsTalking does not hold for it", file);
+				}
+				ClipPlayer::QueueAnimation(player, ClipPlayer::Event::kVoiceOver, std::move(text), "dbvo");
+			}
+		}
+	}
+
+	void WatchDialogueClicks()
+	{
+		if (!GetModuleHandleW(L"DBVO.dll")) {
+			return;
+		}
+		static DialogueMenuSink sink;
+		if (auto* ui = RE::UI::GetSingleton()) {
+			ui->AddEventSink<RE::MenuOpenCloseEvent>(&sink);
 		}
 	}
 
 	void Update()
 	{
-		WatchDbvoClicks();
+		FireDbvoClicks();
 		// A line DBReV was asked for whose start message never came: nothing fired, said in the log
 		if (g_dbrevAsked && std::chrono::steady_clock::now() - g_dbrevAsked->at > std::chrono::seconds(2)) {
 			logger::warn("dialogue: DBReV sent no start message for topic {:08X}; OnDialogueLine did not fire", g_dbrevAsked->topic);

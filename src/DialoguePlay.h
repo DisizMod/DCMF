@@ -12,7 +12,7 @@ namespace DialoguePlay
 	// when the pack has no recording of it
 	void PlayPackLine(RE::Actor* a_actor, const std::string& a_text);
 
-	// The pack the voice-over lines come from: DBVO 2's for the save loaded, else the first installed; empty when none
+	// The DBVO pack for the save loaded, as DBVO 2's co-save names it; empty when it names none installed
 	[[nodiscard]] std::string ActivePack();
 
 	// A pack line's file, relative to Data/Sound, when the active pack recorded it; empty when not
@@ -23,6 +23,9 @@ namespace DialoguePlay
 
 	// A game loaded or begun: the character's DBReV pack asked again when next needed
 	void ForgetDbrevPack();
+
+	// Main thread, once the game's data is loaded: the dialogue menu's topic clicks read as they come, for DBVO's lines
+	void WatchDialogueClicks();
 
 	// DBReV's line start and end broadcasts heard, so the player counts as talking while DBReV voices a line itself
 	void ListenToDbrev();
