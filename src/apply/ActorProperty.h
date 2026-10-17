@@ -15,7 +15,12 @@ namespace Apply
 		{
 			kWeight,
 			kAlpha,
+			kTngAddon,
+			kTngSize,
 			kTotal
 		};
+
+		// TNG's addon names for a sex, asked of TNG once; empty until it has answered or when TNG is not loaded
+		[[nodiscard]] static std::vector<std::string> TngAddons(bool a_bFemale);
 	};
 }

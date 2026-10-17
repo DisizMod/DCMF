@@ -153,55 +153,6 @@ namespace Apply
 		return slots;
 	}
 
-	namespace
-	{
-		std::atomic<bool> g_bPlayerLipsStopped = false;  // the player's Stop lip sync, as the last pass saw it
-
-		using WriteFrame_t = void(const std::array<float, 33>*);
-		WriteFrame_t* g_writeFrame = nullptr;
-
-		// DBReV's LipSync::WriteFrame, on DBReV's own thread
-		void WriteFrameHook(const std::array<float, 33>* a_frame)
-		{
-			if (Settings::bPatchDbrevLipSync && g_bPlayerLipsStopped.load()) {
-				return;
-			}
-			g_writeFrame(a_frame);
-		}
-	}
-
-	void Mfg::InstallDbrevLips()
-	{
-		// DBReV 1.5.1: LipSync::WriteFrame's entry, and the bytes it starts with
-		constexpr std::uintptr_t kWriteFrame = 0x57CE0;
-		constexpr std::array<std::uint8_t, 40> kPrologue{ 0x40, 0x55, 0x56, 0x41, 0x56, 0x48, 0x8D, 0x6C, 0x24, 0x80, 0x48, 0x81, 0xEC, 0x80, 0x01, 0x00, 0x00, 0x48, 0x8B, 0x05,
-			0x08, 0x62, 0x0A, 0x00, 0x48, 0x33, 0xC4, 0x48, 0x89, 0x45, 0x78, 0x45, 0x33, 0xF6, 0x48, 0x8B, 0xF1, 0x44, 0x86, 0x35 };
-		const auto module = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(L"DBReV.dll"));
-		if (!module) {
-			return;
-		}
-		auto* target = reinterpret_cast<void*>(module + kWriteFrame);
-		if (std::memcmp(target, kPrologue.data(), kPrologue.size()) != 0) {
-			logger::warn("mfg: this DBReV build is not the one read; its lip sync is left alone and Stop lip sync loses to it unless its legacy playback is on");
-			return;
-		}
-		if (const auto status = MH_Initialize(); status != MH_OK && status != MH_ERROR_ALREADY_INITIALIZED) {
-			logger::error("mfg: MinHook did not initialise: {}", MH_StatusToString(status));
-			return;
-		}
-		void* trampoline = nullptr;
-		if (const auto status = MH_CreateHook(target, reinterpret_cast<void*>(&WriteFrameHook), &trampoline); status != MH_OK) {
-			logger::error("mfg: could not hook DBReV's lip writes: {}", MH_StatusToString(status));
-			return;
-		}
-		g_writeFrame = reinterpret_cast<WriteFrame_t*>(trampoline);
-		if (const auto status = MH_EnableHook(target); status != MH_OK) {
-			logger::error("mfg: could not enable the hook on DBReV's lip writes: {}", MH_StatusToString(status));
-			return;
-		}
-		logger::info("mfg: hooked DBReV's lip writes");
-	}
-
 	bool Mfg::Install()
 	{
 		// MinHook relocates the prologue; the SKSE trampoline cannot patch a function entry
@@ -250,9 +201,6 @@ namespace Apply
 				const auto it = std::ranges::find(samples, a_index, &NumberSample::index);
 				return !bRetired && it != samples.end() && it->value > 0.5f;
 			};
-			if (refr->IsPlayerRef()) {
-				g_bPlayerLipsStopped = on(stopLipSync);
-			}
 			const bool bStopBlink = on(stopBlink);
 			const bool bStopEyeMovement = on(stopEyeMovement);
 			bool bTouched = false;

@@ -861,7 +861,7 @@ namespace Functions
 	PlayVoiceLineFunction::PlayVoiceLineFunction()
 	{
 		sourceComponent = AddComponent<ChoiceFunctionComponent>("Source", "Vanilla: a dialogue line in a voice type. DBVO: a player line by its text, in the DBVO pack chosen for the save. DBReV: a player line, in the DBReV pack chosen for the character.",
-			std::vector<ChoiceFunctionComponent::Choice>{ { "vanilla", "Vanilla" }, { "voiceover", "DBVO" }, { "dbrev", "DBReV" } });
+			std::vector<ChoiceFunctionComponent::Choice>{ { "vanilla", "Vanilla" }, { "dbvo", "DBVO" }, { "dbrev", "DBReV" } });
 		lineComponent = AddComponent<ShownWhenFunctionComponent<OptionalFormFunctionComponent>>("Line", "The dialogue line to say. Pick lists the topics; opening one reads its lines.", RE::FormType::Info);
 		lineComponent->shownWhen = [this] { return sourceComponent->Get() == kVanilla; };
 		Triggers::SetLinePicker(lineComponent->form);
@@ -892,92 +892,10 @@ namespace Functions
 		inHeadComponent->shownWhen = [this] { return sourceComponent->Get() == kVanilla; };
 		textComponent = AddComponent<ShownWhenFunctionComponent<TextFunctionComponent>>("Player line", "The player line, as the dialogue menu shows it. Pick lists the player topics, those the active voice pack has not recorded greyed; it is kept as text, so another pack's recording of it plays.");
 		textComponent->shownWhen = [this] { return sourceComponent->Get() == kDbvo; };
-		textComponent->text.SetPickerItems([] {
-			// The player's dialogue topics by plugin, each once
-			std::vector<UI::UICommon::PickerItem> items;
-			auto* data = RE::TESDataHandler::GetSingleton();
-			if (!data) {
-				return items;
-			}
-			const auto pack = DialoguePlay::ActivePack();
-			std::unordered_set<std::string> seen;
-			for (auto* topic : data->GetFormArray<RE::TESTopic>()) {
-				const char* name = topic ? topic->GetFullName() : nullptr;
-				const auto* file = topic ? topic->GetFile(0) : nullptr;
-				// A name with no letter, "...", is no line anyone says
-				if (!name || !file || topic->data.type.get() != RE::DIALOGUE_TYPES::kPlayerDialogue || std::ranges::none_of(std::string_view(name), [](char c) { return std::isalpha(static_cast<unsigned char>(c)) != 0; })) {
-					continue;
-				}
-				const std::string group(file->GetFilename());
-				if (!seen.insert(group + "|" + name).second) {
-					continue;
-				}
-				UI::UICommon::PickerItem item{ name, group };
-				if (pack.empty()) {
-					item.greyed = "No DBVO voice pack is installed.";
-				} else if (DialoguePlay::PackLineFile(name).empty()) {
-					item.greyed = std::format("'{}' has not recorded it.", pack);
-				}
-				items.push_back(std::move(item));
-			}
-			// By plugin, then text; each item's value its place, which is what the text box reads back
-			std::ranges::stable_sort(items, [](const UI::UICommon::PickerItem& a, const UI::UICommon::PickerItem& b) { return a.group != b.group ? a.group < b.group : a.label < b.label; });
-			for (std::size_t i = 0; i < items.size(); ++i) {
-				items[i].value = i;
-			}
-			return items;
-		},
-			[](std::string_view a_text) -> std::string {
-				if (a_text.empty()) {
-					return {};
-				}
-				return DialoguePlay::PackLineFile(a_text).empty() ? std::format("{} (not recorded)", a_text) : std::string(a_text);
-			});
+		Triggers::SetDbvoLinePicker(textComponent->text);
 		dbrevLineComponent = AddComponent<ShownWhenFunctionComponent<OptionalFormFunctionComponent>>("Player topic", "The player topic, which DBReV names its file after. Pick lists the player topics by plugin, those the character's DBReV pack has not recorded greyed.", RE::FormType::Dialogue);
 		dbrevLineComponent->shownWhen = [this] { return sourceComponent->Get() == kDbrev; };
-		dbrevLineComponent->form.pickOverride = [](RE::FormID a_current, std::uint64_t& a_picked) {
-			// The plugins with player topics, in load order
-			const auto plugins = [] {
-				std::vector<std::string> out;
-				for (const auto& group : Triggers::TopicGroups()) {
-					const auto* topic = RE::TESForm::LookupByID<RE::TESTopic>(static_cast<RE::FormID>(group.key));
-					if (topic && topic->data.type.get() == RE::DIALOGUE_TYPES::kPlayerDialogue && (out.empty() || out.back() != group.section)) {
-						out.push_back(group.section);
-					}
-				}
-				return out;
-			};
-			return UI::UICommon::AsyncPicker("DbrevTopic", [plugins] {
-				std::vector<UI::UICommon::AsyncPickerGroup> groups;
-				for (auto& plugin : plugins()) {
-					groups.push_back({ std::move(plugin), groups.size(), {} });
-				}
-				return groups;
-			}, [plugins](std::uint64_t a_plugin) {
-				std::vector<UI::UICommon::PickerItem> items;
-				const auto names = plugins();
-				if (a_plugin >= names.size()) {
-					return items;
-				}
-				const auto pack = DialoguePlay::DbrevPack();
-				for (const auto& group : Triggers::TopicGroups()) {
-					const auto* topic = group.section == names[a_plugin] ? RE::TESForm::LookupByID<RE::TESTopic>(static_cast<RE::FormID>(group.key)) : nullptr;
-					if (!topic || topic->data.type.get() != RE::DIALOGUE_TYPES::kPlayerDialogue) {
-						continue;
-					}
-					UI::UICommon::PickerItem item{ group.label, {}, topic->GetFormID() };
-					if (!pack) {
-						item.greyed = "Waiting for DBReV to name the character's pack; open the list again.";
-					} else if (pack->empty()) {
-						item.greyed = "The character has no DBReV voice pack.";
-					} else if (DialoguePlay::DbrevTopicFile(topic, *pack).empty()) {
-						item.greyed = std::format("'{}' has not recorded it.", *pack);
-					}
-					items.push_back(std::move(item));
-				}
-				return items;
-			}, a_current, a_picked, "Search plugins...");
-		};
+		Triggers::SetDbrevTopicPicker(dbrevLineComponent->form);
 	}
 
 	RE::BSString PlayVoiceLineFunction::GetArgument() const
@@ -1000,8 +918,16 @@ namespace Functions
 			return false;
 		}
 		const auto source = sourceComponent->Get();
+		// A voice pack's line fires OnDialogueLine's DBVO or DBReV source, not on the clip that said it
+		auto* clip = dynamic_cast<const Clip*>(static_cast<SubMod*>(a_parentSubMod));
+		if ((source == kDbvo || source == kDbrev) && !actor->IsPlayerRef()) {
+			logger::warn("PlayVoiceLine: {:08X} is not the player; a voice pack's line is the player's alone", actor->GetFormID());
+			return false;
+		}
 		if (source == kDbvo) {
-			DialoguePlay::PlayPackLine(actor, textComponent->GetTextValue().c_str());
+			const std::string text = textComponent->GetTextValue().c_str();
+			DialoguePlay::PlayPackLine(actor, text);
+			ClipPlayer::QueueAnimation(a_refr, ClipPlayer::Event::kVoiceOver, text, "dbvo", clip);
 			return true;
 		}
 		if (source == kDbrev) {
@@ -1011,7 +937,7 @@ namespace Functions
 				logger::warn("PlayVoiceLine: its player topic is not in the load order");
 				return false;
 			}
-			DialoguePlay::PlayDbrevTopic(actor, topic);
+			DialoguePlay::PlayDbrevTopic(actor, topic, clip);
 			return true;
 		}
 		auto* form = lineComponent->GetTESFormValue();

@@ -4430,8 +4430,8 @@ namespace Conditions
 
 	Program::Expr IsTalkingCondition::Compile(Program::Builder& a_builder) const
 	{
-		// The player also while DBReV voices a line itself, which the engine does not count as talking
-		return ActorFlag(a_builder, "dcmf.talking", "Whether the actor is talking.", [](RE::Actor* a_actor) { return Actor_IsTalking(a_actor) || (a_actor->IsPlayerRef() && DialoguePlay::DbrevSpeaking()); }, BuiltinResources::Updates{ .events = BuiltinResources::Event::kTopic, .safetySeconds = .5f });
+		// Also while DCMF plays a line, and the player while DBReV voices one itself: the engine counts neither as talking
+		return ActorFlag(a_builder, "dcmf.talking", "Whether the actor is talking.", [](RE::Actor* a_actor) { return Actor_IsTalking(a_actor) || DialoguePlay::Talking(a_actor->GetFormID()) || (a_actor->IsPlayerRef() && DialoguePlay::DbrevSpeaking()); }, BuiltinResources::Updates{ .events = BuiltinResources::Event::kTopic, .safetySeconds = .5f });
 	}
 	Program::Expr IsGreetingPlayerCondition::Compile(Program::Builder& a_builder) const
 	{

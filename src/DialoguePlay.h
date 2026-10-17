@@ -1,5 +1,7 @@
 #pragma once
 
+class Clip;
+
 namespace DialoguePlay
 {
 	// Main thread: the line said by the actor response by response, in the actor's own voice where its voice type has the
@@ -28,6 +30,9 @@ namespace DialoguePlay
 	// Whether DBReV is voicing a player line now, between its start and end broadcasts
 	[[nodiscard]] bool DbrevSpeaking();
 
+	// Any thread: whether a line DCMF plays has the actor talking now, its own audio or a silent read, not one heard in head
+	[[nodiscard]] bool Talking(RE::FormID a_actor);
+
 	// Main thread: the character's DBReV pack, empty when it has none in DBReV's format; none yet while DBReV is being asked
 	[[nodiscard]] std::optional<std::string> DbrevPack();
 
@@ -35,8 +40,8 @@ namespace DialoguePlay
 	[[nodiscard]] std::string DbrevTopicFile(const RE::TESTopic* a_topic, const std::string& a_pack);
 
 	// Main thread: a player topic said from the character's DBReV pack once DBReV names it, the topic as the subtitle;
-	// silent when the pack has no recording of it
-	void PlayDbrevTopic(RE::Actor* a_actor, const RE::TESTopic* a_topic);
+	// silent when the pack has no recording of it. OnDialogueLine's DBReV source fires as it begins, not on a_except
+	void PlayDbrevTopic(RE::Actor* a_actor, const RE::TESTopic* a_topic, const Clip* a_except = nullptr);
 
 	// A response's voice file for a voice type, as the Creation Kit names it, if it is there loose or in an archive;
 	// relative to Data/Sound, empty when the voice type has none. A shared line's is the shared one's

@@ -76,15 +76,61 @@ namespace Triggers
 		TriggerPresetComponent* preset;
 	};
 
+	// One of a few named choices, as a function's choice shows and saves it: a text slider, kept by its key
+	class ChoiceTriggerComponent : public ITriggerComponent
+	{
+	public:
+		struct Choice
+		{
+			std::string_view key;
+			std::string_view label;
+		};
+
+		using ITriggerComponent::ITriggerComponent;
+
+		[[nodiscard]] TriggerComponentType GetType() const override { return TriggerComponentType::kChoice; }
+
+		void Parse(const rapidjson::Value& a_value) override;
+		[[nodiscard]] rapidjson::Value Serialize(rapidjson::Document::AllocatorType& a_allocator) override;
+
+		bool DisplayInUI(bool a_bEditable, float a_firstColumnWidthPercent) override;
+
+		[[nodiscard]] std::string GetArgument() const override { return std::string(choices[index].label); }
+
+		std::vector<Choice> choices;
+		std::size_t index = 0;
+	};
+
+	// A form that may be left empty, which then matches any
+	class OptionalFormTriggerComponent : public FormTriggerComponent
+	{
+	public:
+		using FormTriggerComponent::FormTriggerComponent;
+
+		[[nodiscard]] bool IsValid() const override { return true; }
+	};
+
 	class OnDialogueLineTrigger : public Trigger
 	{
 	public:
+		enum Source : std::int32_t
+		{
+			kVanilla,
+			kDbvo,
+			kDbrev
+		};
+
 		OnDialogueLineTrigger();
 
 		[[nodiscard]] std::string_view GetTypeName() const override { return "OnDialogueLine"sv; }
-		[[nodiscard]] std::string_view GetDescription() const override { return "Fires when this actor begins speaking the topic info."sv; }
+		[[nodiscard]] std::string_view GetDescription() const override { return "Fires when this actor begins speaking the topic info, or when the player begins a line a DBVO or DBReV voice pack voices."sv; }
 
+		[[nodiscard]] Source GetSource() const { return static_cast<Source>(source->index); }
+
+		ChoiceTriggerComponent* source;
 		FormTriggerComponent* topicInfo;
+		TextTriggerComponent* line;
+		OptionalFormTriggerComponent* topic;
 	};
 
 	class OnAnimationStartTrigger : public Trigger
@@ -283,6 +329,12 @@ namespace Triggers
 
 	// The dialogue line picker: the topics by plugin, a topic's lines read once it is opened
 	void SetLinePicker(Components::TESFormValue<RE::TESForm>& a_value);
+
+	// A DBVO player line by its text: the player topics by plugin, those the active DBVO pack has not recorded greyed
+	void SetDbvoLinePicker(Components::TextValue& a_value);
+
+	// A DBReV player topic: the player topics by plugin, those the character's DBReV pack has not recorded greyed
+	void SetDbrevTopicPicker(Components::TESFormValue<RE::TESForm>& a_value);
 
 	// The key of the Recently played group the dialogue pickers put on top
 	inline constexpr std::uint64_t kRecentGroup = UINT64_MAX;

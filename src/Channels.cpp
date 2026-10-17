@@ -5,6 +5,7 @@
 #include "Resolve.h"
 #include "Resources.h"
 #include "SkinSets.h"
+#include "apply/ActorProperty.h"
 #include "apply/Entries.h"
 #include "OverlaySlots.h"
 #include "UI/UIManager.h"
@@ -401,6 +402,18 @@ namespace Channels
 		ReferenceChannelComponent::ItemsFn ItemsFor(Apply::ChannelId a_id, const Apply::Entry& a_entry)
 		{
 			if (a_entry.type == Apply::ValueType::kText) {
+				if (a_id.GetKind() == Apply::Kind::kActorProperty && a_entry.name == "tng.addon"sv) {
+					// TNG's addons for both sexes, grouped
+					return [] {
+						std::vector<UI::UICommon::PickerItem> items;
+						for (const bool bFemale : { false, true }) {
+							for (auto& name : Apply::ActorProperty::TngAddons(bFemale)) {
+								items.push_back({ .label = std::move(name), .group = bFemale ? "Female" : "Male" });
+							}
+						}
+						return items;
+					};
+				}
 				return a_entry.name == "targetBone"sv || a_entry.name == "pairedBone"sv ? ReferenceChannelComponent::ItemsFn(SkeletonBones) : nullptr;
 			}
 			if (a_entry.type == Apply::ValueType::kBlendedPick) {

@@ -121,14 +121,38 @@ namespace BodyTypes
 			return a_part == Scan::SkinPart::kHead ? "Vanilla" : a_bFemale ? "Vanilla Female" : "Vanilla Male";
 		}
 
-		// A body: the TRI beside the mesh names the project that built it, and the project names the row
+		// A body row's match with a slash is a mesh path, found anywhere in the body's own path, as a head row's are
+		const Row* BodyPathRow(const Config& a_config, std::string_view a_path)
+		{
+			const auto path = Lower(a_path);
+			for (const auto& row : a_config.bodies) {
+				for (const auto& match : row.matches) {
+					if (match.find('/') != std::string::npos && path.find(Scan::Files::Normalize(match)) != std::string::npos) {
+						return &row;
+					}
+				}
+			}
+			return nullptr;
+		}
+
+		// A body: the TRI beside the mesh names the project that built it, and the project names the row; a body no
+		// project row names goes by its mesh path
 		Resolution ResolveBody(const Config& a_config, const Scan::Catalogue& a_catalogue, const Scan::SkinModel& a_model)
 		{
 			Resolution out{ .part = Scan::SkinPart::kBody, .path = a_model.model, .type = std::string(kVanilla) };
+			const auto byPath = [&](Resolution& a_out) {
+				if (const auto* row = BodyPathRow(a_config, a_model.model)) {
+					a_out.type = row->name;
+					a_out.uv = row->uv;
+					a_out.types = { row->name };
+					a_out.reason.clear();
+				}
+			};
 			const auto key = KeyOf(a_model.model);
 			const auto tri = std::ranges::find(a_catalogue.builtTris, key, &Scan::BuiltBodyTri::key);
 			if (tri == a_catalogue.builtTris.end()) {
 				out.reason = "no TRI beside the mesh: not built by BodySlide, or built without morphs";
+				byPath(out);
 				return out;
 			}
 			out.tri = tri->tri;
@@ -161,6 +185,7 @@ namespace BodyTypes
 			}
 			if (!best) {
 				out.reason = "the TRI's shapes and morphs match no project that builds this file";
+				byPath(out);
 				return out;
 			}
 			out.project = best->name;
@@ -179,6 +204,7 @@ namespace BodyTypes
 			}
 			if (out.types.empty()) {
 				out.reason = std::format("project '{}' is in no body row", best->name);
+				byPath(out);
 			}
 			return out;
 		}

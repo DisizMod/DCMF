@@ -5,7 +5,6 @@
 #include "apply/Applier.h"
 #include "apply/Cbpc.h"
 #include "apply/DynamicData.h"
-#include "apply/Mfg.h"
 #include "apply/Originals.h"
 #include "mfgfix/MfgFix.h"
 #include "ClipPlayer.h"
@@ -28,7 +27,6 @@ void MessageHandler(SKSE::MessagingInterface::Message* a_msg)
 	switch (a_msg->type) {
 	case SKSE::MessagingInterface::kPostLoad:
 		DialoguePlay::ListenToDbrev();
-		Apply::Mfg::InstallDbrevLips();
 		// After every plugin's own load, so a site skee64 patched is called on through
 		Apply::DynamicData::Install();
 		break;

@@ -1,6 +1,7 @@
 #include "DialoguePlay.h"
 
 #include "BuiltinResources.h"
+#include "ClipPlayer.h"
 #include "Offsets.h"
 #include "Resources.h"
 #include "scan/Scan.h"
@@ -38,6 +39,39 @@ namespace DialoguePlay
 		};
 
 		std::vector<Playing> g_playing;
+
+		// The actors g_playing has talking, read from any thread
+		std::mutex g_talkingLock;
+		std::unordered_set<RE::FormID> g_talking;
+
+		// Main thread, after g_playing changed: IsTalking read again for an actor that began or stopped
+		void RefreshTalking()
+		{
+			std::unordered_set<RE::FormID> talking;
+			for (const auto& playing : g_playing) {
+				if (const auto actor = playing.actor.get(); actor && !playing.bInHead) {
+					talking.insert(actor->GetFormID());
+				}
+			}
+			std::vector<RE::FormID> changed;
+			{
+				std::scoped_lock lock(g_talkingLock);
+				for (const auto id : talking) {
+					if (!g_talking.contains(id)) {
+						changed.push_back(id);
+					}
+				}
+				for (const auto id : g_talking) {
+					if (!talking.contains(id)) {
+						changed.push_back(id);
+					}
+				}
+				g_talking = std::move(talking);
+			}
+			for (const auto id : changed) {
+				Resources::InvalidateEvent(BuiltinResources::Event::kTopic, RE::TESForm::LookupByID<RE::TESObjectREFR>(id));
+			}
+		}
 
 		// A silent response stays as long as its text takes to read
 		std::chrono::milliseconds ReadingTime(std::string_view a_text)
@@ -489,7 +523,58 @@ namespace DialoguePlay
 		constexpr std::uint32_t kDbrevLineStart = 1;
 		constexpr std::uint32_t kDbrevLineEnd = 2;
 		std::atomic<bool> g_bDbrevSpeaking = false;
+		// A topic DCMF had DBReV say, its firing waiting for DBReV's start message; main thread
+		struct DbrevAsked
+		{
+			RE::FormID topic = 0;
+			const Clip* except = nullptr;  // the clip that said it, not fired by it
+			std::chrono::steady_clock::time_point at{};
+		};
+		std::optional<DbrevAsked> g_dbrevAsked;
+
+		void FireDbrev(RE::FormID a_topic, const Clip* a_except)
+		{
+			ClipPlayer::QueueAnimation(RE::PlayerCharacter::GetSingleton(), ClipPlayer::Event::kVoiceOver, std::format("{:08X}", a_topic), "dbrev", a_except);
+		}
 		std::atomic<std::int64_t> g_dbrevStarted = 0;  // steady clock ticks the line started at
+
+		// DBReV's PlayerLineStart as its API kit lays it out; read only to its voice path
+		struct DbrevLineStart
+		{
+			std::uint32_t version;
+			std::uint32_t structSize;
+			float audioSeconds;
+			float totalSeconds;
+			std::uint32_t topicIndex;
+			std::uint32_t lipSize;
+			const char* voicePath;
+		};
+
+		// The topic a DBReV file voices: DBReV/<pack>/<plugin>/dbrev_line_<local form ID>.fuz
+		RE::FormID DbrevTopicOf(std::string_view a_path)
+		{
+			std::vector<std::string_view> parts;
+			for (std::size_t at = 0; at <= a_path.size();) {
+				const auto next = a_path.find_first_of("/\\", at);
+				parts.push_back(a_path.substr(at, next == std::string_view::npos ? std::string_view::npos : next - at));
+				if (next == std::string_view::npos) {
+					break;
+				}
+				at = next + 1;
+			}
+			if (parts.size() < 2) {
+				return 0;
+			}
+			constexpr std::string_view kPrefix = "dbrev_line_";
+			const auto file = parts.back();
+			if (file.size() < kPrefix.size() + 8 || _strnicmp(file.data(), kPrefix.data(), kPrefix.size()) != 0) {
+				return 0;
+			}
+			RE::FormID local = 0;
+			std::from_chars(file.data() + kPrefix.size(), file.data() + kPrefix.size() + 8, local, 16);
+			auto* data = RE::TESDataHandler::GetSingleton();
+			return data && local ? data->LookupFormID(local, parts[parts.size() - 2]) : 0;
+		}
 
 		void OnDbrevMessage(SKSE::MessagingInterface::Message* a_message)
 		{
@@ -499,9 +584,24 @@ namespace DialoguePlay
 			const bool bSpeaking = a_message->type == kDbrevLineStart;
 			g_bDbrevSpeaking = bSpeaking;
 			g_dbrevStarted = std::chrono::steady_clock::now().time_since_epoch().count();
-			// IsTalking read again for the player now, not at its next safety tick
-			SKSE::GetTaskInterface()->AddTask([] {
-				Resources::InvalidateEvent(BuiltinResources::Event::kTopic, RE::PlayerCharacter::GetSingleton());
+			// The path copied here: DBReV's data is gone once this returns
+			std::string path;
+			if (const auto* start = bSpeaking ? static_cast<const DbrevLineStart*>(a_message->data) : nullptr; start && start->version >= 1 && start->voicePath) {
+				path = start->voicePath;
+			}
+			// IsTalking read again for the player now, not at its next safety tick; the line fires OnDialogueLine's DBReV source
+			SKSE::GetTaskInterface()->AddTask([path = std::move(path)] {
+				auto* player = RE::PlayerCharacter::GetSingleton();
+				Resources::InvalidateEvent(BuiltinResources::Event::kTopic, player);
+				// The line's start fires OnDialogueLine's DBReV source; one DCMF asked for leaves out the clip that said it
+				if (const auto topic = path.empty() ? 0 : DbrevTopicOf(path)) {
+					const Clip* except = nullptr;
+					if (g_dbrevAsked && g_dbrevAsked->topic == topic) {
+						except = g_dbrevAsked->except;
+						g_dbrevAsked.reset();
+					}
+					FireDbrev(topic, except);
+				}
 			});
 		}
 	}
@@ -554,14 +654,18 @@ namespace DialoguePlay
 		return SoundFileThere(path) ? path : std::string{};
 	}
 
-	void PlayDbrevTopic(RE::Actor* a_actor, const RE::TESTopic* a_topic)
+	void PlayDbrevTopic(RE::Actor* a_actor, const RE::TESTopic* a_topic, const Clip* a_except)
 	{
 		if (!a_actor || !a_topic) {
 			logger::warn("dialogue: {}", !a_actor ? "no actor to say the DBReV line" : "the DBReV topic is not in the load order");
 			return;
 		}
+		if (!a_actor->IsPlayerRef()) {
+			logger::warn("dialogue: {:08X} is not the player; a voice pack's line is the player's alone", a_actor->GetFormID());
+			return;
+		}
 		// Said once DBReV has named the pack
-		const auto say = [actor = a_actor->GetHandle(), topic = a_topic] {
+		const auto say = [actor = a_actor->GetHandle(), topic = a_topic, a_except] {
 			const auto refr = actor.get();
 			if (!refr) {
 				return;
@@ -571,10 +675,24 @@ namespace DialoguePlay
 				std::scoped_lock lock(g_packLock);
 				pack = g_dbrev.pack;
 			}
-			const auto file = DbrevTopicFile(topic, pack);
-			logger::info("dialogue: {:08X} DBReV topic {:08X} in pack '{}' {}", refr->GetFormID(), topic->GetFormID(), pack, file.empty() ? "has no file, silent" : std::format("plays as '{}'", file));
+			auto file = DbrevTopicFile(topic, pack);
+			logger::info("dialogue: {:08X} DBReV topic {:08X} in pack '{}' {}", refr->GetFormID(), topic->GetFormID(), pack, file.empty() ? "has no file, silent" : std::format("plays as '{}' through DBReV", file));
 			const char* text = topic->GetFullName();
-			PlayFile(refr.get(), text ? text : "", file);
+			// DBReV plays its own line, audio and lips, apart from the face a head part change rebuilds; the subtitle is ours
+			if (!file.empty()) {
+				std::ranges::replace(file, '\\', '/');
+				g_dbrevAsked = DbrevAsked{ topic->GetFormID(), a_except, std::chrono::steady_clock::now() };
+				auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
+				RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> callback;
+				if (!vm || !vm->DispatchStaticCall("DBREV_Core", "SpeakPlayerLine", RE::MakeFunctionArguments(std::move(file)), callback)) {
+					logger::warn("dialogue: DBReV_Core.SpeakPlayerLine could not be called; the line is read silently");
+				}
+			}
+			PlayFile(refr.get(), text ? text : "", {});
+			// No recording: DBReV says nothing, so the silent read's start fires it
+			if (file.empty()) {
+				FireDbrev(topic->GetFormID(), a_except);
+			}
 		};
 		bool bKnown;
 		{
@@ -595,6 +713,10 @@ namespace DialoguePlay
 	{
 		if (!a_actor || a_text.empty()) {
 			logger::warn("dialogue: {}", !a_actor ? "no actor to say the pack line" : "the pack line is empty");
+			return;
+		}
+		if (!a_actor->IsPlayerRef()) {
+			logger::warn("dialogue: {:08X} is not the player; a voice pack's line is the player's alone", a_actor->GetFormID());
 			return;
 		}
 		const auto file = PackLineFile(a_text);
@@ -618,6 +740,7 @@ namespace DialoguePlay
 			});
 			Begin(playing, a_actor);
 			g_playing.push_back(std::move(playing));
+			RefreshTalking();
 		}
 	}
 
@@ -657,10 +780,46 @@ namespace DialoguePlay
 		});
 		Begin(playing, a_actor);
 		g_playing.push_back(std::move(playing));
+		RefreshTalking();
+	}
+
+	namespace
+	{
+		// The topic the player last clicked in the dialogue menu: a new click with a DBVO recording fires OnDialogueLine's
+		// DBVO source
+		void WatchDbvoClicks()
+		{
+			static const bool bDbvo = GetModuleHandleW(L"DBVO.dll") != nullptr;
+			auto* topics = bDbvo ? RE::MenuTopicManager::GetSingleton() : nullptr;
+			if (!topics) {
+				return;
+			}
+			static const void* lastDialogue = nullptr;
+			static std::uint32_t lastHistory = 0;
+			std::string text;
+			REX::W32::EnterCriticalSection(&topics->criticalSection);
+			const auto* dialogue = topics->menuOpen ? topics->lastSelectedDialogue : nullptr;
+			const auto history = topics->topicHistory.size();
+			if (dialogue && (dialogue != lastDialogue || history != lastHistory)) {
+				text = dialogue->topicText.c_str();
+			}
+			lastDialogue = dialogue;
+			lastHistory = history;
+			REX::W32::LeaveCriticalSection(&topics->criticalSection);
+			if (!text.empty() && !PackLineFile(text).empty()) {
+				ClipPlayer::QueueAnimation(RE::PlayerCharacter::GetSingleton(), ClipPlayer::Event::kVoiceOver, std::move(text), "dbvo");
+			}
+		}
 	}
 
 	void Update()
 	{
+		WatchDbvoClicks();
+		// A line DBReV was asked for whose start message never came: nothing fired, said in the log
+		if (g_dbrevAsked && std::chrono::steady_clock::now() - g_dbrevAsked->at > std::chrono::seconds(2)) {
+			logger::warn("dialogue: DBReV sent no start message for topic {:08X}; OnDialogueLine did not fire", g_dbrevAsked->topic);
+			g_dbrevAsked.reset();
+		}
 		std::erase_if(g_playing, [](Playing& a_playing) {
 			const auto actor = a_playing.actor.get();
 			if (!actor) {
@@ -676,5 +835,12 @@ namespace DialoguePlay
 			Begin(a_playing, actor.get());
 			return false;
 		});
+		RefreshTalking();
+	}
+
+	bool Talking(RE::FormID a_actor)
+	{
+		std::scoped_lock lock(g_talkingLock);
+		return g_talking.contains(a_actor);
 	}
 }

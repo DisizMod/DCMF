@@ -100,10 +100,6 @@ void Settings::ReadSettings()
 		if (bPatchMenuStudioChosen) {
 			ReadBoolSetting(ini, "Patches", "bPatchMenuStudio", bPatchMenuStudio);
 		}
-		ReadBoolSetting(ini, "Patches", "bPatchDbrevLipSyncChosen", bPatchDbrevLipSyncChosen);
-		if (bPatchDbrevLipSyncChosen) {
-			ReadBoolSetting(ini, "Patches", "bPatchDbrevLipSync", bPatchDbrevLipSync);
-		}
 		ReadBoolSetting(ini, "Patches", "bPatchCbpcChosen", bPatchCbpcChosen);
 		if (bPatchCbpcChosen) {
 			ReadBoolSetting(ini, "Patches", "bPatchCbpc", bPatchCbpc);
@@ -213,8 +209,6 @@ void Settings::WriteSettings()
 	ini.SetBoolValue("Patches", "bPatchSmpBodyCollision", bPatchSmpBodyCollision);
 	ini.SetBoolValue("Patches", "bPatchMenuStudioChosen", bPatchMenuStudioChosen);
 	ini.SetBoolValue("Patches", "bPatchMenuStudio", bPatchMenuStudio);
-	ini.SetBoolValue("Patches", "bPatchDbrevLipSyncChosen", bPatchDbrevLipSyncChosen);
-	ini.SetBoolValue("Patches", "bPatchDbrevLipSync", bPatchDbrevLipSync);
 	ini.SetBoolValue("Patches", "bPatchCbpcChosen", bPatchCbpcChosen);
 	ini.SetBoolValue("Patches", "bPatchCbpc", bPatchCbpc);
 	ini.SetDoubleValue("Patches", "fPatchCbpcSkinOffset", fPatchCbpcSkinOffset);
@@ -281,13 +275,6 @@ void Settings::ApplyLoadOrderDefaults()
 		bPatchMenuStudio = bMenuStudioInstalled;
 	}
 	logger::info("patches: Menu Studio {}, its inventory patch {}{}", bMenuStudioInstalled ? "found" : "not found", bPatchMenuStudio ? "on" : "off", bPatchMenuStudioChosen ? " by the user's choice" : "");
-
-	// DBReV's lip sync: on when it is loaded, unless the user chose
-	bDbrevInstalled = GetModuleHandleW(L"DBReV.dll") != nullptr;
-	if (!bPatchDbrevLipSyncChosen) {
-		bPatchDbrevLipSync = bDbrevInstalled;
-	}
-	logger::info("patches: DBReV {}, its lip sync patch {}{}", bDbrevInstalled ? "found" : "not found", bPatchDbrevLipSync ? "on" : "off", bPatchDbrevLipSyncChosen ? " by the user's choice" : "");
 
 	// CBPC's fitted colliders: off until the user turns them on
 	bCbpcInstalled = GetModuleHandleW(L"cbp.dll") != nullptr;

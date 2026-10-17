@@ -2,6 +2,7 @@
 
 #include "SharedTypes.h"
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -14,7 +15,8 @@ namespace Triggers
 		kNumeric,
 		kText,
 		kForm,
-		kAnimation
+		kAnimation,
+		kChoice
 	};
 
 	class ITriggerComponent
@@ -37,6 +39,10 @@ namespace Triggers
 
 		[[nodiscard]] std::string_view GetName() const { return _name; }
 		[[nodiscard]] std::string_view GetDescription() const { return _description; }
+
+		// Whether the editor shows it; a hidden one is neither drawn nor checked
+		std::function<bool()> shownWhen;
+		[[nodiscard]] bool IsShown() const { return !shownWhen || shownWhen(); }
 
 	protected:
 		std::string _name;

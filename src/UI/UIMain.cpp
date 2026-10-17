@@ -5134,6 +5134,9 @@ namespace UI
 					const auto numComponents = a_trigger->GetNumComponents();
 					for (uint32_t i = 0; i < numComponents; i++) {
 						auto component = a_trigger->GetComponent(i);
+						if (!component->IsShown()) {
+							continue;
+						}
 						ImGui::Separator();
 						const auto componentName = component->GetName();
 						UICommon::TextDescriptionRightAligned(componentName.data());
@@ -5151,24 +5154,42 @@ namespace UI
 					auto* line = dynamic_cast<Triggers::OnDialogueLineTrigger*>(a_trigger.get());
 					auto* refr = UIManager::GetSingleton().GetRefrToEvaluate();
 					if (auto* actor = refr ? refr->As<RE::Actor>() : nullptr; line && actor) {
+						const auto source = line->GetSource();
 						auto* form = line->topicInfo->value.GetValue();
 						auto* info = form ? form->As<RE::TESTopicInfo>() : nullptr;
+						auto* topicForm = line->topic->value.GetValue();
+						auto* topic = topicForm ? topicForm->As<RE::TESTopic>() : nullptr;
+						const std::string text(line->line->value.GetValue());
+						const bool bVoiceOver = source != Triggers::OnDialogueLineTrigger::kVanilla;
+						const bool bReady = (!bVoiceOver || actor->IsPlayerRef()) && (source == Triggers::OnDialogueLineTrigger::kDbvo ? !text.empty() : source == Triggers::OnDialogueLineTrigger::kDbrev ? topic != nullptr : info != nullptr);
 						const auto& style = ImGui::GetStyle();
 						ImGui::SetCursorPosX(ImGui::GetContentRegionMax().x - ImGui::CalcTextSize("Play").x - style.FramePadding.x * 2);
-						ImGui::BeginDisabled(!info);
-						if (ImGui::SmallButton("Play") && info) {
-							SKSE::GetTaskInterface()->AddTask([handle = actor->GetHandle(), id = info->GetFormID()] {
+						ImGui::BeginDisabled(!bReady);
+						if (ImGui::SmallButton("Play") && bReady) {
+							SKSE::GetTaskInterface()->AddTask([handle = actor->GetHandle(), source, id = info ? info->GetFormID() : 0, topicID = topic ? topic->GetFormID() : 0, text] {
 								const auto speaker = handle.get();
-								auto* said = RE::TESForm::LookupByID<RE::TESTopicInfo>(id);
-								if (speaker && said) {
+								if (!speaker) {
+									return;
+								}
+								if (source == Triggers::OnDialogueLineTrigger::kDbvo) {
+									DialoguePlay::PlayPackLine(speaker.get(), text);
+									ClipPlayer::QueueAnimation(speaker.get(), ClipPlayer::Event::kVoiceOver, text, "dbvo");
+								} else if (source == Triggers::OnDialogueLineTrigger::kDbrev) {
+									if (auto* said = RE::TESForm::LookupByID<RE::TESTopic>(topicID)) {
+										DialoguePlay::PlayDbrevTopic(speaker.get(), said);
+									}
+								} else if (auto* said = RE::TESForm::LookupByID<RE::TESTopicInfo>(id)) {
 									DialoguePlay::Play(speaker.get(), said);
 									ClipPlayer::Queue(speaker.get(), ClipPlayer::Event::kDialogueLine, id);
 								}
 							});
 						}
 						ImGui::EndDisabled();
-						UICommon::AddTooltip(!info ? "Pick a topic info first." : "The reference actor says the line, in its own voice where its voice type has it, else silently with the subtitle; OnDialogueLine fires for it.",
-							ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_DelayShort);
+						const char* tooltip = bVoiceOver && !actor->IsPlayerRef() ? "A voice pack's line is the player's alone; pick the player as the reference actor." :
+						                      source == Triggers::OnDialogueLineTrigger::kDbvo ? (bReady ? "The reference actor says the line from the DBVO pack, or silently with the subtitle; the trigger fires for it." : "Pick a player line first.") :
+						                      source == Triggers::OnDialogueLineTrigger::kDbrev ? (bReady ? "The reference actor says the topic from the character's DBReV pack, or silently with the subtitle; the trigger fires for it." : "Pick a player topic first.") :
+						                      (bReady ? "The reference actor says the line, in its own voice where its voice type has it, else silently with the subtitle; OnDialogueLine fires for it." : "Pick a topic info first.");
+						UICommon::AddTooltip(tooltip, ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_DelayShort);
 					}
 				}
 				ImGui::Spacing();
@@ -5768,10 +5789,6 @@ namespace UI
 
 		drawPatch("menuStudio", "Menu Studio: modifiers run in the inventory", Settings::bPatchMenuStudio, Settings::bPatchMenuStudioChosen, Settings::bMenuStudioInstalled, "MenuStudio.dll found", "MenuStudio.dll not found",
 			"The inventory pauses the game, and DCMF stops while the game is paused, so an item equipped or removed there changes nothing until the menu closes. Menu Studio shows the character in the inventory; with this on, DCMF keeps running while the inventory is open, so the conditions see the equip and the transitions play. Every other paused menu still stops it. On by itself when Menu Studio is loaded, until you toggle it.",
-			nullptr, nullptr);
-
-		drawPatch("dbrev", "DBReV: Stop lip sync holds while the player speaks", Settings::bPatchDbrevLipSync, Settings::bPatchDbrevLipSyncChosen, Settings::bDbrevInstalled, "DBReV.dll found", "DBReV.dll not found",
-			"DBReV writes the player's lip sync into the face itself, from its own thread, so the lips move anyway unless DBReV's legacy playback is on. With this on, DBReV's lip frames are skipped while the player's Stop lip sync is held. Only the DBReV version DCMF was built against (1.5.1) is patched; another version is left alone and said so in the log. On by itself when DBReV is loaded, until you toggle it.",
 			nullptr, nullptr);
 
 

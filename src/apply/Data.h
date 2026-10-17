@@ -342,6 +342,8 @@ namespace Apply
 		float appliedWeight = 0.f;
 		const RE::BSFaceGenNiNode* neckFace = nullptr;  // the face the neck was last fitted on
 		float neckBuiltWeight = 0.f;                    // the weight that face was built at, which the engine's neck morph counts from
+		std::string tngApplied;  // the TNG addon set, by name; empty when TNG's own pick stands
+		std::int32_t tngSizeApplied = -1;  // the TNG size category set; -1 when the actor's own stands
 		bool bAlphaHeld = false;
 		float originalAlpha = 1.f;
 		float appliedAlpha = 1.f;

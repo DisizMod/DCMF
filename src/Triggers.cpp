@@ -2,6 +2,7 @@
 
 #include "AnimationGraph.h"
 #include "ClipPlayer.h"
+#include "DialoguePlay.h"
 #include "ModRegistry.h"
 #include "RegisteredMods.h"
 #include "UI/UIManager.h"
@@ -263,15 +264,178 @@ namespace Triggers
 
 	OnDialogueLineTrigger::OnDialogueLineTrigger()
 	{
+		source = AddComponent<ChoiceTriggerComponent>("Source"sv, "Vanilla: a dialogue line the actor begins. DBVO: a player line DBVO voices, by its text. DBReV: a player topic DBReV voices."sv);
+		source->choices = { { "vanilla", "Vanilla" }, { "dbvo", "DBVO" }, { "dbrev", "DBReV" } };
 		topicInfo = AddComponent<FormTriggerComponent>("Topic info"sv, "The line to fire on, a topic info. Pick lists the dialogue topics; opening one reads its lines."sv);
 		topicInfo->value.SetFormTypeFilter(RE::FormType::Info);
 		SetLinePicker(topicInfo->value);
+		topicInfo->shownWhen = [this] { return GetSource() == kVanilla; };
+		line = AddComponent<TextTriggerComponent>("Player line"sv, "The player line DBVO voices, as the dialogue menu shows it; any case. Empty for any line."sv);
+		line->value.SetAllowSpaces(true);
+		SetDbvoLinePicker(line->value);
+		line->shownWhen = [this] { return GetSource() == kDbvo; };
+		topic = AddComponent<OptionalFormTriggerComponent>("Player topic"sv, "The player topic DBReV voices. Empty for any topic."sv);
+		topic->value.SetFormTypeFilter(RE::FormType::Dialogue);
+		SetDbrevTopicPicker(topic->value);
+		topic->shownWhen = [this] { return GetSource() == kDbrev; };
+	}
+
+	void ChoiceTriggerComponent::Parse(const rapidjson::Value& a_value)
+	{
+		if (!a_value.IsString()) {
+			return;
+		}
+		const std::string_view key = a_value.GetString();
+		if (const auto found = std::ranges::find(choices, key, &Choice::key); found != choices.end()) {
+			index = static_cast<std::size_t>(std::distance(choices.begin(), found));
+		} else {
+			logger::warn("storage: '{}' has no choice '{}'; '{}' kept", _name, key, choices[index].key);
+		}
+	}
+
+	rapidjson::Value ChoiceTriggerComponent::Serialize(rapidjson::Document::AllocatorType&)
+	{
+		const auto key = choices[index].key;
+		return rapidjson::Value(rapidjson::StringRef(key.data(), key.size()));
+	}
+
+	bool ChoiceTriggerComponent::DisplayInUI(bool a_bEditable, float a_firstColumnWidthPercent)
+	{
+		int at = static_cast<int>(index);
+		bool bEdited = false;
+		ImGui::PushID(this);
+		ImGui::BeginDisabled(!a_bEditable);
+		ImGui::SetNextItemWidth(UI::UICommon::FirstColumnWidth(a_firstColumnWidthPercent));
+		if (ImGui::SliderInt("##choice", &at, 0, static_cast<int>(choices.size()) - 1, choices[at].label.data())) {
+			index = static_cast<std::size_t>(at);
+			bEdited = true;
+		}
+		ImGui::EndDisabled();
+		ImGui::PopID();
+		return bEdited;
 	}
 
 	void SetLinePicker(Components::TESFormValue<RE::TESForm>& a_value)
 	{
 		a_value.pickOverride = [](std::uint64_t a_current, std::uint64_t& a_picked) {
 			return UI::UICommon::AsyncPicker("TopicInfo", LineGroups, TopicLines, a_current, a_picked, "Search topics...");
+		};
+	}
+
+	void SetDbvoLinePicker(Components::TextValue& a_value)
+	{
+		a_value.SetPickerItems([] {
+			// The player's dialogue topics by plugin, each once
+			std::vector<UI::UICommon::PickerItem> items;
+			auto* data = RE::TESDataHandler::GetSingleton();
+			if (!data) {
+				return items;
+			}
+			const auto pack = DialoguePlay::ActivePack();
+			const auto greyed = [&](std::string_view a_text) -> std::string {
+				return pack.empty() ? std::string("No DBVO voice pack is installed.") : DialoguePlay::PackLineFile(a_text).empty() ? std::format("'{}' has not recorded it.", pack) : std::string{};
+			};
+			// The reference actor's last lines on top, the player's when none is picked
+			constexpr std::string_view kRecent = "Recently played";
+			auto* refr = UI::UIManager::GetSingleton().GetRefrToEvaluate();
+			for (const auto& text : ClipPlayer::RecentVoiceOver(refr ? refr : RE::PlayerCharacter::GetSingleton(), "dbvo")) {
+				items.push_back({ text, std::string(kRecent), 0, {}, greyed(text) });
+			}
+			std::unordered_set<std::string> seen;
+			for (auto* topic : data->GetFormArray<RE::TESTopic>()) {
+				const char* name = topic ? topic->GetFullName() : nullptr;
+				const auto* file = topic ? topic->GetFile(0) : nullptr;
+				// A name with no letter, "...", is no line anyone says
+				if (!name || !file || topic->data.type.get() != RE::DIALOGUE_TYPES::kPlayerDialogue || std::ranges::none_of(std::string_view(name), [](char c) { return std::isalpha(static_cast<unsigned char>(c)) != 0; })) {
+					continue;
+				}
+				const std::string group(file->GetFilename());
+				if (!seen.insert(group + "|" + name).second) {
+					continue;
+				}
+				items.push_back({ name, group, 0, {}, greyed(name) });
+			}
+			// Recently played first as played, then by plugin and text; each item's value its place, which is what the
+			// text box reads back
+			std::ranges::stable_sort(items, [&](const UI::UICommon::PickerItem& a, const UI::UICommon::PickerItem& b) {
+				const bool bRecentA = a.group == kRecent, bRecentB = b.group == kRecent;
+				if (bRecentA || bRecentB) {
+					return bRecentA && !bRecentB;
+				}
+				return a.group != b.group ? a.group < b.group : a.label < b.label;
+			});
+			for (std::size_t i = 0; i < items.size(); ++i) {
+				items[i].value = i;
+			}
+			return items;
+		},
+			[](std::string_view a_text) -> std::string {
+				if (a_text.empty()) {
+					return {};
+				}
+				return DialoguePlay::PackLineFile(a_text).empty() ? std::format("{} (not recorded)", a_text) : std::string(a_text);
+			});
+	}
+
+	void SetDbrevTopicPicker(Components::TESFormValue<RE::TESForm>& a_value)
+	{
+		a_value.pickOverride = [](RE::FormID a_current, std::uint64_t& a_picked) {
+			// The plugins with player topics, in load order
+			const auto plugins = [] {
+				std::vector<std::string> out;
+				for (const auto& group : Triggers::TopicGroups()) {
+					const auto* topic = RE::TESForm::LookupByID<RE::TESTopic>(static_cast<RE::FormID>(group.key));
+					if (topic && topic->data.type.get() == RE::DIALOGUE_TYPES::kPlayerDialogue && (out.empty() || out.back() != group.section)) {
+						out.push_back(group.section);
+					}
+				}
+				return out;
+			};
+			return UI::UICommon::AsyncPicker("DbrevTopic", [plugins] {
+				// The reference actor's last topics on top, the player's when none is picked
+				std::vector<UI::UICommon::AsyncPickerGroup> groups{ { "Recently played", Triggers::kRecentGroup, {}, {} } };
+				for (auto& plugin : plugins()) {
+					groups.push_back({ std::move(plugin), groups.size() - 1, {} });
+				}
+				return groups;
+			}, [plugins](std::uint64_t a_plugin) {
+				std::vector<UI::UICommon::PickerItem> items;
+				std::vector<std::pair<const RE::TESTopic*, std::string>> topics;
+				if (a_plugin == Triggers::kRecentGroup) {
+					auto* refr = UI::UIManager::GetSingleton().GetRefrToEvaluate();
+					for (const auto& id : ClipPlayer::RecentVoiceOver(refr ? refr : RE::PlayerCharacter::GetSingleton(), "dbrev")) {
+						RE::FormID formID = 0;
+						std::from_chars(id.data(), id.data() + id.size(), formID, 16);
+						if (const auto* topic = RE::TESForm::LookupByID<RE::TESTopic>(formID)) {
+							topics.emplace_back(topic, Triggers::TopicLabel(topic));
+						}
+					}
+				} else {
+					const auto names = plugins();
+					if (a_plugin >= names.size()) {
+						return items;
+					}
+					for (const auto& group : Triggers::TopicGroups()) {
+						const auto* topic = group.section == names[a_plugin] ? RE::TESForm::LookupByID<RE::TESTopic>(static_cast<RE::FormID>(group.key)) : nullptr;
+						if (topic && topic->data.type.get() == RE::DIALOGUE_TYPES::kPlayerDialogue) {
+							topics.emplace_back(topic, group.label);
+						}
+					}
+				}
+				const auto pack = DialoguePlay::DbrevPack();
+				for (const auto& [topic, label] : topics) {
+					UI::UICommon::PickerItem item{ label, {}, topic->GetFormID() };
+					if (!pack) {
+						item.greyed = "Waiting for DBReV to name the character's pack; open the list again.";
+					} else if (pack->empty()) {
+						item.greyed = "The character has no DBReV voice pack.";
+					} else if (DialoguePlay::DbrevTopicFile(topic, *pack).empty()) {
+						item.greyed = std::format("'{}' has not recorded it.", *pack);
+					}
+					items.push_back(std::move(item));
+				}
+				return items;
+			}, a_current, a_picked, "Search plugins...");
 		};
 	}
 

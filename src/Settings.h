@@ -67,10 +67,6 @@ struct Settings
 	static inline bool bPatchMenuStudio = false;
 	static inline bool bPatchMenuStudioChosen = false;  // set by the user, kept over what the load order says
 	static inline bool bMenuStudioInstalled = false;    // MenuStudio.dll loaded
-	// Stop lip sync and Stop dialogue emotion applied again after DBReV writes the player's lips
-	static inline bool bPatchDbrevLipSync = false;
-	static inline bool bPatchDbrevLipSyncChosen = false;  // set by the user, kept over what the load order says
-	static inline bool bDbrevInstalled = false;           // DBReV.dll loaded
 	// CBPC's colliders fitted to each driven actor's body, DCMF's own collision config in place of the others for females
 	static inline bool bPatchCbpc = false;
 	static inline bool bPatchCbpcChosen = false;  // set by the user; never on by itself

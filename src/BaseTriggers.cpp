@@ -17,6 +17,9 @@ namespace Triggers
 		std::string argument;
 
 		for (const auto& component : _components) {
+			if (!component->IsShown()) {
+				continue;
+			}
 			const auto componentArgument = component->GetArgument();
 			if (componentArgument.empty()) {
 				continue;
@@ -34,7 +37,7 @@ namespace Triggers
 	bool TriggerBase::IsValid() const
 	{
 		for (const auto& component : _components) {
-			if (!component->IsValid()) {
+			if (component->IsShown() && !component->IsValid()) {
 				return false;
 			}
 		}

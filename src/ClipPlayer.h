@@ -38,7 +38,8 @@ namespace ClipPlayer
 		kAnimationEvent,  // the graph sent an event, its name lowercase in the firing's animation
 		kModifierActivated,
 		kModifierDeactivated,
-		kModEvent  // an SKSE mod event, its name in the firing's animation and its text argument in the replacer
+		kModEvent,  // an SKSE mod event, its name in the firing's animation and its text argument in the replacer
+		kVoiceOver  // a voice pack's player line: the line's text or the topic's form ID in the animation, dbvo or dbrev in the replacer
 	};
 
 	// Main thread, once the game's data is loaded: the hit, death and dialogue events listened to
@@ -47,8 +48,9 @@ namespace ClipPlayer
 	// Any thread: an event on an actor, queued for its next tick
 	void Queue(RE::TESObjectREFR* a_refr, Event a_event, RE::FormID a_topicInfo = 0);
 
-	// Any thread: a clip of the actor's graph activated or deactivated, by its file and the OAR replacer it played as
-	void QueueAnimation(RE::TESObjectREFR* a_refr, Event a_event, std::string a_file, std::string a_replacer);
+	// Any thread: a clip of the actor's graph activated or deactivated, by its file and the OAR replacer it played as;
+	// a voice pack's line by its text or topic and its pack. A clip that said the line itself is not fired by it
+	void QueueAnimation(RE::TESObjectREFR* a_refr, Event a_event, std::string a_file, std::string a_replacer, const Clip* a_except = nullptr);
 
 	// Main thread, on a tick, from the modifiers' tick: a modifier activated or deactivated on the actor, read by the
 	// clips' tick that follows it
@@ -59,6 +61,10 @@ namespace ClipPlayer
 
 	// Any thread: the last lines the ref began, newest first, five at most
 	[[nodiscard]] std::vector<RE::FormID> RecentLines(RE::TESObjectREFR* a_refr);
+
+	// Any thread: the last voice pack lines the ref began from a source, dbvo by text or dbrev by topic form ID, newest
+	// first, five at most
+	[[nodiscard]] std::vector<std::string> RecentVoiceOver(RE::TESObjectREFR* a_refr, std::string_view a_source);
 
 	// Main thread, on a tick, after the modifiers' tick: the clips that end, stop or lose a channel let go, and the
 	// ones fired start when they can. a_passing is every clip whose conditions hold for the actor

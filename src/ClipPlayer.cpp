@@ -170,8 +170,23 @@ namespace ClipPlayer
 				return event == Event::kDeath;
 			}
 			if (auto* line = dynamic_cast<Triggers::OnDialogueLineTrigger*>(a_trigger)) {
-				auto* info = line->topicInfo->value.GetValue();
-				return event == Event::kDialogueLine && info && info->GetFormID() == a_firing.topicInfo;
+				switch (line->GetSource()) {
+				case Triggers::OnDialogueLineTrigger::kDbvo:
+					{
+						const auto text = line->line->value.GetValue();
+						return event == Event::kVoiceOver && a_firing.replacer == "dbvo" && (text.empty() || Utils::CompareStringsIgnoreCase(text, a_firing.animation));
+					}
+				case Triggers::OnDialogueLineTrigger::kDbrev:
+					{
+						auto* topic = line->topic->value.GetValue();
+						return event == Event::kVoiceOver && a_firing.replacer == "dbrev" && (!topic || std::format("{:08X}", topic->GetFormID()) == a_firing.animation);
+					}
+				default:
+					{
+						auto* info = line->topicInfo->value.GetValue();
+						return event == Event::kDialogueLine && info && info->GetFormID() == a_firing.topicInfo;
+					}
+				}
 			}
 			if (auto* start = dynamic_cast<Triggers::OnAnimationStartTrigger*>(a_trigger)) {
 				return event == Event::kAnimationStart && start->animation->value.Matches(a_firing.animation, a_firing.replacer);
@@ -350,6 +365,7 @@ namespace ClipPlayer
 		// The last lines each speaker began, newest first
 		std::mutex g_recentLock;
 		std::unordered_map<RE::FormID, std::vector<RE::FormID>> g_recentLines;
+		std::unordered_map<RE::FormID, std::map<std::string, std::vector<std::string>, std::less<>>> g_recentVoiceOver;
 		constexpr std::size_t kRecentLines = 5;
 
 		void NoteRecentLine(RE::FormID a_speaker, RE::FormID a_line)
@@ -452,16 +468,26 @@ namespace ClipPlayer
 		}
 	}
 
-	void QueueAnimation(RE::TESObjectREFR* a_refr, Event a_event, std::string a_file, std::string a_replacer)
+	void QueueAnimation(RE::TESObjectREFR* a_refr, Event a_event, std::string a_file, std::string a_replacer, const Clip* a_except)
 	{
 		if (!a_refr) {
 			return;
+		}
+		if (a_event == Event::kVoiceOver) {
+			std::scoped_lock guard(g_recentLock);
+			auto& recent = g_recentVoiceOver[a_refr->GetFormID()][a_replacer];
+			std::erase(recent, a_file);
+			recent.insert(recent.begin(), a_file);
+			if (recent.size() > kRecentLines) {
+				recent.pop_back();
+			}
 		}
 		if (const auto state = ActorState::Get(a_refr->GetHandle())) {
 			state->clips.With([&](ActorState::ClipState& a_clips) {
 				ActorState::ClipFiring firing{ static_cast<std::uint8_t>(a_event) };
 				firing.animation = std::move(a_file);
 				firing.replacer = std::move(a_replacer);
+				firing.except = a_except;
 				a_clips.pending.push_back(std::move(firing));
 			});
 		}
@@ -484,6 +510,20 @@ namespace ClipPlayer
 		std::scoped_lock guard(g_recentLock);
 		const auto it = g_recentLines.find(a_refr->GetFormID());
 		return it != g_recentLines.end() ? it->second : std::vector<RE::FormID>{};
+	}
+
+	std::vector<std::string> RecentVoiceOver(RE::TESObjectREFR* a_refr, std::string_view a_source)
+	{
+		if (!a_refr) {
+			return {};
+		}
+		std::scoped_lock guard(g_recentLock);
+		const auto it = g_recentVoiceOver.find(a_refr->GetFormID());
+		if (it == g_recentVoiceOver.end()) {
+			return {};
+		}
+		const auto source = it->second.find(a_source);
+		return source != it->second.end() ? source->second : std::vector<std::string>{};
 	}
 
 	void NoteSaid(RE::TESObjectREFR* a_refr, RE::FormID a_topic, const Clip* a_clip)

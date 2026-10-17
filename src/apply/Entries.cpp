@@ -162,6 +162,31 @@ namespace Apply
 			alpha.description = "How opaque the actor is.";
 			alpha.neutral = 1.f;
 			Add(Kind::kActorProperty, std::move(alpha));
+
+			// The New Gentleman's addon, by its name; listed only when TNG is loaded
+			Entry tng;
+			tng.name = "tng.addon";
+			tng.display = "TNG Penis Addon";
+			tng.group = "Actor";
+			tng.description = "The New Gentleman's genital addon, by name. Let go of, the actor goes back to TNG's own pick.";
+			tng.type = ValueType::kText;
+			tng.bHidden = !GetModuleHandleW(L"TheNewGentleman.dll");
+			const bool bNoTng = tng.bHidden;
+			Add(Kind::kActorProperty, std::move(tng));
+
+			// The New Gentleman's size category; let go of, the actor's own again
+			Entry size;
+			size.name = "tng.size";
+			size.display = "TNG Penis Size";
+			size.group = "Actor";
+			size.description = "The New Gentleman's size category. Let go of, the actor's own size comes back.";
+			size.type = ValueType::kMode;
+			size.low = 0.f;
+			size.high = 4.f;
+			size.neutral = -1.f;  // not driven; every real value is
+			size.modes = { "XS", "S", "M", "L", "XL" };
+			size.bHidden = bNoTng;
+			Add(Kind::kActorProperty, std::move(size));
 		}
 
 		// The skin set worn: one channel, picked from every set the mods define; nothing holds two
