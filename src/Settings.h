@@ -54,10 +54,10 @@ struct Settings
 	static inline bool bPatchUbeEyeRotation = false;
 	static inline bool bPatchUbeEyeRotationChosen = false;  // set by the user, kept over what the load order says
 	static inline bool bUbeInstalled = false;               // UBE_AllRace.esp in the load order
-	static inline float fPatchUbeEyeLeft = 0.7f;
-	static inline float fPatchUbeEyeRight = 0.7f;
-	static inline float fPatchUbeEyeUp = 0.8f;
-	static inline float fPatchUbeEyeDown = 2.f;
+	static inline float fPatchUbeEyeLeft = 1.6f;
+	static inline float fPatchUbeEyeRight = 1.6f;
+	static inline float fPatchUbeEyeUp = 1.5f;
+	static inline float fPatchUbeEyeDown = 4.f;
 	static inline float fPatchUbeEyeRotationStrength = 0.05f;
 	// SMP collides with the body as the modifiers shape it, once none is mid-transition; clips and the Actor window left out
 	static inline bool bPatchSmpBodyCollision = false;
@@ -67,6 +67,10 @@ struct Settings
 	static inline bool bPatchMenuStudio = false;
 	static inline bool bPatchMenuStudioChosen = false;  // set by the user, kept over what the load order says
 	static inline bool bMenuStudioInstalled = false;    // MenuStudio.dll loaded
+	// Stop lip sync and Stop dialogue emotion applied again after DBReV writes the player's lips
+	static inline bool bPatchDbrevLipSync = false;
+	static inline bool bPatchDbrevLipSyncChosen = false;  // set by the user, kept over what the load order says
+	static inline bool bDbrevInstalled = false;           // DBReV.dll loaded
 	// CBPC's colliders fitted to each driven actor's body, DCMF's own collision config in place of the others for females
 	static inline bool bPatchCbpc = false;
 	static inline bool bPatchCbpcChosen = false;  // set by the user; never on by itself
@@ -107,6 +111,7 @@ struct Settings
 	static inline bool bPreviewLockSpine = false;
 	static inline bool bPreviewHoldAPose = false;
 	static inline bool bPreviewClearChannels = false;
+	static inline bool bPreviewRunFunctions = true;   // a looping clip preview runs the clip's functions as a real play would
 
 	// Debug
 	static inline bool bEnableDebugDraws = false;

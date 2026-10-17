@@ -226,13 +226,7 @@ namespace Functions
 	class UnequipSlotFunction : public FunctionBase
 	{
 	public:
-		UnequipSlotFunction()
-		{
-			slotComponent = AddComponent<NumericFunctionComponent>("Slot", "The slot to empty.");
-			skipLockedComponent = AddComponent<BoolFunctionComponent>("Skip locked", "Leave the item on when it is locked.");
-		}
-
-		void PostInitialize() override;
+		UnequipSlotFunction();
 
 		[[nodiscard]] RE::BSString GetArgument() const override;
 		[[nodiscard]] RE::BSString GetName() const override { return "UnequipSlot"sv.data(); }
@@ -291,6 +285,15 @@ namespace Functions
 		bool RunImpl(RE::TESObjectREFR* a_refr, void* a_parentSubMod) const override;
 	};
 
+	// A form that may be left empty, for an option that does nothing then
+	class OptionalFormFunctionComponent : public FormFunctionComponent
+	{
+	public:
+		using FormFunctionComponent::FormFunctionComponent;
+
+		[[nodiscard]] bool IsValid() const override { return true; }
+	};
+
 	class PlayDialogueFunction : public FunctionBase
 	{
 	public:
@@ -303,6 +306,34 @@ namespace Functions
 
 		FormFunctionComponent* topicComponent;
 		BoolFunctionComponent* inHeadComponent;
+
+	protected:
+		bool RunImpl(RE::TESObjectREFR* a_refr, void* a_parentSubMod) const override;
+	};
+
+	class PlayVoiceLineFunction : public FunctionBase
+	{
+	public:
+		enum Source : std::size_t
+		{
+			kVanilla,
+			kDbvo,
+			kDbrev
+		};
+
+		PlayVoiceLineFunction();
+
+		[[nodiscard]] RE::BSString GetArgument() const override;
+		[[nodiscard]] RE::BSString GetName() const override { return "PlayVoiceLine"sv.data(); }
+		[[nodiscard]] RE::BSString GetDescription() const override { return "Has the ref say a recorded line: a dialogue line in a voice type of choice, or a player line of the DBVO or DBReV voice pack."sv.data(); }
+		[[nodiscard]] constexpr REL::Version GetRequiredVersion() const override { return { 1, 4, 0 }; }
+
+		ChoiceFunctionComponent* sourceComponent;
+		ShownWhenFunctionComponent<OptionalFormFunctionComponent>* lineComponent;
+		ShownWhenFunctionComponent<OptionalFormFunctionComponent>* voiceComponent;
+		ShownWhenFunctionComponent<BoolFunctionComponent>* inHeadComponent;
+		ShownWhenFunctionComponent<TextFunctionComponent>* textComponent;
+		ShownWhenFunctionComponent<OptionalFormFunctionComponent>* dbrevLineComponent;
 
 	protected:
 		bool RunImpl(RE::TESObjectREFR* a_refr, void* a_parentSubMod) const override;

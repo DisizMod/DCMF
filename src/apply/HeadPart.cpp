@@ -1,6 +1,7 @@
 #include "HeadPart.h"
 
 #include "ActorState.h"
+#include "FaceMorph.h"
 #include "Entries.h"
 #include "Originals.h"
 #include "Settings.h"
@@ -32,6 +33,98 @@ namespace Apply
 			root = root ? root : a_base;
 			const auto* file = root->GetFile(0);
 			return file ? std::format("textures\\actors\\character\\facegendata\\facetint\\{}\\{:08X}.dds", file->GetFilename(), root->GetLocalFormID()) : std::string{};
+		}
+
+		RE::BSFaceGenBaseMorphExtraData* BaseMorphOf(RE::NiAVObject* a_object)
+		{
+			for (std::uint16_t i = 0; a_object && i < a_object->GetExtraDataSize(); ++i) {
+				if (auto* base = netimmerse_cast<RE::BSFaceGenBaseMorphExtraData*>(a_object->GetExtraDataAt(i))) {
+					return base;
+				}
+			}
+			return nullptr;
+		}
+
+		// The vertices a base morph block holds that every count of it agrees on
+		std::uint32_t WritableOf(RE::BSGeometry* a_geometry, const RE::BSFaceGenBaseMorphExtraData* a_base)
+		{
+			std::uint32_t writable = a_base->modelVertexCount;
+			const std::uint32_t shapeCount = a_geometry->AsTriShape() ? a_geometry->AsTriShape()->GetTrishapeRuntimeData().vertexCount : 0;
+			for (const auto count : { a_base->vertexCount, shapeCount }) {
+				if (count != 0) {
+					writable = writable == 0 ? count : (std::min)(writable, count);
+				}
+			}
+			return writable;
+		}
+
+		// An NPC's head rebuilt from its parts lost the shape FaceGen baked: each rebuilt shape the baked head has, the same
+		// mesh, takes the baked one's base vertices again; a part the baked head does not have keeps its rebuilt shape
+		void PutBakedShape(RE::Actor* a_actor, ActorState::State& a_state, HeadPartData& a_data)
+		{
+			auto* face = a_actor->GetFaceNodeSkinned();
+			auto* base = a_actor->GetActorBase();
+			if (!face || !base || a_data.bNoBakedHead || a_data.shapedFace.get() == face) {
+				return;
+			}
+			if (!a_data.bakedHead) {
+				auto* root = base->GetRootFaceNPC();
+				root = root ? root : base;
+				const auto* file = root->GetFile(0);
+				const auto path = file ? std::format("actors\\character\\facegendata\\facegeom\\{}\\{:08X}.nif", file->GetFilename(), root->GetLocalFormID()) : std::string{};
+				RE::BSModelDB::DBTraits::ArgsType args;
+				if (path.empty() || RE::BSModelDB::Demand(path.c_str(), a_data.bakedHead, args) != RE::BSResource::ErrorCode::kNone || !a_data.bakedHead) {
+					a_data.bNoBakedHead = true;
+					logger::warn("headpart: {:08X} has no baked head at 'meshes\\{}'; its rebuilt face keeps the shape the game gives it", a_actor->GetFormID(), path);
+					return;
+				}
+			}
+			std::vector<std::pair<RE::NiPointer<RE::BSFaceGenBaseMorphExtraData>, std::vector<RE::NiPoint3>>> restored;
+			std::vector<std::string> kept;
+			RE::BSVisit::TraverseScenegraphGeometries(face, [&](RE::BSGeometry* a_geometry) {
+				auto* rebuilt = BaseMorphOf(a_geometry);
+				if (!rebuilt || !rebuilt->vertexData) {
+					return RE::BSVisit::BSVisitControl::kContinue;
+				}
+				// The baked file's shape holds its vertices itself, as the dynamic shape the face is drawn from
+				auto* bakedShape = a_data.bakedHead->GetObjectByName(a_geometry->name);
+				auto* bakedDynamic = bakedShape ? bakedShape->AsDynamicTriShape() : nullptr;
+				const auto* bakedVertices = bakedDynamic ? static_cast<const std::uint8_t*>(bakedDynamic->GetDynamicTrishapeRuntimeData().dynamicData) : nullptr;
+				const auto bakedCount = bakedDynamic ? bakedDynamic->GetTrishapeRuntimeData().vertexCount : 0;
+				const auto stride = bakedCount ? bakedDynamic->GetDynamicTrishapeRuntimeData().dataSize / bakedCount : 0u;
+				const auto count = WritableOf(a_geometry, rebuilt);
+				if (!bakedVertices || stride < sizeof(float) * 3 || bakedCount != count || count == 0) {
+					kept.emplace_back(std::format("{} ({})", a_geometry->name.c_str(), !bakedShape ? "not baked" : !bakedVertices ? "no vertices" : std::format("{} baked, {} rebuilt", bakedCount, count)));
+					return RE::BSVisit::BSVisitControl::kContinue;
+				}
+				std::vector<RE::NiPoint3> shape(count);
+				for (std::uint32_t v = 0; v < count; ++v) {
+					const auto* position = reinterpret_cast<const float*>(bakedVertices + v * stride);
+					shape[v] = { position[0], position[1], position[2] };
+				}
+				std::memcpy(rebuilt->vertexData, shape.data(), count * sizeof(RE::NiPoint3));
+				restored.emplace_back(RE::NiPointer(rebuilt), std::move(shape));
+				return RE::BSVisit::BSVisitControl::kContinue;
+			});
+			// The face morphs build on the baked shape from now on, and are written again over it
+			a_state.faceMorph.With([&](FaceMorphData& a_morphs) {
+				for (auto& shape : a_morphs.shapes) {
+					if (const auto it = std::ranges::find_if(restored, [&](const auto& a_entry) { return a_entry.first.get() == shape.base.get(); }); it != restored.end()) {
+						shape.original = it->second;
+						a_morphs.applied.clear();
+					}
+				}
+			});
+			// The engine only puts the base on the mesh when it thinks the mfg sets changed
+			if (auto animation = face->GetRuntimeData().animationData) {
+				animation->unk217 = true;
+			}
+			a_data.shapedFace.reset(face);
+			std::string keptText;
+			for (const auto& name : kept) {
+				keptText += (keptText.empty() ? "" : ", ") + name;
+			}
+			logger::info("headpart: {:08X} gets its baked face shape back on {} shape(s){}", a_actor->GetFormID(), restored.size(), kept.empty() ? "" : std::format("; kept as rebuilt: {}", keptText));
 		}
 
 		// An NPC's head built from its parts has no face tint, the game painting one only for the player's: its baked one
@@ -263,6 +356,7 @@ namespace Apply
 			// An NPC whose parts were swapped this session keeps its baked tint on the rebuilt face
 			if (!actor->IsPlayerRef() && (!a_data.held.empty() || a_data.faceTint)) {
 				PutFaceTint(actor, a_data);
+				PutBakedShape(actor, a_state, a_data);
 			}
 		});
 	}

@@ -6,6 +6,7 @@
 #include "Resources.h"
 #include "Program.h"
 #include "ActorState.h"
+#include "DialoguePlay.h"
 #include "AnimationGraph.h"
 #include "BodyTypes.h"
 #include "DetectedProblems.h"
@@ -4429,7 +4430,8 @@ namespace Conditions
 
 	Program::Expr IsTalkingCondition::Compile(Program::Builder& a_builder) const
 	{
-		return ActorFlag(a_builder, "dcmf.talking", "Whether the actor is talking.", [](RE::Actor* a_actor) { return Actor_IsTalking(a_actor); }, BuiltinResources::Updates{ .events = BuiltinResources::Event::kTopic, .safetySeconds = .5f });
+		// The player also while DBReV voices a line itself, which the engine does not count as talking
+		return ActorFlag(a_builder, "dcmf.talking", "Whether the actor is talking.", [](RE::Actor* a_actor) { return Actor_IsTalking(a_actor) || (a_actor->IsPlayerRef() && DialoguePlay::DbrevSpeaking()); }, BuiltinResources::Updates{ .events = BuiltinResources::Event::kTopic, .safetySeconds = .5f });
 	}
 	Program::Expr IsGreetingPlayerCondition::Compile(Program::Builder& a_builder) const
 	{

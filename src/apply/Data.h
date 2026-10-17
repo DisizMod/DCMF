@@ -119,6 +119,8 @@ namespace Apply
 
 		// Channel index to morph in the TRI shape, for the morphs this shape has
 		std::vector<std::pair<std::uint32_t, std::uint32_t>> morphs;
+
+		bool bSummed = false;  // holds the weights last applied; a shape kept through a rebind needs no new sum
 	};
 
 	struct BodyMorphData
@@ -228,6 +230,9 @@ namespace Apply
 		std::vector<KeptPart> unresolved;  // kept slots of a type the table has no row for yet, before the scan adds it
 		RE::NiPointer<RE::NiSourceTexture> faceTint;  // an NPC's baked face tint, put back on the head its parts rebuilt
 		bool bNoFaceTint = false;                     // said once: its baked tint would not load
+		RE::NiPointer<RE::NiNode> bakedHead;          // an NPC's baked FaceGen head, its shape put back on the head its parts rebuilt
+		RE::NiPointer<RE::NiNode> shapedFace;         // the face it was last put on; another face, it is put on again
+		bool bNoBakedHead = false;                    // said once: its baked head would not load
 	};
 
 	// One shape whose material is tinted or glows, with what it had
@@ -335,6 +340,8 @@ namespace Apply
 		bool bWeightHeld = false;
 		float originalWeight = 0.f;
 		float appliedWeight = 0.f;
+		const RE::BSFaceGenNiNode* neckFace = nullptr;  // the face the neck was last fitted on
+		float neckBuiltWeight = 0.f;                    // the weight that face was built at, which the engine's neck morph counts from
 		bool bAlphaHeld = false;
 		float originalAlpha = 1.f;
 		float appliedAlpha = 1.f;

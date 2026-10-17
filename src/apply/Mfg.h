@@ -16,6 +16,10 @@ namespace Apply
 		// The function hook the pass runs from; false when nothing was patched
 		static bool Install();
 
+		// DBReV's own lip frames skipped while the player's Stop lip sync is held: they are written from DBReV's thread,
+		// past any point a stop could be applied; only the DBReV build whose code was read is patched
+		static void InstallDbrevLips();
+
 		// The table's entries, in index order: which mfg set and which index in it
 		struct Slot
 		{

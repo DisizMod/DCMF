@@ -57,6 +57,7 @@ add_commonlibsse_plugin(DCMF
     Channels.cpp
     Conditions.cpp
     Functions.cpp
+    DialoguePlay.cpp
     DetectedProblems.cpp
     Jobs.cpp
     ModRegistry.cpp

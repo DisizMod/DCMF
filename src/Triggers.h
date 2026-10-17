@@ -281,6 +281,9 @@ namespace Triggers
 	// A topic as the pickers name it: its editor id or name, and its id in its plugin
 	[[nodiscard]] std::string TopicLabel(const RE::TESTopic* a_topic);
 
+	// The dialogue line picker: the topics by plugin, a topic's lines read once it is opened
+	void SetLinePicker(Components::TESFormValue<RE::TESForm>& a_value);
+
 	// The key of the Recently played group the dialogue pickers put on top
 	inline constexpr std::uint64_t kRecentGroup = UINT64_MAX;
 

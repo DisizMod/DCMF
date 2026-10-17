@@ -3,6 +3,7 @@
 #include "ActorState.h"
 #include "Actors.h"
 #include "AnimationGraph.h"
+#include "DialoguePlay.h"
 #include "ModifierLog.h"
 #include "apply/Entries.h"
 #include "Facts.h"
@@ -265,6 +266,7 @@ namespace Scheduler
 			const float now = Resolve::Now();
 			Functions::UpdateSounds(now);
 			Functions::UpdateEquips(now);
+			DialoguePlay::Update();
 			const float gap = (std::max)(Settings::fMinEvaluationGap, 0.f) / 1000.f;
 
 			// The world's readings: taken by the tick, again between ticks when one held for every actor changed

@@ -19,6 +19,7 @@
 #include "MeshThumbs.h"
 #include "../scan/Scan.h"
 #include "../ClipPlayer.h"
+#include "../DialoguePlay.h"
 #include "../ModifierLog.h"
 #include "../Preview.h"
 #include "../Resources.h"
@@ -551,6 +552,12 @@ namespace UI
 			}
 			ImGui::SameLine();
 			UICommon::HelpMarker("While previewing, everything else on the actor is cleared, so only the previewed item shows.");
+
+			if (ImGui::Checkbox("Run functions", &Settings::bPreviewRunFunctions)) {
+				Settings::WriteSettings();
+			}
+			ImGui::SameLine();
+			UICommon::HelpMarker("While a clip plays in preview, its functions run as a real play would run them: On Activate as each loop starts, a keyframe's as its frame passes, On Deactivate as each loop ends and when the preview stops. A held frame or a scrubbed time runs none.");
 
 			ImGui::Spacing();
 			ImGui::Separator();
@@ -1163,9 +1170,9 @@ namespace UI
 		// node name
 		ImGui::SameLine();
 		if (a_registeredMod->HasInvalidConditions(false) || a_registeredMod->HasInvalidFunctions()) {
-			UICommon::TextUnformattedColored(UICommon::INVALID_CONDITION_COLOR, a_registeredMod->GetName().data());
+			UICommon::TextUnformattedColored(UICommon::INVALID_CONDITION_COLOR, bPersonal ? "Personal Modifiers" : a_registeredMod->GetName().data());
 		} else {
-			ImGui::TextUnformatted(a_registeredMod->GetName().data());
+			ImGui::TextUnformatted(bPersonal ? "Personal Modifiers" : a_registeredMod->GetName().data());
 		}
 
 		if (bNodeOpen) {
@@ -1224,8 +1231,8 @@ namespace UI
 				ImGui::Spacing();
 			}
 
-			// Required mods -- the multi-select field, listing every registered mod
-			{
+			// Required mods -- the multi-select field, listing every registered mod; the Personal mod requires them all
+			if (!bPersonal) {
 				const std::string requiredModsId = "##RequiredMods" + std::to_string(reinterpret_cast<std::uintptr_t>(a_registeredMod));
 				constexpr auto requiredModsTooltip = "The mods this mod builds on. Their condition presets, trigger presets and reference pools can be used by this mod's clips and modifiers, and their overlay slots are listed in its Overlay Slots to add overlays to. Pick from the registered mods, or add a name by hand; a name that matches nothing registered is shown in orange.";
 
@@ -1670,8 +1677,21 @@ namespace UI
 				ImGui::EndDisabled();
 			}
 
+			// The Personal mod: saved to its own file, or read back from it
+			if (bPersonal) {
+				ImGui::BeginDisabled(!a_registeredMod->IsDirty() || a_registeredMod->HasInvalidConditions(true) || a_registeredMod->HasInvalidFunctions());
+				if (ImGui::Button("Save personal config")) {
+					a_registeredMod->SaveConfig(EditMode::kAuthor);
+				}
+				ImGui::EndDisabled();
+				ImGui::SameLine();
+				UICommon::ButtonWithConfirmationModal("Reload personal config", "Are you sure you want to reload the config?\nThis operation cannot be undone!\n\n"sv, [&]() {
+					ModRegistry::GetSingleton().QueueJob<Jobs::ReloadRegisteredModConfigJob>(a_registeredMod);
+				});
+			}
+
 			// Save mod config
-			if (_editMode > EditMode::kNone) {
+			if (_editMode > EditMode::kNone && !bPersonal) {
 				const bool bIsDirty = a_registeredMod->IsDirty();
 				if (!bIsDirty) {
 					ImGui::BeginDisabled();
@@ -5126,6 +5146,30 @@ namespace UI
 							a_bOutSetDirty = true;
 						}
 					}
+
+					// The line said by the reference actor under its topic info, right aligned, and the trigger fired as the game would fire it
+					auto* line = dynamic_cast<Triggers::OnDialogueLineTrigger*>(a_trigger.get());
+					auto* refr = UIManager::GetSingleton().GetRefrToEvaluate();
+					if (auto* actor = refr ? refr->As<RE::Actor>() : nullptr; line && actor) {
+						auto* form = line->topicInfo->value.GetValue();
+						auto* info = form ? form->As<RE::TESTopicInfo>() : nullptr;
+						const auto& style = ImGui::GetStyle();
+						ImGui::SetCursorPosX(ImGui::GetContentRegionMax().x - ImGui::CalcTextSize("Play").x - style.FramePadding.x * 2);
+						ImGui::BeginDisabled(!info);
+						if (ImGui::SmallButton("Play") && info) {
+							SKSE::GetTaskInterface()->AddTask([handle = actor->GetHandle(), id = info->GetFormID()] {
+								const auto speaker = handle.get();
+								auto* said = RE::TESForm::LookupByID<RE::TESTopicInfo>(id);
+								if (speaker && said) {
+									DialoguePlay::Play(speaker.get(), said);
+									ClipPlayer::Queue(speaker.get(), ClipPlayer::Event::kDialogueLine, id);
+								}
+							});
+						}
+						ImGui::EndDisabled();
+						UICommon::AddTooltip(!info ? "Pick a topic info first." : "The reference actor says the line, in its own voice where its voice type has it, else silently with the subtitle; OnDialogueLine fires for it.",
+							ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_DelayShort);
+					}
 				}
 				ImGui::Spacing();
 				ImGui::TreePop();
@@ -5711,10 +5755,10 @@ namespace UI
 				ImGui::Separator();
 			},
 			[]() {
-				Settings::fPatchUbeEyeLeft = 0.7f;
-				Settings::fPatchUbeEyeRight = 0.7f;
-				Settings::fPatchUbeEyeUp = 0.8f;
-				Settings::fPatchUbeEyeDown = 2.f;
+				Settings::fPatchUbeEyeLeft = 1.6f;
+				Settings::fPatchUbeEyeRight = 1.6f;
+				Settings::fPatchUbeEyeUp = 1.5f;
+				Settings::fPatchUbeEyeDown = 4.f;
 				Settings::fPatchUbeEyeRotationStrength = 0.05f;
 			});
 
@@ -5724,6 +5768,10 @@ namespace UI
 
 		drawPatch("menuStudio", "Menu Studio: modifiers run in the inventory", Settings::bPatchMenuStudio, Settings::bPatchMenuStudioChosen, Settings::bMenuStudioInstalled, "MenuStudio.dll found", "MenuStudio.dll not found",
 			"The inventory pauses the game, and DCMF stops while the game is paused, so an item equipped or removed there changes nothing until the menu closes. Menu Studio shows the character in the inventory; with this on, DCMF keeps running while the inventory is open, so the conditions see the equip and the transitions play. Every other paused menu still stops it. On by itself when Menu Studio is loaded, until you toggle it.",
+			nullptr, nullptr);
+
+		drawPatch("dbrev", "DBReV: Stop lip sync holds while the player speaks", Settings::bPatchDbrevLipSync, Settings::bPatchDbrevLipSyncChosen, Settings::bDbrevInstalled, "DBReV.dll found", "DBReV.dll not found",
+			"DBReV writes the player's lip sync into the face itself, from its own thread, so the lips move anyway unless DBReV's legacy playback is on. With this on, DBReV's lip frames are skipped while the player's Stop lip sync is held. Only the DBReV version DCMF was built against (1.5.1) is patched; another version is left alone and said so in the log. On by itself when DBReV is loaded, until you toggle it.",
 			nullptr, nullptr);
 
 

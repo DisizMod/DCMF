@@ -50,6 +50,43 @@ namespace Apply
 			}
 		}
 
+		std::string Lower(std::string_view a_text)
+		{
+			std::string out(a_text);
+			for (auto& c : out) {
+				c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+			}
+			return out;
+		}
+
+		// The face's shapes are named after their head parts by editor ID; the game has no mouth type, a Misc part whose mesh or
+		// editor ID says mouth is it
+		std::unordered_set<std::string> MouthNames(RE::Actor* a_actor)
+		{
+			std::unordered_set<std::string> out;
+			auto* base = a_actor->GetActorBase();
+			if (!base || !base->headParts) {
+				return out;
+			}
+			const std::function<void(RE::BGSHeadPart*)> add = [&](RE::BGSHeadPart* a_part) {
+				if (!a_part) {
+					return;
+				}
+				const auto id = Lower(a_part->formEditorID.c_str());
+				const char* model = a_part->GetModel();
+				if (!id.empty() && a_part->type == RE::BGSHeadPart::HeadPartType::kMisc && (id.find("mouth") != std::string::npos || Lower(model ? model : "").find("mouth") != std::string::npos)) {
+					out.insert(id);
+				}
+				for (auto* extra : a_part->extraParts) {
+					add(extra);
+				}
+			};
+			for (std::int8_t i = 0; i < base->numHeadParts; ++i) {
+				add(base->headParts[i]);
+			}
+			return out;
+		}
+
 		// Every skin shape by the biped slot it hangs under, and the FaceGen shape under the face node, with what each holds
 		void Bind(SkinData& a_data, RE::Actor* a_actor)
 		{
@@ -95,16 +132,23 @@ namespace Apply
 			}
 
 			if (faceNode) {
+				const auto mouths = MouthNames(a_actor);
 				for (const auto& child : faceNode->GetChildren()) {
 					auto* geometry = child ? child->AsGeometry() : nullptr;
 					auto* material = geometry ? MaterialOf(geometry) : nullptr;
-					if (!material || IsOverlayName(child.get()) || material->GetFeature() != RE::BSShaderMaterial::Feature::kFaceGen) {
+					if (!material || IsOverlayName(child.get())) {
 						continue;
 					}
 					SkinTarget target;
 					target.geometry = RE::NiPointer(geometry);
-					target.part = Scan::SkinPart::kHead;
-					target.bFace = true;
+					if (material->GetFeature() == RE::BSShaderMaterial::Feature::kFaceGen) {
+						target.part = Scan::SkinPart::kHead;
+						target.bFace = true;
+					} else if (const auto name = Lower(child->name.c_str()); mouths.contains(name) || name.find("mouth") != std::string::npos) {
+						target.part = Scan::SkinPart::kMouth;
+					} else {
+						continue;
+					}
 					hold(target);
 					a_data.targets.push_back(std::move(target));
 				}

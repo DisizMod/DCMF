@@ -34,6 +34,7 @@ namespace Scan
 		kHands,
 		kFeet,
 		kPenis,  // biped slot 52, where SOS and TNG put it; a skin part only, RaceMenu has no overlay layer for it
+		kMouth,  // the mouth head part in the face: teeth and tongue; a skin part only
 
 		kTotal
 	};

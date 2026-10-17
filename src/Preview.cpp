@@ -1,6 +1,8 @@
 #include "Preview.h"
 
+#include "BaseFunctions.h"
 #include "ClipPlayer.h"
+#include "Functions.h"
 #include "RegisteredMods.h"
 #include "Resolve.h"
 #include "Settings.h"
@@ -31,8 +33,51 @@ namespace Preview
 			const Keyframe* frame = nullptr;
 			float time = 0.f;
 			bool bStarted = false;
+			bool bRanFunctions = false;  // its On Activate ran: its On Deactivate is owed
 			ActorState::RunningClip running;
 		};
+
+		using FunctionRuns = std::vector<std::pair<Functions::FunctionSet*, SubMod*>>;
+
+		// On the main thread: a clip's or modifier's functions for the actor, in order
+		void RunFunctions(RE::ObjectRefHandle a_target, const FunctionRuns& a_runs)
+		{
+			const auto refr = a_target.get();
+			if (!refr) {
+				return;
+			}
+			for (const auto& [set, subMod] : a_runs) {
+				if (set) {
+					set->Run(refr.get(), subMod);
+				}
+			}
+		}
+
+		// The end as a real play ends it: what it started let go, its On Deactivate run
+		void EndFunctions(RE::TESObjectREFR* a_refr, SubMod* a_subMod, FunctionRuns& a_runs)
+		{
+			Functions::StopSounds(a_refr, a_subMod);
+			Functions::StopEquips(a_refr, a_subMod);
+			a_runs.emplace_back(a_subMod->GetFunctionSet(Functions::FunctionSetType::kOnDeactivate), a_subMod);
+		}
+
+		// A preview with functions owed an end, left for the main thread when the preview stops or another takes its place
+		void OweEnd(const Previewed& a_previewed)
+		{
+			SubMod* subMod = a_previewed.clip ? static_cast<SubMod*>(a_previewed.clip) : a_previewed.modifier;
+			if (!a_previewed.bRanFunctions || !subMod) {
+				return;
+			}
+			SKSE::GetTaskInterface()->AddTask([target = a_previewed.target, subMod] {
+				const auto refr = target.get();
+				if (!refr) {
+					return;
+				}
+				FunctionRuns runs;
+				EndFunctions(refr.get(), subMod, runs);
+				RunFunctions(target, runs);
+			});
+		}
 
 		std::mutex g_lock;
 		Previewed g_previewed;
@@ -49,6 +94,7 @@ namespace Preview
 			}
 			a_previewed.target = a_refr->GetHandle();
 			std::scoped_lock lock(g_lock);
+			OweEnd(g_previewed);
 			g_previewed = std::move(a_previewed);
 		}
 
@@ -147,6 +193,7 @@ namespace Preview
 	void Stop()
 	{
 		std::scoped_lock lock(g_lock);
+		OweEnd(g_previewed);
 		g_previewed = {};
 	}
 
@@ -165,9 +212,22 @@ namespace Preview
 		}
 	}
 
+	void ApplyLocked(ActorState::State& a_state, RE::TESObjectREFR* a_refr, float a_now, ActorState::Sampled& a_out, std::vector<std::pair<Functions::FunctionSet*, SubMod*>>& functionRuns);
+
 	void Apply(ActorState::State& a_state, RE::TESObjectREFR* a_refr, float a_now, ActorState::Sampled& a_out)
 	{
-		std::scoped_lock lock(g_lock);
+		FunctionRuns functionRuns;
+		RE::ObjectRefHandle target;
+		{
+			std::scoped_lock lock(g_lock);
+			ApplyLocked(a_state, a_refr, a_now, a_out, functionRuns);
+			target = g_previewed.target ? g_previewed.target : a_state.handle;
+		}
+		RunFunctions(target, functionRuns);
+	}
+
+	void ApplyLocked(ActorState::State& a_state, RE::TESObjectREFR* a_refr, float a_now, ActorState::Sampled& a_out, std::vector<std::pair<Functions::FunctionSet*, SubMod*>>& functionRuns)
+	{
 		if (g_previewed.kind == Kind::kNone || g_previewed.target != a_state.handle) {
 			return;
 		}
@@ -177,6 +237,7 @@ namespace Preview
 			return !a_manual.values.empty() || !a_manual.colours.empty() || !a_manual.references.empty() || !a_manual.texts.empty() || a_manual.bodyPreset.has_value();
 		});
 		if (bHolding) {
+			OweEnd(g_previewed);
 			g_previewed = {};
 			return;
 		}
@@ -211,6 +272,11 @@ namespace Preview
 
 		switch (g_previewed.kind) {
 		case Kind::kModifier: {
+			// Its On Activate once as the preview starts, its On Deactivate when it stops, when the settings ask for them
+			if (Settings::bPreviewRunFunctions && !g_previewed.bRanFunctions) {
+				functionRuns.emplace_back(g_previewed.modifier->GetFunctionSet(Functions::FunctionSetType::kOnActivate), g_previewed.modifier);
+				g_previewed.bRanFunctions = true;
+			}
 			// The modifier alone at full weight, its channels over what is there
 			ActorState::Sampled own;
 			Resolve::FoldModifier(g_previewed.modifier, a_refr, own);
@@ -226,11 +292,25 @@ namespace Preview
 			break;
 		}
 		case Kind::kClip: {
-			// Played from its start and again once it is over, half a second between
+			// Played from its start and again once it is over, half a second between; its functions run as a real play's
+			// would, once the lock is let go, when the settings ask for them
+			const bool bFunctions = Settings::bPreviewRunFunctions;
 			if (!g_previewed.bStarted || a_now >= g_previewed.running.startedAt + g_previewed.running.length + 0.5f) {
+				if (g_previewed.bRanFunctions) {
+					EndFunctions(a_refr, g_previewed.clip, functionRuns);
+					g_previewed.bRanFunctions = false;
+				}
 				StartRun(g_previewed, a_now, a_out, a_refr);
+				if (bFunctions) {
+					functionRuns.emplace_back(g_previewed.clip->GetFunctionSet(Functions::FunctionSetType::kOnActivate), g_previewed.clip);
+					g_previewed.bRanFunctions = true;
+				}
 			}
-			ClipPlayer::FoldRun(g_previewed.running, a_refr, a_now, a_out, nullptr);
+			std::vector<std::pair<Functions::FunctionSet*, Clip*>> frames;
+			ClipPlayer::FoldRun(g_previewed.running, a_refr, a_now, a_out, bFunctions ? &frames : nullptr);
+			for (const auto& [set, clip] : frames) {
+				functionRuns.emplace_back(set, clip);
+			}
 			break;
 		}
 		case Kind::kFrame:

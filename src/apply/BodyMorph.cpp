@@ -369,11 +369,14 @@ namespace Apply
 
 		// Where a shape's vertices keep their normal and tangent, from the partition it draws with; 0 for none
 		std::pair<std::uint32_t, std::uint32_t> FrameOffsets(const BodyMorphShape& a_shape);
+		RE::NiSkinPartition* Active(const BodyMorphShape& a_shape);
 
 		// Every stamped, skinned geometry under the root whose name a TRI knows
 		void Bind(BodyMorphData& a_data, RE::NiAVObject* a_root, RE::FormID a_actor)
 		{
-			a_data.shapes.clear();
+			// A shape still drawn with the partition it had keeps its binding, its copies and its sum
+			std::vector<BodyMorphShape> previous;
+			previous.swap(a_data.shapes);
 
 			// Every TRI stamped anywhere under the root: BodySlide stamps the body, but its file names the clothes too
 			std::vector<std::string> paths;
@@ -412,6 +415,14 @@ namespace Apply
 
 				auto& runtime = a_geometry->GetGeometryRuntimeData();
 				if (!runtime.skinInstance || !runtime.skinInstance->skinPartition) {
+					return RE::BSVisit::BSVisitControl::kContinue;
+				}
+				if (const auto kept = std::ranges::find_if(previous, [&](const BodyMorphShape& a_shape) {
+						return a_shape.geometry.get() == a_geometry && Active(a_shape) == runtime.skinInstance->skinPartition.get();
+					});
+					kept != previous.end()) {
+					a_data.shapes.push_back(std::move(*kept));
+					previous.erase(kept);
 					return RE::BSVisit::BSVisitControl::kContinue;
 				}
 				auto& partition = runtime.skinInstance->skinPartition;
@@ -921,10 +932,9 @@ namespace Apply
 					}
 					a_data.smpApplied.clear();
 				}
-				// What was written to a shape that is gone stays on nothing; a shape that stays is summed again from its base
+				// What was written to a shape that is gone stays on nothing; a shape that stays keeps its sum
 				Bind(a_data, root, refr->GetFormID());
 				a_data.boundGeneration = parts->generation;
-				a_data.applied.clear();
 				ForgetOffsets(refr->GetFormID(), a_data.shapes);
 			}
 
@@ -941,7 +951,9 @@ namespace Apply
 				a_data.applied.clear();
 			}
 
-			if (!bRebind && SameWeights(a_data.applied, weights)) {
+			// New weights go into every shape; the same weights only into shapes a rebind brought
+			const bool bAll = !SameWeights(a_data.applied, weights);
+			if (!bAll && std::ranges::all_of(a_data.shapes, &BodyMorphShape::bSummed)) {
 				return;
 			}
 
@@ -949,7 +961,10 @@ namespace Apply
 			{
 				Timing::Scope scope(summed);
 				for (auto& shape : a_data.shapes) {
-					WriteShape(shape, weights);
+					if (bAll || !shape.bSummed) {
+						WriteShape(shape, weights);
+						shape.bSummed = true;
+					}
 				}
 			}
 			Timing::RecordPerFrame([&](Timing::PerFrame& a_frame) {

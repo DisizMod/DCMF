@@ -147,6 +147,8 @@ namespace Scan
 			return "Feet"sv;
 		case SkinPart::kPenis:
 			return "Penis"sv;
+		case SkinPart::kMouth:
+			return "Mouth"sv;
 		default:
 			return "?"sv;
 		}

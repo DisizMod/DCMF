@@ -265,8 +265,13 @@ namespace Triggers
 	{
 		topicInfo = AddComponent<FormTriggerComponent>("Topic info"sv, "The line to fire on, a topic info. Pick lists the dialogue topics; opening one reads its lines."sv);
 		topicInfo->value.SetFormTypeFilter(RE::FormType::Info);
-		topicInfo->value.pickOverride = [](std::uint64_t a_current, std::uint64_t& a_picked) {
-			return UI::UICommon::AsyncPicker("TopicInfo", LineGroups, TopicLines, a_current, a_picked);
+		SetLinePicker(topicInfo->value);
+	}
+
+	void SetLinePicker(Components::TESFormValue<RE::TESForm>& a_value)
+	{
+		a_value.pickOverride = [](std::uint64_t a_current, std::uint64_t& a_picked) {
+			return UI::UICommon::AsyncPicker("TopicInfo", LineGroups, TopicLines, a_current, a_picked, "Search topics...");
 		};
 	}
 

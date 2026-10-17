@@ -2,6 +2,7 @@
 
 #include "AnimationGraph.h"
 #include "ClipPlayer.h"
+#include "DialoguePlay.h"
 #include "Conditions.h"
 #include "Offsets.h"
 #include "ModRegistry.h"
@@ -40,6 +41,7 @@ namespace Functions
 		registry.AddFunctionFactory("PlaySound"sv, []() -> IFunction* { return new PlaySoundFunction(); });
 		registry.AddFunctionFactory("SendAnimEvent"sv, []() -> IFunction* { return new SendAnimEventFunction(); });
 		registry.AddFunctionFactory("PlayDialogue"sv, []() -> IFunction* { return new PlayDialogueFunction(); });
+		registry.AddFunctionFactory("PlayVoiceLine"sv, []() -> IFunction* { return new PlayVoiceLineFunction(); });
 		registry.AddFunctionFactory("EquipItem"sv, []() -> IFunction* { return new EquipItemFunction(); });
 		registry.AddFunctionFactory("UnequipSlot"sv, []() -> IFunction* { return new UnequipSlotFunction(); });
 	}
@@ -447,6 +449,14 @@ namespace Functions
 
 	namespace
 	{
+		// A worn item and the copy of it worn: its extra data, only a key until found again in the inventory
+		struct Replaced
+		{
+			RE::TESBoundObject* object = nullptr;
+			const RE::BGSEquipSlot* slot = nullptr;
+			const RE::ExtraDataList* extra = nullptr;
+		};
+
 		struct EquippedItem
 		{
 			RE::ActorHandle actor;
@@ -458,6 +468,7 @@ namespace Functions
 			bool bRemoveAdded = true;
 			bool bLocked = false;
 			bool bSkipLocked = false;
+			std::vector<struct Replaced> replaced;  // what it took the place of, put back when it comes off
 		};
 
 		std::mutex g_equippedLock;
@@ -479,10 +490,111 @@ namespace Functions
 			return false;
 		}
 
+		// What the actor wears locked where the item would go: an armor's slots, or the weapon's hand
+		const RE::TESBoundObject* LockedInPlaceOf(RE::Actor* a_actor, const RE::TESBoundObject* a_object, const RE::BGSEquipSlot* a_slot)
+		{
+			if (const auto* armor = a_object->As<RE::TESObjectARMO>()) {
+				const auto slots = static_cast<std::uint32_t>(armor->GetSlotMask().underlying());
+				for (std::uint32_t bit = 0; bit < 32; ++bit) {
+					if (!(slots & (1u << bit))) {
+						continue;
+					}
+					auto* worn = a_actor->GetWornArmor(static_cast<RE::BGSBipedObjectForm::BipedObjectSlot>(1u << bit));
+					if (worn && worn != a_object && IsLocked(a_actor, worn)) {
+						return worn;
+					}
+				}
+				return nullptr;
+			}
+			if (a_object->As<RE::TESObjectWEAP>()) {
+#pragma push_macro("GetObject")
+#undef GetObject
+				const auto* leftHand = RE::BGSDefaultObjectManager::GetSingleton()->GetObject<RE::BGSEquipSlot>(RE::DEFAULT_OBJECT::kLeftHandEquip);
+#pragma pop_macro("GetObject")
+				const bool bLeft = a_slot && a_slot == leftHand;
+				auto* held = a_actor->GetEquippedObject(bLeft);
+				auto* bound = held ? held->As<RE::TESBoundObject>() : nullptr;
+				if (bound && bound != a_object && IsLocked(a_actor, bound)) {
+					return bound;
+				}
+			}
+			return nullptr;
+		}
+
 		bool IsOneHanded(const RE::TESBoundObject* a_object)
 		{
 			const auto* weapon = a_object ? a_object->As<RE::TESObjectWEAP>() : nullptr;
 			return weapon && (weapon->IsHandToHandMelee() || weapon->IsOneHandedSword() || weapon->IsOneHandedDagger() || weapon->IsOneHandedAxe() || weapon->IsOneHandedMace() || weapon->IsStaff());
+		}
+
+		const RE::BGSEquipSlot* HandSlot(bool a_bLeft)
+		{
+#pragma push_macro("GetObject")
+#undef GetObject
+			return RE::BGSDefaultObjectManager::GetSingleton()->GetObject<RE::BGSEquipSlot>(a_bLeft ? RE::DEFAULT_OBJECT::kLeftHandEquip : RE::DEFAULT_OBJECT::kRightHandEquip);
+#pragma pop_macro("GetObject")
+		}
+
+		// The object's extra data lists in the actor's inventory, the one matching or the first that does
+		RE::ExtraDataList* ExtraOf(RE::Actor* a_actor, const RE::TESBoundObject* a_object, const std::function<bool(RE::ExtraDataList*)>& a_match)
+		{
+			const auto inventory = a_actor->GetInventory([&](RE::TESBoundObject& a_candidate) { return &a_candidate == a_object; });
+			for (const auto& [object, data] : inventory) {
+				if (const auto& entry = data.second; entry && entry->extraLists) {
+					for (auto* list : *entry->extraLists) {
+						if (list && a_match(list)) {
+							return list;
+						}
+					}
+				}
+			}
+			return nullptr;
+		}
+
+		// What the actor wears where the item goes, each with the hand it is held in and the copy worn: an armor's slots, a
+		// weapon's hand or both
+		std::vector<Replaced> WornInPlaceOf(RE::Actor* a_actor, const RE::TESBoundObject* a_object, const RE::BGSEquipSlot* a_slot)
+		{
+			std::vector<Replaced> worn;
+			const auto add = [&](RE::TESBoundObject* a_worn, const RE::BGSEquipSlot* a_hand, bool a_bLeft = false) {
+				if (!a_worn || a_worn == a_object || std::ranges::find(worn, a_worn, &Replaced::object) != worn.end()) {
+					return;
+				}
+				const auto type = a_bLeft ? RE::ExtraDataType::kWornLeft : RE::ExtraDataType::kWorn;
+				worn.push_back({ a_worn, a_hand, ExtraOf(a_actor, a_worn, [&](RE::ExtraDataList* a_list) { return a_list->HasType(type); }) });
+			};
+			if (const auto* armor = a_object->As<RE::TESObjectARMO>()) {
+				const auto slots = static_cast<std::uint32_t>(armor->GetSlotMask().underlying());
+				for (std::uint32_t bit = 0; bit < 32; ++bit) {
+					if (slots & (1u << bit)) {
+						add(a_actor->GetWornArmor(static_cast<RE::BGSBipedObjectForm::BipedObjectSlot>(1u << bit)), nullptr);
+					}
+				}
+			} else if (a_object->As<RE::TESObjectWEAP>()) {
+				for (const bool bLeft : { false, true }) {
+					if (IsOneHanded(a_object) && (a_slot == HandSlot(true)) != bLeft) {
+						continue;
+					}
+					auto* held = a_actor->GetEquippedObject(bLeft);
+					auto* bound = held ? held->As<RE::TESBoundObject>() : nullptr;
+					add(bound, IsOneHanded(bound) ? HandSlot(bLeft) : nullptr, bLeft);
+				}
+			}
+			return worn;
+		}
+
+		bool IsWearing(RE::Actor* a_actor, const RE::TESBoundObject* a_object)
+		{
+			if (const auto* armor = a_object->As<RE::TESObjectARMO>()) {
+				const auto slots = static_cast<std::uint32_t>(armor->GetSlotMask().underlying());
+				for (std::uint32_t bit = 0; bit < 32; ++bit) {
+					if ((slots & (1u << bit)) && a_actor->GetWornArmor(static_cast<RE::BGSBipedObjectForm::BipedObjectSlot>(1u << bit)) == armor) {
+						return true;
+					}
+				}
+				return false;
+			}
+			return a_actor->GetEquippedObject(false) == a_object || a_actor->GetEquippedObject(true) == a_object;
 		}
 
 		// Main thread: taken off unless someone else locked it and that is to be left alone; the item added for it, removed
@@ -499,6 +611,17 @@ namespace Functions
 			RE::ActorEquipManager::GetSingleton()->UnequipObject(actor.get(), a_item.object, nullptr, 1, a_item.slot, false, true, true, true);
 			if (a_item.bAdded && a_item.bRemoveAdded) {
 				actor->RemoveItem(a_item.object, 1, RE::ITEM_REMOVE_REASON::kRemove, nullptr, nullptr);
+			}
+			// What it replaced back on, where the actor still has it and does not wear it already
+			for (const auto& [object, slot, extra] : a_item.replaced) {
+				const auto counts = actor->GetInventoryCounts([&](RE::TESBoundObject& a_candidate) { return &a_candidate == object; });
+				if (counts.empty() || counts.begin()->second <= 0 || IsWearing(actor.get(), object)) {
+					continue;
+				}
+				// The same copy where its data is still there; sold, dropped or stacked away, any copy
+				auto* list = extra ? ExtraOf(actor.get(), object, [&](RE::ExtraDataList* a_list) { return a_list == extra; }) : nullptr;
+				RE::ActorEquipManager::GetSingleton()->EquipObject(actor.get(), object, list, 1, slot, false, false, true, true);
+				logger::info("EquipItem: {:08X} back on {:08X}{}", object->GetFormID(), actor->GetFormID(), !extra ? "" : list ? ", the same copy" : ", its copy gone, any");
 			}
 		}
 	}
@@ -555,25 +678,27 @@ namespace Functions
 		itemComponent = AddComponent<FormFunctionComponent>("Item", "The item to equip. Pick lists what the reference wears on top.");
 		itemComponent->form.SetFormTypeFilter({ RE::FormType::Armor, RE::FormType::Weapon, RE::FormType::Ammo, RE::FormType::Light });
 		Conditions::SetWornFormPicker(itemComponent->form);
-		handComponent = AddComponent<ChoiceFunctionComponent>("Hand", "The hand a one-handed weapon goes in.", std::vector<ChoiceFunctionComponent::Choice>{ { "right", "Right" }, { "left", "Left" } });
-		handComponent->shownWhen = [this] { return IsOneHanded(itemComponent->GetTESFormValue() ? itemComponent->GetTESFormValue()->As<RE::TESBoundObject>() : nullptr); };
-		addComponent = AddComponent<BoolFunctionComponent>("Add if missing", "Adds the item when the ref does not have it.");
-		addComponent->bValue = true;
 		unequipComponent = AddComponent<ChoiceFunctionComponent>("Unequip", "When the item comes off: as this clip or modifier ends, after a time, or never by this function. In On Deactivate, not as it ends.",
 			std::vector<ChoiceFunctionComponent::Choice>{ { "deactivate", "Until deactivate" }, { "time", "After time" }, { "unequipped", "Until unequipped" } });
+		unequipComponent->index = kUntilUnequipped;
 		unequipComponent->firstAllowed = [this]() -> std::size_t { return RootSetType(this) == FunctionSetType::kOnDeactivate ? kAfterTime : kUntilDeactivate; };
 		durationComponent = AddComponent<ShownWhenFunctionComponent<NumericFunctionComponent>>("Duration", "Seconds the item stays on. Right click to type a longer time.");
 		durationComponent->SetForcedType(Components::NumericValue::Type::kStaticValue);
 		durationComponent->SetStaticRange(0.f, 10.f);
 		durationComponent->SetStaticValue(1.f);
 		durationComponent->shownWhen = [this] { return unequipComponent->Get() == kAfterTime; };
+		handComponent = AddComponent<ChoiceFunctionComponent>("Hand", "The hand a one-handed weapon goes in.", std::vector<ChoiceFunctionComponent::Choice>{ { "right", "Right" }, { "left", "Left" } });
+		handComponent->shownWhen = [this] { return IsOneHanded(itemComponent->GetTESFormValue() ? itemComponent->GetTESFormValue()->As<RE::TESBoundObject>() : nullptr); };
+		addComponent = AddComponent<BoolFunctionComponent>("Add if missing", "Adds the item when the ref does not have it.");
+		addComponent->bValue = false;
 		removeAddedComponent = AddComponent<ShownWhenFunctionComponent<BoolFunctionComponent>>("Remove added", "Removes the item again as it comes off, when it was added for this.");
 		removeAddedComponent->bValue = true;
 		removeAddedComponent->shownWhen = [this] { return addComponent->bValue && unequipComponent->Get() != kUntilUnequipped; };
 		lockedComponent = AddComponent<ShownWhenFunctionComponent<BoolFunctionComponent>>("Locked", "The item cannot be taken off until this function takes it off.");
 		lockedComponent->shownWhen = [this] { return unequipComponent->Get() != kUntilUnequipped; };
-		skipLockedComponent = AddComponent<ShownWhenFunctionComponent<BoolFunctionComponent>>("Skip locked", "Leaves the item on when something else locked it.");
-		skipLockedComponent->shownWhen = [this] { return unequipComponent->Get() != kUntilUnequipped && !lockedComponent->bValue; };
+		skipLockedComponent = AddComponent<ShownWhenFunctionComponent<BoolFunctionComponent>>("Skip locked", "Leaves a locked item alone: one the slot already holds locked is not replaced, the function doing nothing; and the item is left on when something else locked it.");
+		skipLockedComponent->bValue = true;
+		skipLockedComponent->shownWhen = [this] { return !lockedComponent->bValue || unequipComponent->Get() == kUntilUnequipped; };
 	}
 
 	bool EquipItemFunction::RunImpl(RE::TESObjectREFR* a_refr, void* a_parentSubMod) const
@@ -610,6 +735,13 @@ namespace Functions
 			if (!actor) {
 				return;
 			}
+			// A locked item where this one goes stays, and this one is not put on
+			if (item.bSkipLocked) {
+				if (const auto* locked = LockedInPlaceOf(actor.get(), item.object, item.slot)) {
+					logger::info("EquipItem: {:08X} not put on {:08X}: '{}' is locked where it goes", item.object->GetFormID(), actor->GetFormID(), locked->GetName());
+					return;
+				}
+			}
 			const auto counts = actor->GetInventoryCounts([&](RE::TESBoundObject& a_candidate) { return &a_candidate == item.object; });
 			if (counts.empty() || counts.begin()->second <= 0) {
 				if (!bAdd) {
@@ -619,8 +751,11 @@ namespace Functions
 				actor->AddObjectToContainer(item.object, nullptr, 1, nullptr);
 				item.bAdded = true;
 			}
+			if (bKeep) {
+				item.replaced = WornInPlaceOf(actor.get(), item.object, item.slot);
+			}
 			RE::ActorEquipManager::GetSingleton()->EquipObject(actor.get(), item.object, nullptr, 1, item.slot, false, item.bLocked, true, true);
-			logger::info("EquipItem: {:08X} on {:08X}{}{}", item.object->GetFormID(), actor->GetFormID(), item.bAdded ? ", added" : "", item.bLocked ? (IsLocked(actor.get(), item.object) ? ", locked" : ", asked locked but not marked") : "");
+			logger::info("EquipItem: {:08X} on {:08X}{}{}, {} replaced", item.object->GetFormID(), actor->GetFormID(), item.bAdded ? ", added" : "", item.bLocked ? (IsLocked(actor.get(), item.object) ? ", locked" : ", asked locked but not marked") : "", item.replaced.size());
 			if (bKeep) {
 				std::scoped_lock guard(g_equippedLock);
 				g_equipped.push_back(item);
@@ -629,9 +764,11 @@ namespace Functions
 		return true;
 	}
 
-	void UnequipSlotFunction::PostInitialize()
+	UnequipSlotFunction::UnequipSlotFunction()
 	{
-		FunctionBase::PostInitialize();
+		slotComponent = AddComponent<NumericFunctionComponent>("Slot", "The slot to empty.");
+		skipLockedComponent = AddComponent<BoolFunctionComponent>("Skip locked", "Leave the item on when it is locked.");
+		// The slots by name, as IsWornInSlot lists them: set here, a function made in the editor never post-initialised
 		slotComponent->value.getEnumMap = &Conditions::IsWornInSlotHasKeywordCondition::GetEnumMap;
 	}
 
@@ -718,6 +855,178 @@ namespace Functions
 			return false;
 		}
 		ModRegistry::GetSingleton().QueueJob<Jobs::NotifyAnimationGraphJob>(a_refr, eventNameComponent->GetTextValue());
+		return true;
+	}
+
+	PlayVoiceLineFunction::PlayVoiceLineFunction()
+	{
+		sourceComponent = AddComponent<ChoiceFunctionComponent>("Source", "Vanilla: a dialogue line in a voice type. DBVO: a player line by its text, in the DBVO pack chosen for the save. DBReV: a player line, in the DBReV pack chosen for the character.",
+			std::vector<ChoiceFunctionComponent::Choice>{ { "vanilla", "Vanilla" }, { "voiceover", "DBVO" }, { "dbrev", "DBReV" } });
+		lineComponent = AddComponent<ShownWhenFunctionComponent<OptionalFormFunctionComponent>>("Line", "The dialogue line to say. Pick lists the topics; opening one reads its lines.", RE::FormType::Info);
+		lineComponent->shownWhen = [this] { return sourceComponent->Get() == kVanilla; };
+		Triggers::SetLinePicker(lineComponent->form);
+		voiceComponent = AddComponent<ShownWhenFunctionComponent<OptionalFormFunctionComponent>>("Voice type", "Optional. The voice the line is said in; empty, the ref's own. Pick lists the voice types that recorded the line.", RE::FormType::VoiceType);
+		voiceComponent->shownWhen = [this] { return sourceComponent->Get() == kVanilla; };
+		voiceComponent->form.pickOverride = [this](RE::FormID a_current, std::uint64_t& a_picked) {
+			return UI::UICommon::AsyncPicker("VoiceOfLine", [this] {
+				const bool bLine = lineComponent->GetTESFormValue() && lineComponent->GetTESFormValue()->As<RE::TESTopicInfo>();
+				return std::vector<UI::UICommon::AsyncPickerGroup>{ { "Voices that recorded the line", 0, {}, bLine ? "(no voice type recorded it)" : "(no line picked)" } };
+			}, [this](std::uint64_t) {
+				std::vector<UI::UICommon::PickerItem> items;
+				auto* form = lineComponent->GetTESFormValue();
+				auto* line = form ? form->As<RE::TESTopicInfo>() : nullptr;
+				auto* data = RE::TESDataHandler::GetSingleton();
+				if (!line || !data) {
+					return items;
+				}
+				for (auto* voice : data->GetFormArray<RE::BGSVoiceType>()) {
+					if (voice && !DialoguePlay::VoiceFileOf(line, voice, 1).empty()) {
+						items.push_back({ std::format("{} ({:08X})", voice->GetFormEditorID(), voice->GetFormID()), {}, voice->GetFormID() });
+					}
+				}
+				std::ranges::sort(items, {}, &UI::UICommon::PickerItem::label);
+				return items;
+			}, a_current, a_picked);
+		};
+		inHeadComponent = AddComponent<ShownWhenFunctionComponent<BoolFunctionComponent>>("In head", "Heard flat wherever the player is, as a thought, rather than from the ref; its lips do not move.");
+		inHeadComponent->shownWhen = [this] { return sourceComponent->Get() == kVanilla; };
+		textComponent = AddComponent<ShownWhenFunctionComponent<TextFunctionComponent>>("Player line", "The player line, as the dialogue menu shows it. Pick lists the player topics, those the active voice pack has not recorded greyed; it is kept as text, so another pack's recording of it plays.");
+		textComponent->shownWhen = [this] { return sourceComponent->Get() == kDbvo; };
+		textComponent->text.SetPickerItems([] {
+			// The player's dialogue topics by plugin, each once
+			std::vector<UI::UICommon::PickerItem> items;
+			auto* data = RE::TESDataHandler::GetSingleton();
+			if (!data) {
+				return items;
+			}
+			const auto pack = DialoguePlay::ActivePack();
+			std::unordered_set<std::string> seen;
+			for (auto* topic : data->GetFormArray<RE::TESTopic>()) {
+				const char* name = topic ? topic->GetFullName() : nullptr;
+				const auto* file = topic ? topic->GetFile(0) : nullptr;
+				// A name with no letter, "...", is no line anyone says
+				if (!name || !file || topic->data.type.get() != RE::DIALOGUE_TYPES::kPlayerDialogue || std::ranges::none_of(std::string_view(name), [](char c) { return std::isalpha(static_cast<unsigned char>(c)) != 0; })) {
+					continue;
+				}
+				const std::string group(file->GetFilename());
+				if (!seen.insert(group + "|" + name).second) {
+					continue;
+				}
+				UI::UICommon::PickerItem item{ name, group };
+				if (pack.empty()) {
+					item.greyed = "No DBVO voice pack is installed.";
+				} else if (DialoguePlay::PackLineFile(name).empty()) {
+					item.greyed = std::format("'{}' has not recorded it.", pack);
+				}
+				items.push_back(std::move(item));
+			}
+			// By plugin, then text; each item's value its place, which is what the text box reads back
+			std::ranges::stable_sort(items, [](const UI::UICommon::PickerItem& a, const UI::UICommon::PickerItem& b) { return a.group != b.group ? a.group < b.group : a.label < b.label; });
+			for (std::size_t i = 0; i < items.size(); ++i) {
+				items[i].value = i;
+			}
+			return items;
+		},
+			[](std::string_view a_text) -> std::string {
+				if (a_text.empty()) {
+					return {};
+				}
+				return DialoguePlay::PackLineFile(a_text).empty() ? std::format("{} (not recorded)", a_text) : std::string(a_text);
+			});
+		dbrevLineComponent = AddComponent<ShownWhenFunctionComponent<OptionalFormFunctionComponent>>("Player topic", "The player topic, which DBReV names its file after. Pick lists the player topics by plugin, those the character's DBReV pack has not recorded greyed.", RE::FormType::Dialogue);
+		dbrevLineComponent->shownWhen = [this] { return sourceComponent->Get() == kDbrev; };
+		dbrevLineComponent->form.pickOverride = [](RE::FormID a_current, std::uint64_t& a_picked) {
+			// The plugins with player topics, in load order
+			const auto plugins = [] {
+				std::vector<std::string> out;
+				for (const auto& group : Triggers::TopicGroups()) {
+					const auto* topic = RE::TESForm::LookupByID<RE::TESTopic>(static_cast<RE::FormID>(group.key));
+					if (topic && topic->data.type.get() == RE::DIALOGUE_TYPES::kPlayerDialogue && (out.empty() || out.back() != group.section)) {
+						out.push_back(group.section);
+					}
+				}
+				return out;
+			};
+			return UI::UICommon::AsyncPicker("DbrevTopic", [plugins] {
+				std::vector<UI::UICommon::AsyncPickerGroup> groups;
+				for (auto& plugin : plugins()) {
+					groups.push_back({ std::move(plugin), groups.size(), {} });
+				}
+				return groups;
+			}, [plugins](std::uint64_t a_plugin) {
+				std::vector<UI::UICommon::PickerItem> items;
+				const auto names = plugins();
+				if (a_plugin >= names.size()) {
+					return items;
+				}
+				const auto pack = DialoguePlay::DbrevPack();
+				for (const auto& group : Triggers::TopicGroups()) {
+					const auto* topic = group.section == names[a_plugin] ? RE::TESForm::LookupByID<RE::TESTopic>(static_cast<RE::FormID>(group.key)) : nullptr;
+					if (!topic || topic->data.type.get() != RE::DIALOGUE_TYPES::kPlayerDialogue) {
+						continue;
+					}
+					UI::UICommon::PickerItem item{ group.label, {}, topic->GetFormID() };
+					if (!pack) {
+						item.greyed = "Waiting for DBReV to name the character's pack; open the list again.";
+					} else if (pack->empty()) {
+						item.greyed = "The character has no DBReV voice pack.";
+					} else if (DialoguePlay::DbrevTopicFile(topic, *pack).empty()) {
+						item.greyed = std::format("'{}' has not recorded it.", *pack);
+					}
+					items.push_back(std::move(item));
+				}
+				return items;
+			}, a_current, a_picked, "Search plugins...");
+		};
+	}
+
+	RE::BSString PlayVoiceLineFunction::GetArgument() const
+	{
+		switch (sourceComponent->Get()) {
+		case kDbvo:
+			return textComponent->GetTextValue();
+		case kDbrev:
+			return dbrevLineComponent->GetArgument();
+		default:
+			return lineComponent->GetArgument();
+		}
+	}
+
+	bool PlayVoiceLineFunction::RunImpl(RE::TESObjectREFR* a_refr, void* a_parentSubMod) const
+	{
+		auto* actor = a_refr ? a_refr->As<RE::Actor>() : nullptr;
+		if (!actor) {
+			logger::warn("PlayVoiceLine: the reference is not an actor to say it");
+			return false;
+		}
+		const auto source = sourceComponent->Get();
+		if (source == kDbvo) {
+			DialoguePlay::PlayPackLine(actor, textComponent->GetTextValue().c_str());
+			return true;
+		}
+		if (source == kDbrev) {
+			auto* form = dbrevLineComponent->GetTESFormValue();
+			auto* topic = form ? form->As<RE::TESTopic>() : nullptr;
+			if (!topic) {
+				logger::warn("PlayVoiceLine: its player topic is not in the load order");
+				return false;
+			}
+			DialoguePlay::PlayDbrevTopic(actor, topic);
+			return true;
+		}
+		auto* form = lineComponent->GetTESFormValue();
+		auto* line = form ? form->As<RE::TESTopicInfo>() : nullptr;
+		if (!line) {
+			logger::warn("PlayVoiceLine: its line is not a dialogue line in the load order");
+			return false;
+		}
+		auto* voiceForm = voiceComponent->GetTESFormValue();
+		DialoguePlay::Play(actor, line, voiceForm ? voiceForm->As<RE::BGSVoiceType>() : nullptr, inHeadComponent->bValue);
+		// Its line fires OnDialogueLine, not on the clip that said it
+		if (auto* clip = dynamic_cast<const Clip*>(static_cast<SubMod*>(a_parentSubMod)); clip && line->parentTopic) {
+			ClipPlayer::NoteSaid(a_refr, line->parentTopic->GetFormID(), clip);
+		}
+		ClipPlayer::Queue(a_refr, ClipPlayer::Event::kDialogueLine, line->GetFormID());
 		return true;
 	}
 

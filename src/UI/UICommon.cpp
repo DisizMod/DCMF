@@ -295,7 +295,7 @@ namespace UI::UICommon
 	}
 
 	bool AsyncPicker(const char* a_id, const std::function<std::vector<AsyncPickerGroup>()>& a_groups,
-		std::function<std::vector<PickerItem>(std::uint64_t)> a_items, std::uint64_t a_current, std::uint64_t& a_outValue)
+		std::function<std::vector<PickerItem>(std::uint64_t)> a_items, std::uint64_t a_current, std::uint64_t& a_outValue, const char* a_groupSearchHint)
 	{
 		// Items by picker and group: absent is not asked yet, empty optional is on its way. Written by the main
 		// thread's task, read here on the render thread
@@ -315,6 +315,16 @@ namespace UI::UICommon
 
 		if (ImGui::BeginPopup("##AsyncPicker")) {
 			const float width = ImGui::GetFontSize() * 30.f;
+			// The groups narrowed by their label, when the caller asks for it
+			static std::string groupSearch;
+			if (ImGui::IsWindowAppearing()) {
+				groupSearch.clear();
+			}
+			if (a_groupSearchHint) {
+				ImGui::SetNextItemWidth(width);
+				ImGui::InputTextWithHint("##groupSearch", a_groupSearchHint, &groupSearch);
+			}
+			const bool bGroupSearch = a_groupSearchHint && !groupSearch.empty();
 			if (ImGui::BeginChild("##list", ImVec2(width, ImGui::GetFontSize() * 16.f))) {
 				// The groups, built once when the popup opens, and each opened group's own search
 				static std::vector<AsyncPickerGroup> groups;
@@ -331,11 +341,18 @@ namespace UI::UICommon
 				const std::string* section = nullptr;
 				bool bSectionOpen = true;
 				for (const auto& group : groups) {
+					if (bGroupSearch && !Utils::ContainsStringIgnoreCase(group.label, groupSearch)) {
+						continue;
+					}
 					if (!section || *section != group.section) {
 						if (section && !section->empty() && bSectionOpen) {
 							ImGui::TreePop();
 						}
 						section = &group.section;
+						// Searching, a section holding a match is shown open
+						if (bGroupSearch && !section->empty()) {
+							ImGui::SetNextItemOpen(true);
+						}
 						bSectionOpen = section->empty() || ImGui::TreeNode(section->data());
 					}
 					if (!bSectionOpen) {

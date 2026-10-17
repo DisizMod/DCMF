@@ -1449,7 +1449,7 @@ void RegisteredMod::Parse(rapidjson::Value& a_value)
 	if (IsLoaded()) {
 		ResolveConditionPresets();
 		ModRegistry::GetSingleton().ForEachRegisteredMod([&](RegisteredMod* a_mod) {
-			if (a_mod != this && std::ranges::find(a_mod->GetRequiredMods(), _name) != a_mod->GetRequiredMods().end()) {
+			if (a_mod != this && (a_mod->IsPersonal() || std::ranges::find(a_mod->GetRequiredMods(), _name) != a_mod->GetRequiredMods().end())) {
 				a_mod->ResolveConditionPresets();
 			}
 		});
@@ -1608,7 +1608,7 @@ void RegisteredMod::LoadAll()
 		if (!std::filesystem::exists(folder / "config.json", ec)) {
 			std::filesystem::create_directories(folder, ec);
 			if (std::ofstream file(folder / "config.json", std::ios::binary); file) {
-				file << std::format(R"({{"dcmfVersion": "{}", "name": "Personal", "author": "", "description": "", "modifiers": [], "clips": []}})", Migrations::CurrentVersionText());
+				file << std::format(R"({{"dcmfVersion": "{}", "name": "Personal Modifiers", "author": "", "description": "", "modifiers": [], "clips": []}})", Migrations::CurrentVersionText());
 				logger::info("storage: the empty Personal mod made in {}", folder.string());
 			} else {
 				logger::error("storage: the Personal mod could not be written to {}", folder.string());
@@ -1864,6 +1864,15 @@ Overlays::Slot* RegisteredMod::GetOverlaySlot(std::string_view a_name) const
 
 void RegisteredMod::ForEachRequiredMod(const std::function<void(RegisteredMod*)>& a_func) const
 {
+	// The Personal mod requires every mod: whatever any defines is its to use
+	if (IsPersonal()) {
+		ModRegistry::GetSingleton().ForEachRegisteredMod([&](RegisteredMod* a_mod) {
+			if (a_mod != this) {
+				a_func(a_mod);
+			}
+		});
+		return;
+	}
 	for (const auto& name : _requiredMods) {
 		if (auto* mod = ModRegistry::GetSingleton().GetRegisteredModByName(name); mod && mod != this) {
 			a_func(mod);
