@@ -36,7 +36,7 @@ namespace DialoguePlay
 			Clock::time_point began{};
 			Clock::time_point until{};   // a silent one's end
 			std::string subtitle;        // the current one's text, as put on screen
-		RE::BSSoundHandle voice;     // the spoken one's, as SpeakSound took it
+			RE::BSSoundHandle voice;     // the spoken one's, as SpeakSound took it
 		};
 
 		std::vector<Playing> g_playing;
