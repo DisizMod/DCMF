@@ -896,6 +896,9 @@ namespace Functions
 	{
 		sourceComponent = AddComponent<ChoiceFunctionComponent>("Source", "Vanilla: a dialogue line in a voice type. DBVO: a player line by its text, in the DBVO pack chosen for the save. DBReV: a player line, in the DBReV pack chosen for the character.",
 			std::vector<ChoiceFunctionComponent::Choice>{ { "vanilla", "Vanilla" }, { "dbvo", "DBVO" }, { "dbrev", "DBReV" } });
+		ifTalkingComponent = AddIfTalking(this);
+		// DBReV plays one player line at a time: a second always replaces the first, so Overlap is not offered
+		ifTalkingComponent->lastAllowed = [this]() -> std::size_t { return sourceComponent->Get() == kDbrev ? kReplace : kOverlap; };
 		lineComponent = AddComponent<ShownWhenFunctionComponent<OptionalFormFunctionComponent>>("Line", "The dialogue line to say. Pick lists the topics; opening one reads its lines.", RE::FormType::Info);
 		lineComponent->shownWhen = [this] { return sourceComponent->Get() == kVanilla; };
 		Triggers::SetLinePicker(lineComponent->form);
@@ -930,9 +933,6 @@ namespace Functions
 		dbrevLineComponent = AddComponent<ShownWhenFunctionComponent<OptionalFormFunctionComponent>>("Player topic", "The player topic, which DBReV names its file after. Pick lists the player topics by plugin, those the character's DBReV pack has not recorded greyed.", RE::FormType::Dialogue);
 		dbrevLineComponent->shownWhen = [this] { return sourceComponent->Get() == kDbrev; };
 		Triggers::SetDbrevTopicPicker(dbrevLineComponent->form);
-		ifTalkingComponent = AddIfTalking(this);
-		// DBReV plays one player line at a time: a second always replaces the first, so Overlap is not offered
-		ifTalkingComponent->lastAllowed = [this]() -> std::size_t { return sourceComponent->Get() == kDbrev ? kReplace : kOverlap; };
 	}
 
 	RE::BSString PlayVoiceLineFunction::GetArgument() const
