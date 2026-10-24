@@ -501,16 +501,21 @@ namespace AnimationGraph
 		logger::info("animations: OAR's animations interface {}", g_oar ? "found" : "not found; replacers are not told apart");
 	}
 
+	void ReadListened()
+	{
+		static std::uint32_t built = 0;
+		if (const auto generation = Triggers::Generation(); generation != built) {
+			built = generation;
+			g_listened.store(std::make_shared<const std::unordered_set<std::string>>(Listened()));
+		}
+	}
+
 	void Flush()
 	{
 		// Two frames old at least, so a swap still between its deactivation and its activation on another thread is not
 		// taken for an end
 		const auto frame = ++g_frame;
 
-		// The event names listened for, again about once a second, so an edit or a mod reloaded is heard
-		if (frame % 60 == 1) {
-			g_listened.store(std::make_shared<const std::unordered_set<std::string>>(Listened()));
-		}
 		std::vector<Ending> ended;
 		{
 			std::scoped_lock guard(g_lock);

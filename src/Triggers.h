@@ -280,6 +280,11 @@ namespace Triggers
 
 	[[nodiscard]] const std::vector<std::string>& GetTriggerTypeNames();
 
+	// Any thread: a trigger was added, edited or removed, or the mods holding them changed
+	void Changed();
+	// Any thread: goes up with each change, for a filter built from the triggers to know it is out of date
+	[[nodiscard]] std::uint32_t Generation();
+
 	// A trigger from its JSON, by its "type"; null for a type nothing registered
 	[[nodiscard]] std::unique_ptr<TriggerBase> CreateTriggerFromJson(const rapidjson::Value& a_value);
 

@@ -36,6 +36,9 @@ namespace DialoguePlay
 	// Any thread: whether a line DCMF plays has the actor talking now, its own audio or a silent read, not one heard in head
 	[[nodiscard]] bool Talking(RE::FormID a_actor);
 
+	// Main thread: the lines DCMF plays for the actor cut short; false, and nothing cut, when it is saying a line DCMF did not start
+	bool Stop(RE::Actor* a_actor);
+
 	// Main thread: the character's DBReV pack, empty when it has none in DBReV's format; none yet while DBReV is being asked
 	[[nodiscard]] std::optional<std::string> DbrevPack();
 

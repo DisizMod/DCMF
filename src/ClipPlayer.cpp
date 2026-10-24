@@ -379,6 +379,82 @@ namespace ClipPlayer
 			}
 		}
 
+		// What the triggers listen for; read on any thread, rebuilt on the main once a trigger changed
+		struct Listened
+		{
+			std::unordered_set<std::string> modEvents;  // OnModEvent's names, lowercase
+			std::unordered_set<RE::FormID> lines;       // a Vanilla OnDialogueLine's line
+		};
+		std::atomic<std::shared_ptr<const Listened>> g_listened;
+
+		std::string Lowered(std::string a_text)
+		{
+			std::ranges::transform(a_text, a_text.begin(), [](char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); });
+			return a_text;
+		}
+
+		Listened Listen()
+		{
+			Listened out;
+			const auto collect = [&](std::unique_ptr<Triggers::TriggerBase>& a_trigger) {
+				if (auto* modEvent = dynamic_cast<Triggers::OnModEventTrigger*>(a_trigger.get()); modEvent && !modEvent->IsDisabled()) {
+					if (auto name = Lowered(std::string(modEvent->event->value.GetValue())); !name.empty()) {
+						out.modEvents.insert(std::move(name));
+					}
+				}
+				if (auto* line = dynamic_cast<Triggers::OnDialogueLineTrigger*>(a_trigger.get()); line && !line->IsDisabled() && line->GetSource() == Triggers::OnDialogueLineTrigger::kVanilla) {
+					if (auto* info = line->topicInfo->value.GetValue()) {
+						out.lines.insert(info->GetFormID());
+					}
+				}
+				return RE::BSVisit::BSVisitControl::kContinue;
+			};
+			ModRegistry::GetSingleton().ForEachRegisteredMod([&](RegisteredMod* a_mod) {
+				a_mod->ForEachSubMod([&](SubMod* a_subMod) {
+					if (a_subMod->GetKind() == SubModKind::kClip) {
+						static_cast<Clip*>(a_subMod)->GetTriggerSet()->ForEach(collect);
+					}
+					return RE::BSVisit::BSVisitControl::kContinue;
+				});
+				a_mod->ForEachTriggerPreset([&](Triggers::TriggerPreset* a_preset) {
+					a_preset->ForEach(collect);
+					return RE::BSVisit::BSVisitControl::kContinue;
+				});
+			});
+			return out;
+		}
+
+		// A form's ID read where the pointer may be anything: false when it cannot be read
+		bool ReadFormID(const RE::TESForm* a_form, RE::FormID& a_id)
+		{
+			__try {
+				a_id = a_form->formID;
+				return true;
+			} __except (EXCEPTION_EXECUTE_HANDLER) {
+				return false;
+			}
+		}
+
+		// A mod event's sender when it is a form the game knows; some plugins fill the field with something else
+		RE::TESForm* SenderOf(const SKSE::ModCallbackEvent& a_event)
+		{
+			auto* sender = a_event.sender;
+			if (!sender) {
+				return nullptr;
+			}
+			RE::FormID id = 0;
+			if (ReadFormID(sender, id) && RE::TESForm::LookupByID(id) == sender) {
+				return sender;
+			}
+			static std::mutex lock;
+			static std::unordered_set<std::string> said;
+			std::scoped_lock guard(lock);
+			if (said.insert(a_event.eventName.c_str()).second) {
+				logger::warn("clips: mod event '{}' came with a sender that is not a form ({:p}); it fires for the player, as with no sender", a_event.eventName.c_str(), static_cast<const void*>(sender));
+			}
+			return nullptr;
+		}
+
 		class Sink :
 			public RE::BSTEventSink<RE::TESHitEvent>,
 			public RE::BSTEventSink<RE::TESDeathEvent>,
@@ -389,8 +465,11 @@ namespace ClipPlayer
 			// The actor that sent it, else the player: a quest's event is about the player
 			RE::BSEventNotifyControl ProcessEvent(const SKSE::ModCallbackEvent* a_event, RE::BSTEventSource<SKSE::ModCallbackEvent>*) override
 			{
-				if (a_event && !a_event->eventName.empty()) {
-					RE::TESObjectREFR* actor = a_event->sender ? a_event->sender->As<RE::Actor>() : nullptr;
+				// Only an event some trigger listens for is read at all
+				const auto listened = g_listened.load();
+				if (a_event && !a_event->eventName.empty() && listened && listened->modEvents.contains(Lowered(a_event->eventName.c_str()))) {
+					auto* sender = SenderOf(*a_event);
+					RE::TESObjectREFR* actor = sender ? sender->As<RE::Actor>() : nullptr;
 					if (!actor) {
 						actor = RE::PlayerCharacter::GetSingleton();
 					}
@@ -420,7 +499,10 @@ namespace ClipPlayer
 			{
 				if (a_event && a_event->speakerRef && a_event->type == RE::TESTopicInfoEvent::TopicInfoEventType::kTopicBegin) {
 					NoteRecentLine(a_event->speakerRef->GetFormID(), a_event->topicInfoFormID);
-					Queue(a_event->speakerRef.get(), Event::kDialogueLine, a_event->topicInfoFormID);
+					// Queued only when some trigger listens for the line
+					if (const auto listened = g_listened.load(); listened && listened->lines.contains(a_event->topicInfoFormID)) {
+						Queue(a_event->speakerRef.get(), Event::kDialogueLine, a_event->topicInfoFormID);
+					}
 				}
 				return RE::BSEventNotifyControl::kContinue;
 			}
@@ -442,6 +524,15 @@ namespace ClipPlayer
 			modEvents->AddEventSink(&sink);
 		} else {
 			logger::error("clips: no SKSE mod event source; OnModEvent triggers never fire");
+		}
+	}
+
+	void ReadListened()
+	{
+		static std::uint32_t built = 0;
+		if (const auto generation = Triggers::Generation(); generation != built) {
+			built = generation;
+			g_listened.store(std::make_shared<const Listened>(Listen()));
 		}
 	}
 

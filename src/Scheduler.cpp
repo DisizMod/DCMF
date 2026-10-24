@@ -15,6 +15,7 @@
 #include "Resources.h"
 #include "scan/Scan.h"
 #include "Settings.h"
+#include "Triggers.h"
 #include "UI/UIManager.h"
 
 #include <algorithm>
@@ -172,6 +173,15 @@ namespace Scheduler
 				// Menu Studio shows the character in the inventory: with its patch, the tick runs on there, so an equip blends
 				if (!Settings::bPatchMenuStudio || !ui->IsMenuOpen(RE::InventoryMenu::MENU_NAME)) {
 					return "game is paused";
+				}
+			}
+
+			// Time frozen without a pausing menu, as SKSE Menu Framework's window does; the inventory runs on with Menu Studio's patch
+			if (auto* main = RE::Main::GetSingleton()) {
+				auto* ui = RE::UI::GetSingleton();
+				const bool bInventory = ui && ui->IsMenuOpen(RE::InventoryMenu::MENU_NAME);
+				if (main->GetRuntimeData().freezeTime && !(Settings::bPatchMenuStudio && bInventory)) {
+					return "time is frozen";
 				}
 			}
 
@@ -422,6 +432,7 @@ namespace Scheduler
 	{
 		g_needsCompile = true;
 		Resolve::ForgetDraws();
+		Triggers::Changed();
 	}
 
 	std::optional<RowAnswer> AnswerFor(const void* a_owner, const void* a_condition)
@@ -455,6 +466,10 @@ namespace Scheduler
 	void Advance(float a_realDeltaSeconds)
 	{
 		Timing::FrameSample sample;
+
+		// What the triggers listen for, read again once one changed, paused or not
+		AnimationGraph::ReadListened();
+		ClipPlayer::ReadListened();
 
 		const char* closed = nullptr;
 		{

@@ -2103,7 +2103,9 @@ namespace UI
 						pos.x += style.FramePadding.x;
 						pos.y += style.FramePadding.y;
 						ImGui::PushID(clip->GetTriggerSet());
-						DrawTriggerSet(clip->GetTriggerSet(), a_subMod, _editMode, true, pos);
+						if (DrawTriggerSet(clip->GetTriggerSet(), a_subMod, _editMode, true, pos)) {
+							Triggers::Changed();
+						}
 						ImGui::PopID();
 						ImGui::Unindent();
 						ImGui::Spacing();

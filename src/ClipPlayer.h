@@ -45,6 +45,9 @@ namespace ClipPlayer
 	// Main thread, once the game's data is loaded: the hit, death and dialogue events listened to
 	void Install();
 
+	// Main thread, every frame: the mod events and dialogue lines the triggers listen for, read again once a trigger changed
+	void ReadListened();
+
 	// Any thread: an event on an actor, queued for its next tick
 	void Queue(RE::TESObjectREFR* a_refr, Event a_event, RE::FormID a_topicInfo = 0);
 

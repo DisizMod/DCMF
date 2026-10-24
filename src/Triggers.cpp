@@ -713,6 +713,21 @@ namespace Triggers
 		return nullptr;
 	}
 
+	namespace
+	{
+		std::atomic<std::uint32_t> g_generation{ 1 };
+	}
+
+	void Changed()
+	{
+		++g_generation;
+	}
+
+	std::uint32_t Generation()
+	{
+		return g_generation.load();
+	}
+
 	const std::vector<std::string>& GetTriggerTypeNames()
 	{
 		return TypeNames();

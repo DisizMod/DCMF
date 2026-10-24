@@ -20,6 +20,9 @@ namespace AnimationGraph
 	// Main thread, every frame: the clips deactivated a couple of frames ago and not activated again sent as ended
 	void Flush();
 
+	// Main thread, every frame: the event names OnAnimationEvent listens for, read again once a trigger changed
+	void ReadListened();
+
 	// Main thread: whether the ref plays a clip the value names
 	[[nodiscard]] bool IsPlaying(RE::TESObjectREFR* a_refr, const Components::AnimationValue& a_value);
 

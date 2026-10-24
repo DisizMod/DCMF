@@ -36,6 +36,7 @@ namespace DialoguePlay
 			Clock::time_point began{};
 			Clock::time_point until{};   // a silent one's end
 			std::string subtitle;        // the current one's text, as put on screen
+		RE::BSSoundHandle voice;     // the spoken one's, as SpeakSound took it
 		};
 
 		std::vector<Playing> g_playing;
@@ -179,7 +180,23 @@ namespace DialoguePlay
 					a_playing.bSpeaking = false;
 				}
 			} else if (a_playing.bSpeaking) {
+				// The voice handle SpeakSound takes, kept so the line can be cut short
+				auto* process = a_actor->GetActorRuntimeData().currentProcess;
+				auto* high = process ? process->high : nullptr;
+				std::array<std::uint32_t, 2> before{};
+				for (std::size_t i = 0; high && i < before.size(); ++i) {
+					before[i] = high->soundHandles[i].soundID;
+				}
 				Speak(a_actor, response.voice);
+				a_playing.voice = {};
+				for (std::size_t i = 0; high && i < before.size(); ++i) {
+					if (high->soundHandles[i].soundID != before[i] && high->soundHandles[i].IsValid()) {
+						a_playing.voice = high->soundHandles[i];
+					}
+				}
+				if (!a_playing.voice.IsValid()) {
+					logger::warn("dialogue: {:08X} '{}': no voice handle seen; Replace cannot cut it short", a_actor->GetFormID(), response.voice);
+				}
 			}
 			a_playing.until = a_playing.began + ReadingTime(response.text);
 			a_playing.subtitle = response.text;
@@ -779,6 +796,34 @@ namespace DialoguePlay
 			g_playing.push_back(std::move(playing));
 			RefreshTalking();
 		}
+	}
+
+	bool Stop(RE::Actor* a_actor)
+	{
+		const auto handle = a_actor->GetHandle();
+		// A line another mod voices, or the engine's own, is not DCMF's to cut
+		if (a_actor->IsPlayerRef() && DbrevSpeaking()) {
+			return false;
+		}
+		if (const auto it = g_talkingUntil.find(a_actor->GetFormID()); it != g_talkingUntil.end() && it->second > std::chrono::steady_clock::now()) {
+			return false;
+		}
+		const bool bOurs = std::ranges::any_of(g_playing, [&](const Playing& a_playing) { return a_playing.actor == handle && a_playing.bSpeaking && !a_playing.bInHead; });
+		if (Actor_IsTalking(a_actor) && !bOurs) {
+			return false;
+		}
+		std::erase_if(g_playing, [&](Playing& a_playing) {
+			if (a_playing.actor != handle) {
+				return false;
+			}
+			if (a_playing.bSpeaking) {
+				(a_playing.bInHead ? a_playing.sound : a_playing.voice).Stop();
+			}
+			HideSubtitle(a_playing.actor, a_playing.subtitle);
+			return true;
+		});
+		RefreshTalking();
+		return true;
 	}
 
 	void Play(RE::Actor* a_actor, RE::TESTopicInfo* a_info, const RE::BGSVoiceType* a_voice, bool a_bInHead)

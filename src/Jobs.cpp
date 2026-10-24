@@ -134,11 +134,13 @@ namespace Jobs
 	void RemoveTriggerRowJob::Run()
 	{
 		triggerSet->Remove(trigger);
+		Triggers::Changed();
 	}
 
 	void ClearTriggerSetJob::Run()
 	{
 		triggerSet->Clear();
+		Triggers::Changed();
 	}
 
 	void RemoveTriggerPresetJob::Run()

@@ -180,12 +180,13 @@ namespace Functions
 		[[nodiscard]] bool IsValid() const override { return true; }
 		[[nodiscard]] bool IsShown() const override { return !shownWhen || shownWhen(); }
 
-		// The choice in effect: one before the first allowed counts as the first allowed
+		// The choice in effect: one before the first allowed counts as the first allowed, one past the last as the last
 		[[nodiscard]] std::size_t Get() const;
 
 		std::vector<Choice> choices;
 		std::size_t index = 0;
 		std::function<std::size_t()> firstAllowed;
+		std::function<std::size_t()> lastAllowed;
 		std::function<bool()> shownWhen;
 	};
 
@@ -306,6 +307,7 @@ namespace Functions
 
 		FormFunctionComponent* topicComponent;
 		BoolFunctionComponent* inHeadComponent;
+		ChoiceFunctionComponent* ifTalkingComponent;
 
 	protected:
 		bool RunImpl(RE::TESObjectREFR* a_refr, void* a_parentSubMod) const override;
@@ -334,6 +336,7 @@ namespace Functions
 		ShownWhenFunctionComponent<BoolFunctionComponent>* inHeadComponent;
 		ShownWhenFunctionComponent<TextFunctionComponent>* textComponent;
 		ShownWhenFunctionComponent<OptionalFormFunctionComponent>* dbrevLineComponent;
+		ChoiceFunctionComponent* ifTalkingComponent;
 
 	protected:
 		bool RunImpl(RE::TESObjectREFR* a_refr, void* a_parentSubMod) const override;

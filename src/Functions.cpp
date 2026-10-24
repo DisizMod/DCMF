@@ -29,6 +29,38 @@ namespace Functions
 			std::uniform_real_distribution<float> distribution(a_min, a_max);
 			return distribution(generator);
 		}
+
+		// What a line does when the actor is saying one already, Skip first as the default
+		enum IfTalking : std::size_t
+		{
+			kSkip,
+			kReplace,
+			kOverlap
+		};
+
+		ChoiceFunctionComponent* AddIfTalking(FunctionBase* a_function)
+		{
+			return a_function->AddComponent<ChoiceFunctionComponent>("If talking", "What happens when the ref is saying a line already. Skip: the new line is not said. Replace: the line DCMF is playing is cut short and the new one said; a line DCMF did not start cannot be cut, and the new one is not said. Overlap: both are heard.",
+				std::vector<ChoiceFunctionComponent::Choice>{ { "skip", "Skip" }, { "replace", "Replace" }, { "overlap", "Overlap" } });
+		}
+
+		// Room made for a new line as If talking says; false when it is not to be said
+		bool MakeRoom(RE::Actor* a_actor, std::size_t a_ifTalking, std::string_view a_function)
+		{
+			const bool bTalking = Actor_IsTalking(a_actor) || DialoguePlay::Talking(a_actor->GetFormID()) || (a_actor->IsPlayerRef() && DialoguePlay::DbrevSpeaking());
+			if (!bTalking || a_ifTalking == kOverlap) {
+				return true;
+			}
+			if (a_ifTalking == kSkip) {
+				logger::info("{}: {:08X} is talking already; the line is skipped", a_function, a_actor->GetFormID());
+				return false;
+			}
+			if (!DialoguePlay::Stop(a_actor)) {
+				logger::info("{}: {:08X} is saying a line DCMF did not start, which it cannot cut short; the line is skipped", a_function, a_actor->GetFormID());
+				return false;
+			}
+			return true;
+		}
 	}
 
 	void RegisterFunctions()
@@ -427,12 +459,13 @@ namespace Functions
 	bool ChoiceFunctionComponent::DisplayInUI(bool a_bEditable, float a_firstColumnWidthPercent)
 	{
 		const auto first = firstAllowed ? firstAllowed() : 0;
+		const auto last = lastAllowed ? lastAllowed() : choices.size() - 1;
 		int at = static_cast<int>(Get());
 		bool bEdited = false;
 		ImGui::PushID(this);
 		ImGui::BeginDisabled(!a_bEditable);
 		ImGui::SetNextItemWidth(UI::UICommon::FirstColumnWidth(a_firstColumnWidthPercent));
-		if (ImGui::SliderInt("##choice", &at, static_cast<int>(first), static_cast<int>(choices.size()) - 1, choices[at].label.data()) && at >= static_cast<int>(first)) {
+		if (ImGui::SliderInt("##choice", &at, static_cast<int>(first), static_cast<int>(last), choices[at].label.data()) && at >= static_cast<int>(first) && at <= static_cast<int>(last)) {
 			index = static_cast<std::size_t>(at);
 			bEdited = true;
 		}
@@ -444,7 +477,8 @@ namespace Functions
 	std::size_t ChoiceFunctionComponent::Get() const
 	{
 		const auto first = firstAllowed ? firstAllowed() : 0;
-		return (std::max)(index, first);
+		const auto last = lastAllowed ? lastAllowed() : choices.size() - 1;
+		return (std::min)((std::max)(index, first), last);
 	}
 
 	namespace
@@ -896,6 +930,9 @@ namespace Functions
 		dbrevLineComponent = AddComponent<ShownWhenFunctionComponent<OptionalFormFunctionComponent>>("Player topic", "The player topic, which DBReV names its file after. Pick lists the player topics by plugin, those the character's DBReV pack has not recorded greyed.", RE::FormType::Dialogue);
 		dbrevLineComponent->shownWhen = [this] { return sourceComponent->Get() == kDbrev; };
 		Triggers::SetDbrevTopicPicker(dbrevLineComponent->form);
+		ifTalkingComponent = AddIfTalking(this);
+		// DBReV plays one player line at a time: a second always replaces the first, so Overlap is not offered
+		ifTalkingComponent->lastAllowed = [this]() -> std::size_t { return sourceComponent->Get() == kDbrev ? kReplace : kOverlap; };
 	}
 
 	RE::BSString PlayVoiceLineFunction::GetArgument() const
@@ -922,6 +959,15 @@ namespace Functions
 		auto* clip = dynamic_cast<const Clip*>(static_cast<SubMod*>(a_parentSubMod));
 		if ((source == kDbvo || source == kDbrev) && !actor->IsPlayerRef()) {
 			logger::warn("PlayVoiceLine: {:08X} is not the player; a voice pack's line is the player's alone", actor->GetFormID());
+			return false;
+		}
+		if (ifTalkingComponent->index != ifTalkingComponent->Get()) {
+			static std::unordered_set<const void*> said;
+			if (said.insert(this).second) {
+				logger::warn("PlayVoiceLine: a DBReV line cannot overlap, DBReV playing one at a time; its If talking acts as {}", ifTalkingComponent->choices[ifTalkingComponent->Get()].label);
+			}
+		}
+		if (!MakeRoom(actor, ifTalkingComponent->Get(), "PlayVoiceLine")) {
 			return false;
 		}
 		if (source == kDbvo) {
@@ -1018,6 +1064,7 @@ namespace Functions
 			}, a_current, a_picked);
 		};
 		inHeadComponent = AddComponent<BoolFunctionComponent>("In head", "Spoken in the player's head, as a thought, rather than from the ref.");
+		ifTalkingComponent = AddIfTalking(this);
 	}
 
 	bool PlayDialogueFunction::RunImpl(RE::TESObjectREFR* a_refr, void* a_parentSubMod) const
@@ -1027,8 +1074,7 @@ namespace Functions
 			logger::warn("PlayDialogue: {}", !a_refr ? "no reference to say it" : "its topic is not a topic in the load order");
 			return false;
 		}
-		if (auto* actor = a_refr->As<RE::Actor>(); actor && Actor_IsTalking(actor)) {
-			logger::info("PlayDialogue: {:08X} is talking already; topic {:08X} not said", a_refr->GetFormID(), topic->GetFormID());
+		if (auto* actor = a_refr->As<RE::Actor>(); actor && !MakeRoom(actor, ifTalkingComponent->Get(), "PlayDialogue")) {
 			return false;
 		}
 		auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
