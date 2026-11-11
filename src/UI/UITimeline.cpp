@@ -361,7 +361,7 @@ namespace UI
 				const float mouseTime = (ImGui::GetMousePos().x - (origin.x + kLabelWidth)) / state.pixelsPerSecond;
 				state.pixelsPerSecond = std::clamp(state.pixelsPerSecond * (wheel > 0.f ? 1.25f : 0.8f), 10.f, 4000.f);
 				ImGui::SetScrollX((std::max)(mouseTime * state.pixelsPerSecond + kLabelWidth - (ImGui::GetMousePos().x - childPos.x), 0.f));
-			} else if (state.bScroll) {
+			} else if (state.bScroll && !ImGui::GetIO().KeyShift) {
 				ImGui::SetScrollX((std::max)(ImGui::GetScrollX() - wheel * 60.f, 0.f));
 			} else {
 				ImGui::SetScrollY((std::max)(ImGui::GetScrollY() - wheel * 40.f, 0.f));
@@ -400,6 +400,10 @@ namespace UI
 		// Right of the labels, which the corner covers
 		const ImVec2 clipMax(childPos.x + ImGui::GetWindowWidth(), childPos.y + ImGui::GetWindowHeight());
 		draw->PushClipRect(ImVec2(labelX + kLabelWidth, childPos.y), clipMax, true);
+		// The times in view: frames, keys and curves outside them are neither drawn nor hit-tested
+		const float visibleFrom = timeOf(labelX + kLabelWidth) - 0.1f;
+		const float visibleTo = timeOf(clipMax.x) + 0.1f;
+		const auto firstInView = [&](float a_step) { return x0 + (std::max)(0.f, std::floor((labelX + kLabelWidth - x0) / a_step)) * a_step; };
 		draw->AddRectFilled(ImVec2(x0 - kLabelWidth, rulerTop), ImVec2(sheetRight, rulerBottom), colRuler);
 		const float step = TickStep(state.pixelsPerSecond);
 		for (float t = 0.f; t <= span + 1e-3f; t += step) {
@@ -424,6 +428,10 @@ namespace UI
 		// ---- frame handles, and their holds
 		bool bResort = false;
 		for (auto& keyframe : a_track.keyframes) {
+			// Out of view, unless it is the one being dragged
+			if ((keyframe->time > visibleTo || keyframe->time + (keyframe->bHold ? keyframe->holdTime : 0.f) < visibleFrom) && state.dragging != keyframe.get()) {
+				continue;
+			}
 			const float x = xOf(keyframe->time);
 			const bool bSelected = state.selected == keyframe.get();
 			draw->AddLine(ImVec2(x, rulerBottom), ImVec2(x, sheetBottom), colFrame);
@@ -510,6 +518,9 @@ namespace UI
 		float y = rowsTop;
 		int rowIndex = 0;
 		std::string heading;
+		// Every row's keys at once, read in place
+		const auto allKeys = ClipPlayer::AllKeysOf(a_track);
+		const ClipPlayer::ChannelKeys noKeys{};
 		for (const auto& row : rows) {
 			if (!row.id.IsValid()) {
 				// A category's heading: a band across the sheet, clicked to fold its rows away
@@ -539,6 +550,11 @@ namespace UI
 			const float bottom = y + height;
 			const float centre = (top + bottom) * 0.5f;
 			y = bottom;
+			// Scrolled out of view: its stripe parity kept, nothing else done
+			if (bottom < rulerBottom || top > clipMax.y) {
+				++rowIndex;
+				continue;
+			}
 			if (rowIndex++ % 2 == 1) {
 				draw->AddRectFilled(ImVec2(x0 - kLabelWidth, top), ImVec2(sheetRight, bottom), colRow);
 			}
@@ -553,7 +569,8 @@ namespace UI
 			const float rest = RestOf(entry);
 
 			// Between the keys: what the run has the channel at, coloured by where it is; the keys read once for the row
-			const auto keys = ClipPlayer::KeysOf(a_track, row.id);
+			const auto found = allKeys->channels.find(row.id.raw);
+			const auto& keys = found != allKeys->channels.end() ? found->second : noKeys;
 
 			// A number's curve, drawn across the channel's own range, the same whatever the keys do
 			struct Sample
@@ -566,7 +583,7 @@ namespace UI
 			float low = entry.low;
 			float high = entry.high;
 			if (entry.type == Apply::ValueType::kNumber) {
-				for (float x = x0; x <= xOf(length) + 0.5f; x += 3.f) {
+				for (float x = firstInView(3.f); x <= (std::min)(xOf(length) + 0.5f, clipMax.x + 3.f); x += 3.f) {
 					const float t = (std::min)(timeOf(x), length);
 					const auto [value, phase] = ClipPlayer::NumberAt(keys, t, rest, rest, refr);
 					if (phase == ClipPlayer::Phase::kNone) {
@@ -606,7 +623,7 @@ namespace UI
 			} else if (entry.type == Apply::ValueType::kColour) {
 				// From and back to the reference actor's own colour, as a run with no modifier's colour goes
 				const auto own = ClipPlayer::OwnColour(refr, row.id);
-				for (float x = x0; x < xOf(length); x += 4.f) {
+				for (float x = firstInView(4.f); x < (std::min)(xOf(length), clipMax.x + 4.f); x += 4.f) {
 					const auto [value, phase] = ClipPlayer::ColourAt(keys, timeOf(x), own, own);
 					if (value) {
 						draw->AddRectFilled(ImVec2(x, centre - 6.f), ImVec2(x + 4.f, centre + 6.f), faded(ImGui::ColorConvertFloat4ToU32(ImVec4(value->red, value->green, value->blue, 1.f))));
@@ -628,7 +645,7 @@ namespace UI
 					draw->AddText(ImVec2(xOf(from) + 8.f, centre - lineHeight * 0.5f), faded(colText), current->GetArgument().data());
 					draw->PopClipRect();
 				};
-				for (float x = x0; x <= xOf(length) + 0.5f; x += 3.f) {
+				for (float x = firstInView(3.f); x <= (std::min)(xOf(length) + 0.5f, clipMax.x + 3.f); x += 3.f) {
 					const float t = (std::min)(timeOf(x), length);
 					auto* inForce = ClipPlayer::StepAt(keys, t);
 					if (inForce != current) {
@@ -640,13 +657,11 @@ namespace UI
 				close(length);
 			}
 
-			// The keys: a diamond on each frame that sets the channel, hollow where an earlier hold bars it
-			for (auto& keyframe : a_track.keyframes) {
-				auto* key = RowOf(*keyframe, row.id);
-				if (!key || key->IsDisabled()) {
-					continue;
-				}
-				const bool bBarred = a_clip->HeldBy(a_track, *keyframe, row.id) != nullptr;
+			// The keys: a diamond on each frame that sets the channel, hollow where an earlier hold bars it; those in view
+			const auto drawKey = [&](const Keyframe* a_frame, Channels::Channel* a_key, bool a_bBarred) {
+				auto* keyframe = const_cast<Keyframe*>(a_frame);
+				auto* key = a_key;
+				const bool bBarred = a_bBarred;
 				const float x = xOf(keyframe->time);
 				float cy = centre;
 				if (auto* number = dynamic_cast<Channels::NumberChannel*>(key); number && entry.type == Apply::ValueType::kNumber) {
@@ -654,18 +669,18 @@ namespace UI
 				}
 				// Under the ruler: neither drawn nor clicked through it
 				if (cy - 6.f < rulerBottom) {
-					continue;
+					return;
 				}
-				ImGui::PushID(keyframe.get());
+				ImGui::PushID(keyframe);
 				ImGui::PushID(static_cast<int>(row.id.raw));
 				ImGui::SetCursorScreenPos(ImVec2(x - 6.f, cy - 6.f));
 				ImGui::InvisibleButton("##key", ImVec2(12.f, 12.f));
 				const bool bKeyHovered = ImGui::IsItemHovered();
 				if (ImGui::IsItemClicked()) {
-					state.selected = keyframe.get();
+					state.selected = keyframe;
 					state.bFrameOpen = true;
 				}
-				const ImU32 colour = faded(state.selected == keyframe.get() ? colSelected : bKeyHovered ? colText : colHandle);
+				const ImU32 colour = faded(state.selected == keyframe ? colSelected : bKeyHovered ? colText : colHandle);
 				const ImVec2 points[4]{ ImVec2(x, cy - 5.f), ImVec2(x + 5.f, cy), ImVec2(x, cy + 5.f), ImVec2(x - 5.f, cy) };
 				if (bBarred) {
 					draw->AddPolyline(points, 4, colour, ImDrawFlags_Closed, 1.5f);
@@ -677,6 +692,15 @@ namespace UI
 				}
 				ImGui::PopID();
 				ImGui::PopID();
+			};
+			const auto firstKey = std::ranges::lower_bound(keys.keys, visibleFrom, {}, &ClipPlayer::ChannelKey::time);
+			for (auto it = firstKey; it != keys.keys.end() && it->time <= visibleTo; ++it) {
+				drawKey(it->keyframe, it->row, false);
+			}
+			for (const auto& [frame, key] : keys.barred) {
+				if (frame->time >= visibleFrom && frame->time <= visibleTo) {
+					drawKey(frame, key, true);
+				}
 			}
 		}
 		if (claims.empty()) {

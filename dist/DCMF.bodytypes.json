@@ -165,10 +165,33 @@
   ],
   "heads": [
     {
+      "name": "vanilla",
+      "uv": "Vanilla",
+      "matches": [],
+      "mouth": [
+        "FemaleMouthHumanoidDefault",
+        "MaleMouthHumanoidDefault",
+        "ChildMouth",
+        "FemaleMouthOrc",
+        "MaleMouthOrc1",
+        "MaleMouthDremora",
+        "BSKMaleMouthHumanoidDefault"
+      ]
+    },
+    {
       "name": "High Poly Head",
       "uv": "Vanilla",
       "matches": [
         "kl/high poly head/"
+      ],
+      "mouth": [
+        "FemaleMouthHumanoidDefault",
+        "MaleMouthHumanoidDefault",
+        "ChildMouth",
+        "FemaleMouthOrc",
+        "MaleMouthOrc1",
+        "MaleMouthDremora",
+        "BSKMaleMouthHumanoidDefault"
       ]
     },
     {
@@ -176,6 +199,10 @@
       "uv": "UBE",
       "matches": [
         "!ube/head/"
+      ],
+      "mouth": [
+        "00UBE_FemaleMouth",
+        "00UBE_FemaleMouthVamp"
       ]
     },
     {
@@ -183,6 +210,11 @@
       "uv": "COtR",
       "matches": [
         "!cor/head/"
+      ],
+      "mouth": [
+        "00DZB_FemaleMouth",
+        "00DZB_FemaleMouthVamp",
+        "00DZB_MaleMouthHumanoid"
       ]
     },
     {
@@ -190,6 +222,10 @@
       "uv": "Khajiit",
       "matches": [
         "headkhajiit.nif"
+      ],
+      "mouth": [
+        "FemaleMouthKhajiit",
+        "MaleMouthKhajiit"
       ]
     },
     {
@@ -197,6 +233,10 @@
       "uv": "Argonian",
       "matches": [
         "headargonian.nif"
+      ],
+      "mouth": [
+        "FemaleMouthArgonian",
+        "MaleMouthArgonian"
       ]
     }
   ]

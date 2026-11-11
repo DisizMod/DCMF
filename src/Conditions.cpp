@@ -4554,7 +4554,14 @@ namespace Conditions
 		}
 		const auto key = BuiltinResources::TextSet("dcmf.channelIs." + KeyOfText(value.channel), "The channel's value on the actor as DCMF last applied it.", [id](RE::TESObjectREFR* a_refr, std::vector<std::string>& a_out) {
 			if (auto held = ChannelKey(a_refr, id); !held.empty()) {
-				a_out.push_back(std::move(held));
+				// A skin holds every set merged: each is the channel's value
+				if (id.GetKind() == Apply::Kind::kSkin) {
+					for (auto& set : Apply::SkinSetsOf(held)) {
+						a_out.push_back(std::move(set));
+					}
+				} else {
+					a_out.push_back(std::move(held));
+				}
 			}
 		});
 		return a_builder.HasAny(a_builder.ResourceSet(key), { Resources::TextKey(wanted) });
@@ -4571,7 +4578,7 @@ namespace Conditions
 
 	Program::Expr HasBoneCondition::Compile(Program::Builder& a_builder) const
 	{
-		const auto key = BuiltinResources::TextSet("dcmf.bones", "The bones a mesh on the actor's loaded 3D is skinned to, and the nodes above them.", [](RE::TESObjectREFR* a_refr, std::vector<std::string>& a_out) {
+		const auto key = BuiltinResources::TextSet("dcmf.bones", "The scanned bones the actor's loaded 3D has.", [](RE::TESObjectREFR* a_refr, std::vector<std::string>& a_out) {
 			const auto state = a_refr ? ActorState::Get(a_refr->GetHandle()) : nullptr;
 			if (!state) {
 				return;

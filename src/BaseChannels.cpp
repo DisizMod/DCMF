@@ -754,6 +754,51 @@ namespace Channels
 		return std::string(kBlendModes[static_cast<std::size_t>(mode)]);
 	}
 
+	namespace
+	{
+		constexpr std::array kLayerModes{ "overwrite"sv, "merge"sv };
+		constexpr std::array kLayerModeLabels{ "Overwrite"sv, "Merge"sv };
+	}
+
+	void LayerChannelComponent::Parse(const rapidjson::Value& a_value)
+	{
+		if (a_value.IsString()) {
+			FromName(kLayerModes, a_value.GetString(), mode);
+		}
+	}
+
+	rapidjson::Value LayerChannelComponent::Serialize([[maybe_unused]] rapidjson::Document::AllocatorType& a_allocator) const
+	{
+		const auto name = kLayerModes[static_cast<std::size_t>(mode)];
+		return rapidjson::Value(rapidjson::StringRef(name.data(), name.length()));
+	}
+
+	bool LayerChannelComponent::DisplayInUI(bool a_bEditable, float a_firstColumnWidthPercent)
+	{
+		if (!a_bEditable) {
+			ImGui::TextUnformatted(kLayerModeLabels[static_cast<std::size_t>(mode)].data());
+			return false;
+		}
+
+		bool bEdited = false;
+		ImGui::PushID(this);
+		int at = static_cast<int>(mode);
+		ImGui::SetNextItemWidth(UI::UICommon::FirstColumnWidth(a_firstColumnWidthPercent));
+		if (ImGui::SliderInt("##layer", &at, 0, static_cast<int>(kLayerModes.size()) - 1, kLayerModeLabels[static_cast<std::size_t>(at)].data()) && at != static_cast<int>(mode)) {
+			mode = static_cast<Mode>(at);
+			bEdited = true;
+		}
+		UI::UICommon::SecondColumn(a_firstColumnWidthPercent);
+		ImGui::TextUnformatted(GetArgument().data());
+		ImGui::PopID();
+		return bEdited;
+	}
+
+	std::string LayerChannelComponent::GetArgument() const
+	{
+		return std::string(kLayerModes[static_cast<std::size_t>(mode)]);
+	}
+
 	IChannelComponent* ChannelBase::GetComponent(uint32_t a_index) const
 	{
 		return a_index < _components.size() ? _components[a_index].get() : nullptr;

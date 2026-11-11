@@ -8,6 +8,7 @@
 #include "UI/UIComboFilter.h"
 #include "RegisteredMods.h"
 #include "UI/UIManager.h"
+#include "Settings.h"
 
 namespace Components
 {
@@ -327,9 +328,20 @@ namespace Components
 		return 0.f;
 	}
 
+	namespace
+	{
+		// What an angle in radians is multiplied by to show it in the unit the settings pick
+		float AngleScale(bool a_bAngle)
+		{
+			return a_bAngle && Settings::uAngleUnit == 0 ? 180.f / std::numbers::pi_v<float> : 1.f;
+		}
+	}
+
 	bool NumericValue::DisplayInUI(bool a_bEditable, float a_firstColumnWidthPercent)
 	{
 		bool bEdited = false;
+		const float scale = AngleScale(bAngle);
+		const char* format = scale != 1.f ? "%.1f deg" : "%.3f";
 
 		if (a_bEditable) {
 			if (_forcedType == Type::kNone && !(HasEnumMap() && _type == Type::kStaticValue)) {
@@ -376,7 +388,9 @@ namespace Components
 								bEdited = true;
 							}
 						} else {
-							if (ImGui::SliderFloat("", &_floatValue, _staticRange->first, _staticRange->second, "%.3f", ImGuiSliderFlags_AlwaysClamp)) {
+							float shown = _floatValue * scale;
+							if (ImGui::SliderFloat("", &shown, _staticRange->first * scale, _staticRange->second * scale, format, ImGuiSliderFlags_AlwaysClamp)) {
+								_floatValue = shown / scale;
 								bEdited = true;
 							}
 						}
@@ -385,12 +399,12 @@ namespace Components
 						if (ImGui::BeginPopupContextItem("##setValue")) {
 							static float typed = 0.f;
 							if (ImGui::IsWindowAppearing()) {
-								typed = _floatValue;
+								typed = _floatValue * scale;
 								ImGui::SetKeyboardFocusHere();
 							}
 							ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8.f);
-							if (ImGui::InputFloat("Set value", &typed, 0.f, 0.f, _bStaticInteger ? "%.0f" : "%.3f", ImGuiInputTextFlags_EnterReturnsTrue)) {
-								_floatValue = _bStaticInteger ? std::round(typed) : typed;
+							if (ImGui::InputFloat("Set value", &typed, 0.f, 0.f, _bStaticInteger ? "%.0f" : format, ImGuiInputTextFlags_EnterReturnsTrue)) {
+								_floatValue = _bStaticInteger ? std::round(typed) : typed / scale;
 								bEdited = true;
 								ImGui::CloseCurrentPopup();
 							}
@@ -510,7 +524,9 @@ namespace Components
 					for (auto [label, bound] : { std::pair{ "Minimum", &_randomLow }, std::pair{ "Maximum", &_randomHigh } }) {
 						ImGui::SetNextItemWidth(UI::UICommon::FirstColumnWidth(a_firstColumnWidthPercent));
 						ImGui::PushID(bound);
-						if (ImGui::InputFloat("", bound, 0.f, 0.f, "%.3f")) {
+						float shown = *bound * scale;
+						if (ImGui::InputFloat("", &shown, 0.f, 0.f, format)) {
+							*bound = shown / scale;
 							bEdited = true;
 						}
 						ImGui::PopID();
@@ -592,6 +608,9 @@ namespace Components
 						}
 					}
 				}
+				if (const float scale = AngleScale(bAngle); scale != 1.f) {
+					return std::format("{:.1f} deg", _floatValue * scale);
+				}
 				return std::format("{:.3}", _floatValue);
 			}
 		case Type::kGlobalVariable:
@@ -622,6 +641,9 @@ namespace Components
 		case Type::kFeed:
 			return _feed.empty() ? "(no feed)" : _feed;
 		case Type::kRandom:
+			if (const float scale = AngleScale(bAngle); scale != 1.f) {
+				return std::format("random {:.1f} to {:.1f} deg, {}", _randomLow * scale, _randomHigh * scale, _seed.GetArgument());
+			}
 			return std::format("random {:.3} to {:.3}, {}", _randomLow, _randomHigh, _seed.GetArgument());
 		}
 

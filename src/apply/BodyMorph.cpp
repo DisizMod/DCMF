@@ -3,6 +3,7 @@
 #include "API/DCMF-VertexOffsetAPI.h"
 #include "ActorState.h"
 #include "Entries.h"
+#include "FaceMorph.h"
 #include "scan/Scan.h"
 #include "Timing.h"
 
@@ -1028,6 +1029,11 @@ namespace Apply
 		ReadPosition(a_vertex, a_bHalves, a_x, a_y, a_z);
 	}
 
+	void BodyMorph::FaceWritten(RE::FormID a_actor)
+	{
+		NextMorphGeneration(a_actor);
+	}
+
 	void BodyMorph::Upload()
 	{
 		auto* renderer = RE::BSGraphics::Renderer::GetSingleton();
@@ -1256,6 +1262,11 @@ namespace
 
 		bool SetOffsets(RE::Actor* a_actor, RE::BSGeometry* a_shape, const char* a_owner, const std::uint32_t* a_vertices, const float* a_xyz, std::uint32_t a_count) noexcept override
 		{
+			// A face shape's go into its base morph data, written on the face's own pass
+			if (a_owner && (a_count == 0 || (a_vertices && a_xyz)) && Apply::FaceMorph::IsFaceShape(a_actor, a_shape)) {
+				Apply::FaceMorph::SetOffsets(a_actor, a_shape, a_owner, a_vertices, a_xyz, a_count);
+				return true;
+			}
 			return Store<Apply::OffsetSet, 3>(a_actor, a_shape, a_owner, a_vertices, a_xyz, a_count, &Apply::ShapeOffsets::owners, &Apply::OffsetSet::xyz);
 		}
 
@@ -1269,6 +1280,7 @@ namespace
 			if (!a_actor || !a_owner) {
 				return;
 			}
+			Apply::FaceMorph::ClearOffsets(a_actor, a_owner);
 			std::scoped_lock lock(Apply::g_offsetLock);
 			for (auto& [geometry, offsets] : Apply::g_offsets) {
 				if (offsets.actor == a_actor->GetFormID() && (offsets.owners.erase(std::string(a_owner)) + offsets.turners.erase(std::string(a_owner))) > 0) {
@@ -1282,6 +1294,9 @@ namespace
 		{
 			if (!a_actor || !a_shape || (a_count > 0 && !a_outXyz)) {
 				return false;
+			}
+			if (Apply::FaceMorph::IsFaceShape(a_actor, a_shape)) {
+				return Apply::FaceMorph::CopyPositions(a_actor, a_shape, a_outXyz, a_count);
 			}
 			const auto state = ActorState::Get(a_actor->GetHandle());
 			if (!state) {

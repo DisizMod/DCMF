@@ -23,7 +23,8 @@ namespace Channels
 		kBound,
 		kForm,
 		kHeadPart,
-		kState
+		kState,
+		kLayer
 	};
 
 	class IChannelComponent
@@ -375,6 +376,30 @@ namespace Channels
 
 		Mode mode = Mode::kClaim;
 		bool bAbsoluteOffered = false;  // a body morph's: the one channel a body preset is added onto
+	};
+
+	// A skin set's: whether it replaces what lower priority rows set, or is merged onto it, the maps it names over theirs
+	class LayerChannelComponent : public IChannelComponent
+	{
+	public:
+		enum class Mode : uint8_t
+		{
+			kOverwrite,
+			kMerge
+		};
+
+		using IChannelComponent::IChannelComponent;
+
+		[[nodiscard]] ChannelComponentType GetType() const override { return ChannelComponentType::kLayer; }
+
+		void Parse(const rapidjson::Value& a_value) override;
+		[[nodiscard]] rapidjson::Value Serialize(rapidjson::Document::AllocatorType& a_allocator) const override;
+
+		bool DisplayInUI(bool a_bEditable, float a_firstColumnWidthPercent) override;
+
+		[[nodiscard]] std::string GetArgument() const override;
+
+		Mode mode = Mode::kOverwrite;
 	};
 
 	class ChannelBase

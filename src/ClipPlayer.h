@@ -22,7 +22,7 @@ namespace Channels
 	class Channel;
 }
 
-// Clips on an actor: fired by their triggers, or by their conditions coming to hold when they have none, started
+// Clips on an actor: fired by their triggers, their conditions coming to hold among them through OnConditionsTrue, started
 // only when every channel they claim is theirs to drive, played frame by frame over what the modifiers resolve,
 // and let go at their end, on an interrupt, or when their conditions fail
 namespace ClipPlayer
@@ -121,9 +121,20 @@ namespace ClipPlayer
 		std::vector<ChannelKey> keys;
 		float length = 0.f;
 		const Keyframe* last = nullptr;
+		// The frames that set the channel inside an earlier key's hold, which never play
+		std::vector<std::pair<const Keyframe*, Channels::Channel*>> barred;
 	};
 
+	// Every channel's keys in a variant, gathered in one pass over its keyframes and kept until an edit or a load recompiles
+	struct VariantKeys
+	{
+		std::unordered_map<std::uint32_t, ChannelKeys> channels;
+	};
+
+	[[nodiscard]] std::shared_ptr<const VariantKeys> AllKeysOf(const ClipVariant& a_track);
 	[[nodiscard]] ChannelKeys KeysOf(const ClipVariant& a_track, Apply::ChannelId a_id);
+	// The kept keys dropped: gathered again on their next use
+	void ForgetKeys();
 	[[nodiscard]] std::pair<float, Phase> NumberAt(const ChannelKeys& a_keys, float a_time, float a_from, float a_underlay, RE::TESObjectREFR* a_refr, const Resolve::PickContext& a_context = {});
 	[[nodiscard]] std::pair<std::optional<RE::NiColor>, Phase> ColourAt(const ChannelKeys& a_keys, float a_time, const std::optional<RE::NiColor>& a_from, const std::optional<RE::NiColor>& a_underlay);
 	[[nodiscard]] Channels::Channel* StepAt(const ChannelKeys& a_keys, float a_time);

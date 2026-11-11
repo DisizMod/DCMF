@@ -40,6 +40,13 @@ namespace Triggers
 		[[nodiscard]] std::string_view GetDescription() const override { return "Fires when this actor begins dying."sv; }
 	};
 
+	class OnConditionsTrueTrigger : public Trigger
+	{
+	public:
+		[[nodiscard]] std::string_view GetTypeName() const override { return "OnConditionsTrue"sv; }
+		[[nodiscard]] std::string_view GetDescription() const override { return "Fires when the clip's conditions come true for this actor, or hold already when it is first seen."sv; }
+	};
+
 	class TriggerPreset;
 
 	// A trigger preset of the mod, by name; the list it picks from is the mod's, set when the trigger is drawn

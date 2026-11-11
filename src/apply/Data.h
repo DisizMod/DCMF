@@ -38,6 +38,20 @@ namespace Apply
 		std::string value;
 	};
 
+	// A skin's value: the sets merged onto each other, lowest first, a line each
+	inline constexpr char kSkinSetSeparator = '\n';
+
+	[[nodiscard]] inline std::vector<std::string> SkinSetsOf(std::string_view a_value)
+	{
+		std::vector<std::string> out;
+		for (const auto part : std::views::split(a_value, kSkinSetSeparator)) {
+			if (!part.empty()) {
+				out.emplace_back(part.begin(), part.end());
+			}
+		}
+		return out;
+	}
+
 	// A tracked pose, resolved to a direction: the bone pass turns the segment's chain towards it from where the
 	// animation left it, the shortest way, which no angle convention can get backwards
 	struct AimSample
@@ -154,6 +168,7 @@ namespace Apply
 		std::uint32_t boundGeneration = 0;
 		std::vector<FaceMorphShape> shapes;
 		std::vector<NumberSample> applied;
+		std::uint32_t appliedOffsets = 0;  // the actor's face offset generation last written
 		bool bWritten = false;
 	};
 
@@ -175,6 +190,7 @@ namespace Apply
 		RE::NiMatrix3 base;        // this pass: what the bone sits on, the animation's or a rest put in its place
 		bool bWritten = false;
 		RE::NiMatrix3 first;               // the rotation it had when first seen, before any write of ours: a Fixed bone's rest when the skeleton has none
+		RE::NiPoint3 firstTranslate;       // its place when first seen: a Fixed bone's moves are made from it
 		bool bRested = false;              // this pass: a skeleton rest replaced its rotation
 		std::vector<ChildWrite> children;  // what a length moved, taken back with the rest
 	};

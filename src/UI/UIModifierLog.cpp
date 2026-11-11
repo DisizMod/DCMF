@@ -328,7 +328,7 @@ namespace UI
 					ImGui::TreePop();
 				}
 			} else if (a_step.bClip) {
-				UICommon::TextUnformattedDisabled("No trigger: fires when its conditions come to hold");
+				UICommon::TextUnformattedDisabled("No trigger: never fires on its own");
 			}
 
 			// Its conditions: open straight away for what failed, the passing rows dimmed so the failing stand out

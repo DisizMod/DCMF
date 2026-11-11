@@ -1,6 +1,7 @@
 #include "FaceMorph.h"
 
 #include "ActorState.h"
+#include "BodyMorph.h"
 #include "Entries.h"
 #include "scan/Scan.h"
 
@@ -15,6 +16,56 @@ namespace Apply
 
 		using UpdateDownwardPass_t = void(RE::BSFaceGenNiNode*, RE::NiUpdateData&, std::uint32_t);
 		UpdateDownwardPass_t* g_original = nullptr;
+
+		// The vertex offset API's sets on face shapes, by shape: each owner's vertices and their offsets
+		struct FaceOffsets
+		{
+			RE::FormID actor = 0;
+			RE::NiPointer<RE::BSGeometry> geometry;  // held, so a shape freed and another made at its address is never taken for it
+			std::map<std::string, std::vector<std::pair<std::uint32_t, RE::NiPoint3>>, std::less<>> owners;
+		};
+		std::mutex g_offsetLock;
+		std::unordered_map<const RE::BSGeometry*, FaceOffsets> g_offsets;
+		std::unordered_map<RE::FormID, std::uint32_t> g_offsetGenerations;
+
+		using ShapeOffsets = std::unordered_map<const RE::BSGeometry*, std::vector<std::pair<std::uint32_t, RE::NiPoint3>>>;
+
+		// Every owner's offsets on the actor's face shapes, and their generation
+		std::pair<ShapeOffsets, std::uint32_t> OffsetsOf(RE::FormID a_actor)
+		{
+			std::pair<ShapeOffsets, std::uint32_t> out;
+			std::scoped_lock lock(g_offsetLock);
+			if (const auto it = g_offsetGenerations.find(a_actor); it != g_offsetGenerations.end()) {
+				out.second = it->second;
+			}
+			for (const auto& [geometry, offsets] : g_offsets) {
+				if (offsets.actor != a_actor) {
+					continue;
+				}
+				auto& summed = out.first[geometry];
+				for (const auto& [owner, set] : offsets.owners) {
+					summed.insert(summed.end(), set.begin(), set.end());
+				}
+			}
+			return out;
+		}
+
+		void ForgetOffsets(RE::FormID a_actor)
+		{
+			std::scoped_lock lock(g_offsetLock);
+			std::erase_if(g_offsets, [&](const auto& a_entry) { return a_entry.second.actor == a_actor; });
+			g_offsetGenerations.erase(a_actor);
+		}
+
+		bool Under(const RE::NiAVObject* a_object, const RE::NiAVObject* a_ancestor)
+		{
+			for (const auto* at = a_object; at; at = at->parent) {
+				if (at == a_ancestor) {
+					return true;
+				}
+			}
+			return false;
+		}
 
 		void UpdateDownwardPassHook(RE::BSFaceGenNiNode* a_node, RE::NiUpdateData& a_data, std::uint32_t a_arg2)
 		{
@@ -82,8 +133,8 @@ namespace Apply
 			return nullptr;
 		}
 
-		// Every face shape with base morph data whose TRIs the parts tree knows
-		void Bind(FaceMorphData& a_data, RE::BSFaceGenNiNode* a_face, const ActorState::Parts& a_parts)
+		// Every face shape with base morph data whose TRIs the parts tree knows, and every one with offsets
+		void Bind(FaceMorphData& a_data, RE::BSFaceGenNiNode* a_face, const ActorState::Parts& a_parts, const ShapeOffsets& a_offsets)
 		{
 			// A base morph block already bound keeps the original read the first time: what it holds now is our last write
 			std::vector<FaceMorphShape> previous;
@@ -115,7 +166,8 @@ namespace Apply
 						break;
 					}
 				}
-				if (!part) {
+				const bool bOffsets = a_offsets.contains(a_geometry);
+				if (!part && !bOffsets) {
 					return RE::BSVisit::BSVisitControl::kContinue;
 				}
 
@@ -130,7 +182,7 @@ namespace Apply
 				}
 
 				// Every TRI of the shape's head part, and each of its morphs the table names; the first TRI to name a morph wins
-				for (const auto& tri : part->tris) {
+				for (const auto& tri : part ? part->tris : std::vector<ActorState::Tri>{}) {
 					auto loaded = LoadTri(tri.path);
 					if (loaded->vertexCount == 0) {
 						continue;
@@ -150,7 +202,7 @@ namespace Apply
 						shape.morphs.push_back({ id.GetIndex(), loaded, i });
 					}
 				}
-				if (shape.morphs.empty()) {
+				if (shape.morphs.empty() && !bOffsets) {
 					return RE::BSVisit::BSVisitControl::kContinue;
 				}
 				std::ranges::sort(shape.morphs, {}, &FaceMorphShape::Morph::index);
@@ -161,8 +213,8 @@ namespace Apply
 			});
 		}
 
-		// The original plus every held morph's share, into the base morph data
-		void WriteShape(FaceMorphShape& a_shape, const std::vector<NumberSample>& a_weights)
+		// The original plus every held morph's share, then every owner's offsets, into the base morph data
+		void WriteShape(FaceMorphShape& a_shape, const std::vector<NumberSample>& a_weights, const ShapeOffsets& a_offsets = {})
 		{
 			auto* data = a_shape.base->vertexData;
 			std::memcpy(data, a_shape.original.data(), a_shape.writable * sizeof(RE::NiPoint3));
@@ -186,6 +238,13 @@ namespace Apply
 					data[v].z += deltas[v].z * weight->value;
 				}
 			}
+			if (const auto offsets = a_offsets.find(a_shape.geometry.get()); offsets != a_offsets.end()) {
+				for (const auto& [vertex, offset] : offsets->second) {
+					if (vertex < a_shape.writable) {
+						data[vertex] += offset;
+					}
+				}
+			}
 		}
 
 		bool StillAttached(const FaceMorphShape& a_shape, const RE::NiAVObject* a_face)
@@ -207,9 +266,94 @@ namespace Apply
 			logger::error("facemorph: BSFaceGenNiNode vtable slot 0x{:X} is empty; nothing patched", kUpdateDownwardPassVtableIndex);
 			return false;
 		}
-		g_original = reinterpret_cast<UpdateDownwardPass_t*>(vtable.write_vfunc(kUpdateDownwardPassVtableIndex, UpdateDownwardPassHook));
+		// The engine's own in hand before the hook goes in: a job thread may call the slot the moment it is written
+		g_original = *reinterpret_cast<UpdateDownwardPass_t**>(slot);
+		vtable.write_vfunc(kUpdateDownwardPassVtableIndex, UpdateDownwardPassHook);
 		logger::info("facemorph: hooked BSFaceGenNiNode::UpdateDownwardPass at vtable slot 0x{:X}", kUpdateDownwardPassVtableIndex);
 		return true;
+	}
+
+	bool FaceMorph::IsFaceShape(RE::Actor* a_actor, RE::BSGeometry* a_shape)
+	{
+		auto* face = a_actor && a_shape ? a_actor->GetFaceNodeSkinned() : nullptr;
+		return face && Under(a_shape, face) && BaseMorphOf(a_shape);
+	}
+
+	void FaceMorph::SetOffsets(RE::Actor* a_actor, RE::BSGeometry* a_shape, const char* a_owner, const std::uint32_t* a_vertices, const float* a_xyz, std::uint32_t a_count)
+	{
+		std::vector<std::pair<std::uint32_t, RE::NiPoint3>> set;
+		set.reserve(a_count);
+		for (std::uint32_t i = 0; i < a_count; ++i) {
+			set.emplace_back(a_vertices[i], RE::NiPoint3{ a_xyz[i * 3], a_xyz[i * 3 + 1], a_xyz[i * 3 + 2] });
+		}
+		std::scoped_lock lock(g_offsetLock);
+		auto& offsets = g_offsets[a_shape];
+		offsets.actor = a_actor->GetFormID();
+		offsets.geometry = RE::NiPointer(a_shape);
+		if (set.empty()) {
+			offsets.owners.erase(std::string(a_owner));
+		} else {
+			offsets.owners.insert_or_assign(std::string(a_owner), std::move(set));
+		}
+		if (offsets.owners.empty()) {
+			g_offsets.erase(a_shape);
+		}
+		++g_offsetGenerations[a_actor->GetFormID()];
+	}
+
+	void FaceMorph::ClearOffsets(RE::Actor* a_actor, const char* a_owner)
+	{
+		std::scoped_lock lock(g_offsetLock);
+		bool bAny = false;
+		for (auto it = g_offsets.begin(); it != g_offsets.end();) {
+			if (it->second.actor == a_actor->GetFormID() && it->second.owners.erase(std::string(a_owner)) > 0) {
+				bAny = true;
+			}
+			it = it->second.owners.empty() ? g_offsets.erase(it) : std::next(it);
+		}
+		if (bAny) {
+			++g_offsetGenerations[a_actor->GetFormID()];
+		}
+	}
+
+	bool FaceMorph::CopyPositions(RE::Actor* a_actor, RE::BSGeometry* a_shape, float* a_outXyz, std::uint32_t a_count)
+	{
+		const auto state = ActorState::Get(a_actor->GetHandle());
+		if (!state) {
+			return false;
+		}
+		return state->faceMorph.With([&](FaceMorphData& a_data) {
+			const auto shape = std::ranges::find_if(a_data.shapes, [&](const FaceMorphShape& a_bound) { return a_bound.geometry.get() == a_shape; });
+			if (shape == a_data.shapes.end()) {
+				return false;
+			}
+			// The original and the morphs as last written, summed again: the base itself holds the offsets too
+			std::vector<RE::NiPoint3> positions = shape->original;
+			auto weight = a_data.applied.begin();
+			for (const auto& morph : shape->morphs) {
+				while (weight != a_data.applied.end() && weight->index < morph.index) {
+					++weight;
+				}
+				if (weight == a_data.applied.end()) {
+					break;
+				}
+				if (weight->index != morph.index || weight->value == 0.f) {
+					continue;
+				}
+				const auto& deltas = morph.tri->morphs[morph.morph].deltas;
+				const auto count = (std::min)(positions.size(), deltas.size());
+				for (std::size_t v = 0; v < count; ++v) {
+					positions[v] += RE::NiPoint3{ deltas[v].x, deltas[v].y, deltas[v].z } * weight->value;
+				}
+			}
+			const auto count = (std::min)(static_cast<std::size_t>(a_count), positions.size());
+			for (std::size_t v = 0; v < count; ++v) {
+				a_outXyz[v * 3] = positions[v].x;
+				a_outXyz[v * 3 + 1] = positions[v].y;
+				a_outXyz[v * 3 + 2] = positions[v].z;
+			}
+			return true;
+		});
 	}
 
 	void FaceMorph::Apply(Pass, ActorState::State& a_state)
@@ -220,9 +364,15 @@ namespace Apply
 		const auto sampled = a_state.sampled.With([](const auto& a_sampled) { return a_sampled; });
 		const bool bRetired = a_state.bRetired.load();
 
+		const auto actorID = refr ? refr->GetFormID() : 0;
+		if (bRetired && actorID) {
+			ForgetOffsets(actorID);
+		}
+		const auto [offsets, offsetGeneration] = OffsetsOf(actorID);
+
 		a_state.faceMorph.With([&](FaceMorphData& a_data) {
 			const auto& weights = sampled ? sampled->numbers[static_cast<std::size_t>(Kind::kFaceMorph)] : std::vector<NumberSample>{};
-			const bool bLetGo = bRetired || !face || !parts || !parts->bLoaded || weights.empty();
+			const bool bLetGo = bRetired || !face || !parts || !parts->bLoaded || (weights.empty() && offsets.empty());
 
 			const auto reapply = [&] {
 				// The engine only puts the base on the mesh when it thinks the mfg sets changed
@@ -248,25 +398,33 @@ namespace Apply
 				return;
 			}
 
-			const bool bRebind = a_data.boundGeneration != parts->generation;
+			// Again when the parts changed, or a shape has offsets and is not bound yet
+			const bool bUnbound = std::ranges::any_of(offsets, [&](const auto& a_entry) {
+				return std::ranges::none_of(a_data.shapes, [&](const FaceMorphShape& a_shape) { return a_shape.geometry.get() == a_entry.first; });
+			});
+			const bool bRebind = a_data.boundGeneration != parts->generation || (bUnbound && a_data.appliedOffsets != offsetGeneration);
 			if (bRebind) {
-				Bind(a_data, face, *parts);
+				Bind(a_data, face, *parts, offsets);
 				a_data.boundGeneration = parts->generation;
 				a_data.applied.clear();
 			}
 
-			if (!bRebind && a_data.applied.size() == weights.size() &&
+			if (!bRebind && a_data.appliedOffsets == offsetGeneration && a_data.applied.size() == weights.size() &&
 				std::equal(a_data.applied.begin(), a_data.applied.end(), weights.begin(), [](const NumberSample& a, const NumberSample& b) { return a.index == b.index && a.value == b.value; })) {
 				return;
 			}
 
 			for (auto& shape : a_data.shapes) {
-				WriteShape(shape, weights);
+				WriteShape(shape, weights, offsets);
 			}
 			if (!a_data.shapes.empty()) {
 				reapply();
 			}
+			if (a_data.appliedOffsets != offsetGeneration) {
+				BodyMorph::FaceWritten(actorID);
+			}
 			a_data.applied = weights;
+			a_data.appliedOffsets = offsetGeneration;
 			a_data.bWritten = true;
 		});
 	}

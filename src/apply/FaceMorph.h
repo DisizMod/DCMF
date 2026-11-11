@@ -14,5 +14,17 @@ namespace Apply
 
 		// The vtable hook the pass runs from; false when nothing was patched
 		static bool Install();
+
+		// Any thread: whether the shape is one of the actor's face shapes with base morph data
+		[[nodiscard]] static bool IsFaceShape(RE::Actor* a_actor, RE::BSGeometry* a_shape);
+
+		// Any thread: an owner's offsets on a face shape, replacing what it set there before, written on the face's next pass
+		static void SetOffsets(RE::Actor* a_actor, RE::BSGeometry* a_shape, const char* a_owner, const std::uint32_t* a_vertices, const float* a_xyz, std::uint32_t a_count);
+
+		// Any thread: an owner's offsets taken off every face shape of the actor
+		static void ClearOffsets(RE::Actor* a_actor, const char* a_owner);
+
+		// Any thread: a face shape's positions as its morphs make them, without offsets; false when DCMF holds none for it
+		static bool CopyPositions(RE::Actor* a_actor, RE::BSGeometry* a_shape, float* a_outXyz, std::uint32_t a_count);
 	};
 }

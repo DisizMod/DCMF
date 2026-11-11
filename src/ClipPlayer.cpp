@@ -142,7 +142,21 @@ namespace ClipPlayer
 				// A text, and a skin set or an overlay, which go by name, drawn when the row is random
 				bool bNothing = false;
 				if (const auto name = Resolve::NameOf(a_row, a_context, &bNothing); !name.empty()) {
-					Put(a_out.texts[kind], Apply::TextSample{ a_id.GetIndex(), name });
+					// A skin set merged goes on top of what the modifiers resolved
+					const auto* row = dynamic_cast<Channels::ReferenceChannel*>(a_row);
+					auto* below = row && row->layer && row->layer->mode == Channels::LayerChannelComponent::Mode::kMerge ? SampleAt(a_out.texts[kind], a_id.GetIndex()) : nullptr;
+					if (below && !below->value.empty()) {
+						auto sets = Apply::SkinSetsOf(below->value);
+						std::erase(sets, name);
+						sets.push_back(name);
+						std::string value;
+						for (const auto& set : sets) {
+							value += value.empty() ? set : Apply::kSkinSetSeparator + set;
+						}
+						below->value = std::move(value);
+					} else {
+						Put(a_out.texts[kind], Apply::TextSample{ a_id.GetIndex(), name });
+					}
 				} else if (bNothing) {
 					std::erase_if(a_out.texts[kind], [&](const Apply::TextSample& a_sample) { return a_sample.index == a_id.GetIndex(); });
 				}
@@ -274,6 +288,27 @@ namespace ClipPlayer
 			auto* mod = a_clip->GetParentMod();
 			CollectIntervals(a_clip->GetTriggerSet(), mod, std::format("{}/{}", mod ? mod->GetName() : ""sv, a_clip->GetName()), out);
 			return out;
+		}
+
+		// Whether a trigger set, its presets' too, has an enabled OnConditionsTrue
+		bool HasConditionsTrue(Triggers::TriggerSet* a_set, RegisteredMod* a_mod)
+		{
+			bool found = false;
+			a_set->ForEach([&](std::unique_ptr<Triggers::TriggerBase>& a_trigger) {
+				if (a_trigger->IsDisabled()) {
+					return RE::BSVisit::BSVisitControl::kContinue;
+				}
+				if (dynamic_cast<Triggers::OnConditionsTrueTrigger*>(a_trigger.get())) {
+					found = true;
+				} else if (auto* preset = dynamic_cast<Triggers::PresetTrigger*>(a_trigger.get())) {
+					preset->preset->mod = a_mod;
+					if (auto* set = preset->preset->GetPreset()) {
+						found = HasConditionsTrue(set, a_mod);
+					}
+				}
+				return found ? RE::BSVisit::BSVisitControl::kStop : RE::BSVisit::BSVisitControl::kContinue;
+			});
+			return found;
 		}
 
 		float RandomUnit();
@@ -726,7 +761,7 @@ namespace ClipPlayer
 			}
 			std::erase_if(a_clips.intervals, [&](const auto& a_entry) { return !counting.contains(a_entry.first); });
 
-			// Fired: a trigger answered an event or its interval came, or, for a clip with none, its conditions came to hold
+			// Fired: a trigger answered an event or its interval came, or its conditions came true for an OnConditionsTrue
 			std::vector<Clip*> fired;
 			std::unordered_map<const Clip*, const void*> firedBy;
 			for (auto* clip : a_passing) {
@@ -734,7 +769,7 @@ namespace ClipPlayer
 					continue;
 				}
 				const auto* byEvent = !a_clips.pending.empty() ? FiredBy(clip, a_clips.pending) : nullptr;
-				const bool bByConditions = clip->GetTriggerSet()->IsEmpty() && !a_clips.passingLast.contains(clip);
+				const bool bByConditions = !a_clips.passingLast.contains(clip) && HasConditionsTrue(clip->GetTriggerSet(), clip->GetParentMod());
 				const auto interval = byInterval.find(clip);
 				if (byEvent || bByConditions || interval != byInterval.end()) {
 					fired.push_back(clip);
@@ -893,11 +928,13 @@ namespace ClipPlayer
 				return Resolve::PickContext{ a_refr, clip, a_running.activatedAt };
 			};
 
+			const auto all = AllKeysOf(track);
 			for (const auto id : ClaimedOf(clip)) {
-				const auto keys = KeysOf(track, id);
-				if (keys.keys.empty()) {
+				const auto found = all->channels.find(id.raw);
+				if (found == all->channels.end() || found->second.keys.empty()) {
 					continue;
 				}
+				const auto& keys = found->second;
 				const auto entry = entries.Get(id);
 				const auto kind = static_cast<std::size_t>(id.GetKind());
 
@@ -963,32 +1000,114 @@ namespace ClipPlayer
 		return ClaimedOf(a_clip);
 	}
 
+	namespace
+	{
+		// The variants' gathered keys, and a count every forget bumps so a gather that raced an edit is not kept
+		std::mutex g_keysLock;
+		std::unordered_map<const ClipVariant*, std::shared_ptr<const VariantKeys>> g_keys;
+		std::uint64_t g_keysGeneration = 0;
+
+		std::shared_ptr<const VariantKeys> GatherKeys(const ClipVariant& a_track)
+		{
+			auto out = std::make_shared<VariantKeys>();
+			const float length = LengthOf(a_track);
+			const Keyframe* last = a_track.keyframes.empty() ? nullptr : a_track.keyframes.back().get();
+			// A channel's entry read once, not once per key
+			struct Way
+			{
+				Apply::ValueType type;
+				bool bStepped;
+			};
+			std::unordered_map<std::uint32_t, Way> ways;
+			std::unordered_set<std::uint32_t> seen;
+			for (const auto& keyframe : a_track.keyframes) {
+				// The first row of a channel in a keyframe sets its key, as a search by channel finds it
+				seen.clear();
+				keyframe->channels->ForEach([&](std::unique_ptr<Channels::ChannelBase>& a_entry) {
+					if (a_entry->IsGroup()) {
+						return RE::BSVisit::BSVisitControl::kContinue;
+					}
+					auto* row = static_cast<Channels::Channel*>(a_entry.get());
+					const auto id = row->GetId();
+					if (!seen.insert(id.raw).second || row->IsDisabled()) {
+						return RE::BSVisit::BSVisitControl::kContinue;
+					}
+					auto& keys = out->channels[id.raw];
+					if (keys.keys.empty()) {
+						keys.length = length;
+						keys.last = last;
+					}
+					// Within an earlier key's hold: barred
+					if (!keys.keys.empty() && keyframe->time < keys.keys.back().holdEnd) {
+						keys.barred.emplace_back(keyframe.get(), row);
+						return RE::BSVisit::BSVisitControl::kContinue;
+					}
+					auto way = ways.find(id.raw);
+					if (way == ways.end()) {
+						const auto entry = Apply::Entries::GetSingleton().Get(id);
+						way = ways.emplace(id.raw, Way{ entry.type, entry.bStepped }).first;
+					}
+					// The ways in and out read once, a colour's defaults a gradient in sRGB; a stepped number steps
+					const bool bColour = dynamic_cast<Channels::ColourChannel*>(row) != nullptr;
+					const auto fallback = bColour ? "Gradient"sv : way->second.type == Apply::ValueType::kSteppedNumber ? "Instant"sv : "Ease in out"sv;
+					// A stepped colour steps, whatever its row says
+					const auto wayOf = [&](std::string_view a_name) { return way->second.bStepped ? std::string("Instant") : ModeNamed(row, a_name, fallback); };
+					keys.keys.push_back({ keyframe->time, keyframe->time + (keyframe->bHold ? keyframe->holdTime : 0.f), row, keyframe.get(),
+						wayOf("Transition"sv), NumberNamed(row, "Strength"sv, 0.3f), ModeNamed(row, "Colour space"sv, "sRGB"sv),
+						wayOf("Exit transition"sv), NumberNamed(row, "Exit strength"sv, 0.3f), ModeNamed(row, "Exit colour space"sv, "sRGB"sv) });
+					return RE::BSVisit::BSVisitControl::kContinue;
+				});
+			}
+			return out;
+		}
+
+		// The key reached at a time: the last whose time has come, found by halving
+		std::optional<std::size_t> ReachedAt(const std::vector<ChannelKey>& a_keys, float a_time)
+		{
+			const auto after = std::ranges::upper_bound(a_keys, a_time, {}, &ChannelKey::time);
+			if (after == a_keys.begin()) {
+				return std::nullopt;
+			}
+			return static_cast<std::size_t>(after - a_keys.begin()) - 1;
+		}
+	}
+
+	std::shared_ptr<const VariantKeys> AllKeysOf(const ClipVariant& a_track)
+	{
+		std::uint64_t generation;
+		{
+			std::scoped_lock guard(g_keysLock);
+			if (const auto it = g_keys.find(&a_track); it != g_keys.end()) {
+				return it->second;
+			}
+			generation = g_keysGeneration;
+		}
+		auto keys = GatherKeys(a_track);
+		std::scoped_lock guard(g_keysLock);
+		if (generation == g_keysGeneration) {
+			g_keys[&a_track] = keys;
+		}
+		return keys;
+	}
+
 	ChannelKeys KeysOf(const ClipVariant& a_track, Apply::ChannelId a_id)
 	{
-		ChannelKeys out;
-		out.length = LengthOf(a_track);
-		out.last = a_track.keyframes.empty() ? nullptr : a_track.keyframes.back().get();
-		for (const auto& keyframe : a_track.keyframes) {
-			auto* row = FindRow(keyframe->channels.get(), a_id);
-			if (!row || row->IsDisabled()) {
-				continue;
-			}
-			// Within an earlier key's hold: barred
-			if (!out.keys.empty() && keyframe->time < out.keys.back().holdEnd) {
-				continue;
-			}
-			// The ways in and out read once, a colour's defaults a gradient in sRGB
-			// A stepped number steps
-			const bool bColour = dynamic_cast<Channels::ColourChannel*>(row) != nullptr;
-			const auto entry = Apply::Entries::GetSingleton().Get(a_id);
-			const auto way = bColour ? "Gradient"sv : entry.type == Apply::ValueType::kSteppedNumber ? "Instant"sv : "Ease in out"sv;
-			// A stepped colour steps, whatever its row says
-			const auto wayOf = [&](std::string_view a_name) { return entry.bStepped ? std::string("Instant") : ModeNamed(row, a_name, way); };
-			out.keys.push_back({ keyframe->time, keyframe->time + (keyframe->bHold ? keyframe->holdTime : 0.f), row, keyframe.get(),
-				wayOf("Transition"sv), NumberNamed(row, "Strength"sv, 0.3f), ModeNamed(row, "Colour space"sv, "sRGB"sv),
-				wayOf("Exit transition"sv), NumberNamed(row, "Exit strength"sv, 0.3f), ModeNamed(row, "Exit colour space"sv, "sRGB"sv) });
+		const auto all = AllKeysOf(a_track);
+		const auto it = all->channels.find(a_id.raw);
+		if (it != all->channels.end()) {
+			return it->second;
 		}
-		return out;
+		ChannelKeys none;
+		none.length = LengthOf(a_track);
+		none.last = a_track.keyframes.empty() ? nullptr : a_track.keyframes.back().get();
+		return none;
+	}
+
+	void ForgetKeys()
+	{
+		std::scoped_lock guard(g_keysLock);
+		g_keys.clear();
+		++g_keysGeneration;
 	}
 
 	namespace
@@ -1005,10 +1124,7 @@ namespace ClipPlayer
 				}
 				return ActorState::MixOf(Resolve::PresetSliders(Resolve::NameOf(a_key.row, a_contextOf(a_key.keyframe))));
 			};
-			std::optional<std::size_t> reached;
-			for (std::size_t i = 0; i < keys.size() && keys[i].time <= t; ++i) {
-				reached = i;
-			}
+			const auto reached = ReachedAt(keys, t);
 			if (!reached) {
 				const auto& first = keys.front();
 				const float u = first.time > 0.f ? t / first.time : 1.f;
@@ -1049,10 +1165,7 @@ namespace ClipPlayer
 		};
 
 		// The key reached, if any
-		std::optional<std::size_t> reached;
-		for (std::size_t i = 0; i < keys.size() && keys[i].time <= t; ++i) {
-			reached = i;
-		}
+		const auto reached = ReachedAt(keys, t);
 		if (!reached) {
 			// On the way to the first key, from what the run started from
 			const auto& first = keys.front();
@@ -1104,10 +1217,7 @@ namespace ClipPlayer
 			return Channels::MixColour(a_a, a_b, a_u, a_space);
 		};
 
-		std::optional<std::size_t> reached;
-		for (std::size_t i = 0; i < keys.size() && keys[i].time <= t; ++i) {
-			reached = i;
-		}
+		const auto reached = ReachedAt(keys, t);
 		if (!reached) {
 			const auto& first = keys.front();
 			if (!a_from) {
@@ -1139,10 +1249,7 @@ namespace ClipPlayer
 	Channels::Channel* StepAt(const ChannelKeys& a_keys, float a_time)
 	{
 		const auto& keys = a_keys.keys;
-		std::optional<std::size_t> reached;
-		for (std::size_t i = 0; i < keys.size() && keys[i].time <= a_time; ++i) {
-			reached = i;
-		}
+		const auto reached = ReachedAt(keys, a_time);
 		if (!reached) {
 			return nullptr;
 		}
@@ -1150,19 +1257,26 @@ namespace ClipPlayer
 		return a_time <= a_keys.length ? keys[*reached].row : nullptr;
 	}
 
+	// One channel's sample from the gathered keys, read in place
 	std::pair<float, Phase> NumberAt(const ClipVariant& a_track, Apply::ChannelId a_id, float a_time, float a_from, float a_underlay, RE::TESObjectREFR* a_refr)
 	{
-		return NumberAt(KeysOf(a_track, a_id), a_time, a_from, a_underlay, a_refr);
+		const auto all = AllKeysOf(a_track);
+		const auto it = all->channels.find(a_id.raw);
+		return NumberAt(it != all->channels.end() ? it->second : ChannelKeys{}, a_time, a_from, a_underlay, a_refr);
 	}
 
 	std::pair<std::optional<RE::NiColor>, Phase> ColourAt(const ClipVariant& a_track, Apply::ChannelId a_id, float a_time, const std::optional<RE::NiColor>& a_from, const std::optional<RE::NiColor>& a_underlay)
 	{
-		return ColourAt(KeysOf(a_track, a_id), a_time, a_from, a_underlay);
+		const auto all = AllKeysOf(a_track);
+		const auto it = all->channels.find(a_id.raw);
+		return ColourAt(it != all->channels.end() ? it->second : ChannelKeys{}, a_time, a_from, a_underlay);
 	}
 
 	Channels::Channel* StepAt(const ClipVariant& a_track, Apply::ChannelId a_id, float a_time)
 	{
-		return StepAt(KeysOf(a_track, a_id), a_time);
+		const auto all = AllKeysOf(a_track);
+		const auto it = all->channels.find(a_id.raw);
+		return StepAt(it != all->channels.end() ? it->second : ChannelKeys{}, a_time);
 	}
 
 	float LengthOf(const ClipVariant& a_track)

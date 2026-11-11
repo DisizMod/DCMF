@@ -10,6 +10,7 @@
 #include "UICommon.h"
 #include "../ActorState.h"
 #include "../Channels.h"
+#include "BoneGizmo.h"
 #include "../apply/Entries.h"
 #include "../Hook.h"
 #include "../BodyTypes.h"
@@ -501,6 +502,13 @@ namespace UI
 			}
 			ImGui::SameLine();
 			UICommon::HelpMarker("The edit mode the editor is in when the game starts.");
+
+			constexpr const char* angleUnits[] = { "Degrees", "Radians" };
+			if (ImGui::SliderInt("Angle unit", reinterpret_cast<int*>(&Settings::uAngleUnit), 0, 1, angleUnits[Settings::uAngleUnit])) {
+				Settings::WriteSettings();
+			}
+			ImGui::SameLine();
+			UICommon::HelpMarker("How a bone's turns are shown and typed. Files keep them in radians either way.");
 
 			constexpr uint32_t workerCountMin = 1;
 			constexpr uint32_t workerCountMax = 32;
@@ -2915,6 +2923,32 @@ namespace UI
 							a_channelSet->SetDirty(true);
 							a_bOutSetDirty = true;
 						}
+						// A bone's angle or move, static: its one handle on the reference actor, right aligned as Play is
+						auto* number = dynamic_cast<Channels::NumberChannel*>(a_channel.get());
+						auto* refr = UIManager::GetSingleton().GetRefrToEvaluate();
+						if (a_editMode != EditMode::kNone && number && component == number->value && number->value->IsStatic() && refr && number->GetId().GetKind() == Apply::Kind::kBone) {
+							const auto& entry = Apply::Entries::GetSingleton().Get(number->GetId());
+							if (BoneGizmo::ColourOf(entry.display)) {
+								auto& value = number->value->value;
+								const bool bOn = BoneGizmo::IsOn(&value);
+								const char* label = bOn ? "Hide gizmo" : "Gizmo";
+								const auto& style = ImGui::GetStyle();
+								ImGui::SameLine(ImGui::GetContentRegionMax().x - ImGui::CalcTextSize(label).x - style.FramePadding.x * 2 - style.ItemSpacing.x);
+								ImGui::PushID(component);
+								if (ImGui::SmallButton(label)) {
+									BoneGizmo::Toggle(&value, entry.group, entry.display);
+								}
+								ImGui::PopID();
+								UICommon::AddTooltip("Draws this value's handle on the bone of the reference actor, over the game: a ring turns it, an arrow moves it along its own axis.");
+								if (bOn && UIManager::GetSingleton().GetShowMain()) {
+									if (float at = value.GetValue(nullptr); BoneGizmo::DrawOne(refr, at)) {
+										value.SetStaticValue(at);
+										a_channelSet->SetDirty(true);
+										a_bOutSetDirty = true;
+									}
+								}
+							}
+						}
 					}
 				}
 
@@ -4924,7 +4958,7 @@ namespace UI
 				return RE::BSVisit::BSVisitControl::kContinue;
 			});
 		} else {
-			// The blank row: the clip fires from its conditions alone
+			// The blank row: the clip never fires on its own
 			const std::string nodeId = std::format("No triggers##{}", reinterpret_cast<uintptr_t>(a_triggerSet));
 			ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(0, 0));
 			if (ImGui::BeginTable("blankTriggerTable", 1, ImGuiTableFlags_BordersOuter)) {

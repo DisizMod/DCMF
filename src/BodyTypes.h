@@ -19,6 +19,7 @@ namespace BodyTypes
 		std::string name;
 		std::string uv;                    // the UV layout its textures are painted for: cbbe, unp, ube, vanillamale; vanilla, cotr, khajiit...
 		std::vector<std::string> matches;  // body: project names; head: what the face model's path contains
+		std::vector<std::string> mouth;    // head: the editor IDs of the mouth head parts that go with it
 		std::vector<std::string> files;    // the files that gave it, in the order read
 	};
 
@@ -67,6 +68,9 @@ namespace BodyTypes
 
 	// Every type a path is: a body whose project several rows name is each of them; else its one type
 	[[nodiscard]] std::vector<std::string> TypesOf(Scan::SkinPart a_part, std::string_view a_path);
+
+	// The mouth head parts' editor IDs for a face model: its row's, else the vanilla row's
+	[[nodiscard]] std::vector<std::string> MouthsOf(std::string_view a_headPath);
 
 	// The UV layout of a path: its row's, else vanilla's for the part and sex
 	[[nodiscard]] std::string UvOf(Scan::SkinPart a_part, std::string_view a_path, bool a_bFemale);

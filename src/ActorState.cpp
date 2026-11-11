@@ -282,21 +282,26 @@ namespace ActorState
 			for (const auto& root : parts->roots) {
 				gather(root);
 			}
-			// The bones that move something: each shape's skin bones, and the nodes above them, which move them in turn
-			RE::BSVisit::TraverseScenegraphGeometries(a_root, [&](RE::BSGeometry* a_geometry) {
-				const auto& skin = a_geometry->GetGeometryRuntimeData().skinInstance;
-				if (!skin || !skin->skinData || !skin->bones) {
-					return RE::BSVisit::BSVisitControl::kContinue;
+			// The catalogued bones in the actor's tree, by child links alone
+			std::unordered_set<std::string_view> catalogued;
+			for (const auto& bone : a_catalogue.bones) {
+				catalogued.emplace(bone.name);
+			}
+			const std::function<void(RE::NiAVObject*)> bones = [&](RE::NiAVObject* a_object) {
+				auto* node = a_object->AsNode();
+				if (!node) {
+					return;
 				}
-				for (std::uint32_t i = 0; i < skin->skinData->GetBoneCount(); ++i) {
-					for (auto* node = skin->bones[i]; node && node != a_root; node = node->parent) {
-						if (node->name.empty() || !parts->bones.emplace(node->name.c_str()).second) {
-							break;
-						}
+				if (!node->name.empty() && catalogued.contains(node->name.c_str())) {
+					parts->bones.emplace(node->name.c_str());
+				}
+				for (const auto& child : node->GetChildren()) {
+					if (child) {
+						bones(child.get());
 					}
 				}
-				return RE::BSVisit::BSVisitControl::kContinue;
-			});
+			};
+			bones(a_root);
 			return parts;
 		}
 

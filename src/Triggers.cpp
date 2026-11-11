@@ -693,6 +693,7 @@ namespace Triggers
 		Add("Interval"sv, []() { return std::make_unique<IntervalTrigger>(); });
 		Add("OnHit"sv, []() { return std::make_unique<OnHitTrigger>(); });
 		Add("OnDeath"sv, []() { return std::make_unique<OnDeathTrigger>(); });
+		Add("OnConditionsTrue"sv, []() { return std::make_unique<OnConditionsTrueTrigger>(); });
 		Add("OnDialogueLine"sv, []() { return std::make_unique<OnDialogueLineTrigger>(); });
 		Add("OnAnimationStart"sv, []() { return std::make_unique<OnAnimationStartTrigger>(); });
 		Add("OnAnimationEnd"sv, []() { return std::make_unique<OnAnimationEndTrigger>(); });

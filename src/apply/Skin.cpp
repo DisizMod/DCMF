@@ -1,6 +1,7 @@
 #include "Skin.h"
 
 #include "ActorState.h"
+#include "BodyTypes.h"
 #include "Overlay.h"
 #include "SkinSets.h"
 
@@ -59,30 +60,29 @@ namespace Apply
 			return out;
 		}
 
-		// The face's shapes are named after their head parts by editor ID; the game has no mouth type, a Misc part whose mesh or
-		// editor ID says mouth is it
-		std::unordered_set<std::string> MouthNames(RE::Actor* a_actor)
+		// The face's shapes are named after their head parts by editor ID: the actor's own parts, the race's for its sex, and
+		// their extra parts
+		std::unordered_map<std::string, const RE::BGSHeadPart*> HeadPartsOf(RE::Actor* a_actor)
 		{
-			std::unordered_set<std::string> out;
-			auto* base = a_actor->GetActorBase();
-			if (!base || !base->headParts) {
-				return out;
-			}
-			const std::function<void(RE::BGSHeadPart*)> add = [&](RE::BGSHeadPart* a_part) {
-				if (!a_part) {
+			std::unordered_map<std::string, const RE::BGSHeadPart*> out;
+			const std::function<void(const RE::BGSHeadPart*)> add = [&](const RE::BGSHeadPart* a_part) {
+				if (!a_part || a_part->formEditorID.empty() || !out.emplace(Lower(a_part->formEditorID.c_str()), a_part).second) {
 					return;
 				}
-				const auto id = Lower(a_part->formEditorID.c_str());
-				const char* model = a_part->GetModel();
-				if (!id.empty() && a_part->type == RE::BGSHeadPart::HeadPartType::kMisc && (id.find("mouth") != std::string::npos || Lower(model ? model : "").find("mouth") != std::string::npos)) {
-					out.insert(id);
-				}
-				for (auto* extra : a_part->extraParts) {
+				for (const auto* extra : a_part->extraParts) {
 					add(extra);
 				}
 			};
-			for (std::int8_t i = 0; i < base->numHeadParts; ++i) {
+			auto* base = a_actor->GetActorBase();
+			for (std::int8_t i = 0; base && base->headParts && i < base->numHeadParts; ++i) {
 				add(base->headParts[i]);
+			}
+			auto* race = a_actor->GetRace();
+			const auto sex = base && base->GetSex() == RE::SEX::kFemale ? 1 : 0;
+			if (const auto* face = race ? race->faceRelatedData[sex] : nullptr; face && face->headParts) {
+				for (const auto* part : *face->headParts) {
+					add(part);
+				}
 			}
 			return out;
 		}
@@ -132,20 +132,30 @@ namespace Apply
 			}
 
 			if (faceNode) {
-				const auto mouths = MouthNames(a_actor);
+				// The mouth by the head type's row: the game has no mouth type
+				const auto headParts = HeadPartsOf(a_actor);
+				std::unordered_set<std::string> mouths;
+				for (const auto& id : BodyTypes::MouthsOf(BodyTypes::HeadPathOf(a_actor))) {
+					mouths.insert(Lower(id));
+				}
 				for (const auto& child : faceNode->GetChildren()) {
 					auto* geometry = child ? child->AsGeometry() : nullptr;
 					auto* material = geometry ? MaterialOf(geometry) : nullptr;
 					if (!material || IsOverlayName(child.get())) {
 						continue;
 					}
+					const auto name = Lower(child->name.c_str() ? child->name.c_str() : "");
+					const auto part = headParts.find(name);
+					if (part == headParts.end()) {
+						continue;
+					}
 					SkinTarget target;
 					target.geometry = RE::NiPointer(geometry);
-					if (material->GetFeature() == RE::BSShaderMaterial::Feature::kFaceGen) {
-						target.part = Scan::SkinPart::kHead;
-						target.bFace = true;
-					} else if (const auto name = Lower(child->name.c_str()); mouths.contains(name) || name.find("mouth") != std::string::npos) {
+					target.bFace = material->GetFeature() == RE::BSShaderMaterial::Feature::kFaceGen;
+					if (mouths.contains(name)) {
 						target.part = Scan::SkinPart::kMouth;
+					} else if (part->second->type == RE::BGSHeadPart::HeadPartType::kFace) {
+						target.part = Scan::SkinPart::kHead;
 					} else {
 						continue;
 					}
@@ -170,20 +180,23 @@ namespace Apply
 			return loaded;
 		}
 
-		// The set's stated maps loaded and put on every target of the part; a map it leaves gets the original back
-		void Wear(SkinData& a_data, const Skins::Set& a_set, RE::FormID a_actor)
+		// The sets' stated maps loaded and put on every target of the part, a later set's over an earlier's; a map none
+		// states gets the original back
+		void Wear(SkinData& a_data, const std::vector<const Skins::Set*>& a_sets, RE::FormID a_actor)
 		{
 			std::array<std::array<RE::NiPointer<RE::NiSourceTexture>, kMaps>, static_cast<std::size_t>(Scan::SkinPart::kTotal)> loaded;
 			for (std::uint8_t p = 0; p < static_cast<std::uint8_t>(Scan::SkinPart::kTotal); ++p) {
-				const auto& textures = a_set.GetTextures(static_cast<Scan::SkinPart>(p));
 				for (std::size_t m = 0; m < kMaps; ++m) {
-					const auto& [bEnabled, path] = textures.maps[m];
-					if (!bEnabled || path.empty()) {
-						continue;
-					}
-					loaded[p][m] = Load(path);
-					if (!loaded[p][m]) {
-						logger::warn("skin: {:08X} '{}': {} {} '{}' would not load; the slot is left as it is", a_actor, a_set.GetName(), Scan::SkinPartName(static_cast<Scan::SkinPart>(p)), Skins::MapName(static_cast<Skins::Map>(m)), path);
+					for (auto set = a_sets.rbegin(); set != a_sets.rend(); ++set) {
+						const auto& [bEnabled, path] = (*set)->GetTextures(static_cast<Scan::SkinPart>(p)).maps[m];
+						if (!bEnabled || path.empty()) {
+							continue;
+						}
+						loaded[p][m] = Load(path);
+						if (!loaded[p][m]) {
+							logger::warn("skin: {:08X} '{}': {} {} '{}' would not load; the slot is left as it is", a_actor, (*set)->GetName(), Scan::SkinPartName(static_cast<Scan::SkinPart>(p)), Skins::MapName(static_cast<Skins::Map>(m)), path);
+						}
+						break;
 					}
 				}
 			}
@@ -288,25 +301,30 @@ namespace Apply
 			}
 
 			if (a_data.applied != pick) {
-				// The set by its name, the first mod's that defines it
+				// Each set by its name, the first mod's that defines it, merged lowest first
 				const auto sets = Skins::ListSets();
-				const auto set = std::ranges::find_if(sets, [&](const Skins::Listed& a_listed) { return a_listed.set->GetName() == pick; });
-				if (set == sets.end()) {
-					if (a_data.bWritten) {
-						Restore(a_data, root);
-						a_data.bWritten = false;
+				std::vector<const Skins::Set*> worn;
+				std::string said;
+				for (const auto& name : SkinSetsOf(pick)) {
+					const auto set = std::ranges::find_if(sets, [&](const Skins::Listed& a_listed) { return a_listed.set->GetName() == name; });
+					if (set == sets.end()) {
+						logger::warn("skin: {:08X} asks for '{}', which no mod defines", actor->GetFormID(), name);
+						continue;
 					}
-					a_data.applied = pick;
-					logger::warn("skin: {:08X} asks for '{}', which no mod defines", actor->GetFormID(), pick);
-					return;
+					worn.push_back(set->set);
+					said += std::format("{}'{}' from {}", said.empty() ? "" : " + ", name, set->mod);
 				}
 				if (a_data.bWritten) {
 					Restore(a_data, root);
+					a_data.bWritten = false;
 				}
-				Wear(a_data, *set->set, actor->GetFormID());
 				a_data.applied = pick;
+				if (worn.empty()) {
+					return;
+				}
+				Wear(a_data, worn, actor->GetFormID());
 				a_data.bWritten = true;
-				logger::info("skin: {:08X} wears '{}' from {}", actor->GetFormID(), pick, set->mod);
+				logger::info("skin: {:08X} wears {}", actor->GetFormID(), said);
 				return;
 			}
 

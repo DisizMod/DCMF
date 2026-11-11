@@ -76,6 +76,7 @@ namespace Channels
 		[[nodiscard]] std::string_view GetDescription() const override { return "A name picked from the channel's list."sv; }
 
 		ReferenceChannelComponent* value;
+		LayerChannelComponent* layer = nullptr;  // a skin set's: Overwrite or Merge
 	};
 
 	class HeadPartChannel : public Channel

@@ -2119,7 +2119,7 @@ namespace Conditions
 		[[nodiscard]] RE::BSString GetArgument() const override { return textComponent->GetArgument(); }
 
 		[[nodiscard]] RE::BSString GetName() const override { return "HasBone"sv.data(); }
-		[[nodiscard]] RE::BSString GetDescription() const override { return "Checks if a bone of this name moves something on the actor's loaded 3D: a worn mesh is skinned to it or to a bone below it. False while the 3D is not loaded."sv.data(); }
+		[[nodiscard]] RE::BSString GetDescription() const override { return "Checks if the actor's loaded 3D has a bone of this name, whether or not anything moves with it. False while the 3D is not loaded."sv.data(); }
 		[[nodiscard]] constexpr REL::Version GetRequiredVersion() const override { return { 1, 0, 0 }; }
 
 		TextConditionComponent* textComponent;

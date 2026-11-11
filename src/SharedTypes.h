@@ -579,6 +579,9 @@ namespace Components
 		// Random Value in the type slider: a number drawn between two bounds, read where the draw's context is known
 		bool bRandomOffered = false;
 
+		// An angle, kept in radians: its static value and random bounds shown in the unit the settings pick
+		bool bAngle = false;
+
 	protected:
 		Type _type = Type::kStaticValue;
 		Type _forcedType = Type::kNone;

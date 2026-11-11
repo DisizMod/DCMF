@@ -55,6 +55,8 @@ void Settings::ReadSettings()
 		ReadBoolSetting(ini, "General", "bCreatePersonalMod", bCreatePersonalMod);
 		ReadUInt32Setting(ini, "General", "uDefaultEditMode", uDefaultEditMode);
 		uDefaultEditMode = (std::min)(uDefaultEditMode, 2u);
+		ReadUInt32Setting(ini, "General", "uAngleUnit", uAngleUnit);
+		uAngleUnit = (std::min)(uAngleUnit, 1u);
 		ReadFloatSetting(ini, "General", "fDefaultTransitionTime", fDefaultTransitionTime);
 
 		// Tracking
@@ -170,6 +172,7 @@ void Settings::WriteSettings()
 	ini.SetBoolValue("General", "bHeadPartsFollowRaceAndSex", bHeadPartsFollowRaceAndSex);
 	ini.SetBoolValue("General", "bCreatePersonalMod", bCreatePersonalMod);
 	ini.SetLongValue("General", "uDefaultEditMode", uDefaultEditMode);
+	ini.SetLongValue("General", "uAngleUnit", uAngleUnit);
 	ini.SetDoubleValue("General", "fDefaultTransitionTime", fDefaultTransitionTime);
 
 	// Tracking

@@ -432,6 +432,7 @@ namespace Scheduler
 	{
 		g_needsCompile = true;
 		Resolve::ForgetDraws();
+		ClipPlayer::ForgetKeys();
 		Triggers::Changed();
 	}
 

@@ -16,7 +16,9 @@ namespace DCMF_API::VertexOffset
 	{
 	public:
 		/// <summary>Offsets for one of the actor's shapes, replacing what this owner set for it before. Every shape drawing
-		/// from the same vertex buffer shows them, RaceMenu's overlays included. Any thread; the data is copied at once.</summary>
+		/// from the same vertex buffer shows them, RaceMenu's overlays included. A face shape (head, mouth, brows, lashes,
+		/// eyes) takes them too: they go under its expressions and phonemes, and show when the engine next updates the face.
+		/// Any thread; the data is copied at once.</summary>
 		/// <param name="a_owner">Who sets them; owners' offsets add up</param>
 		/// <param name="a_vertices">The vertex indices, a_count of them</param>
 		/// <param name="a_xyz">The offsets, x, y and z for each index</param>
@@ -37,6 +39,7 @@ namespace DCMF_API::VertexOffset
 		/// <summary>Rotations of the vertices' frames for one of the actor's shapes, replacing what this owner set for it before:
 		/// each vertex's normal, tangent and bitangent (as the shape has them, base and morphs) turned by its rotation at upload,
 		/// so lighting -- a tangent-space normal map's -- follows the skin as offsets moved it. Owners' rotations compose.
+		/// A face shape takes none: false.
 		/// Any thread; the data is copied at once.</summary>
 		/// <param name="a_owner">Who sets them</param>
 		/// <param name="a_vertices">The vertex indices, a_count of them</param>

@@ -494,6 +494,9 @@ namespace Channels
 			} else {
 				auto reference = std::make_unique<ReferenceChannel>(ItemsFor(a_id, entry));
 				reference->value->warningOf = OverlayWarning(a_id, entry);
+				if (a_id.GetKind() == Apply::Kind::kSkin) {
+					reference->layer = reference->AddComponent<LayerChannelComponent>("Layer"sv, "Overwrite: this set replaces what lower priority rows set. Merge: this set goes on top of them, the maps it names over theirs, the rest still theirs."sv);
+				}
 				channel = std::move(reference);
 			}
 			break;
@@ -508,6 +511,7 @@ namespace Channels
 			const float start = std::clamp(bPose || entry.start != 0.f ? entry.start : entry.neutral, entry.low, entry.high);
 			auto number = std::make_unique<NumberChannel>(entry.low, entry.high, start);
 			number->blend->bAbsoluteOffered = kind == Apply::Kind::kBodyMorph && entry.bScanned;
+			number->value->value.bAngle = kind == Apply::Kind::kBone && (entry.display == "x"sv || entry.display == "y"sv || entry.display == "z"sv);
 			channel = std::move(number);
 			break;
 		}

@@ -259,7 +259,7 @@ namespace Apply
 		}
 	}
 
-	// A bone's six entries, in the order Bone::Property counts, grouped under the bone; a pose bone shows its scale alone
+	// A bone's nine entries, in the order Bone::Property counts, grouped under the bone; a pose bone shows its scale alone
 	void Entries::AddBone(std::string_view a_bone, bool a_bPose)
 	{
 		const auto add = [&](std::string_view a_property, std::string a_description, ValueType a_type, float a_low, float a_high, float a_neutral, std::vector<std::string> a_modes = {}) {
@@ -277,12 +277,15 @@ namespace Apply
 			Add(Kind::kBone, std::move(entry));
 		};
 		// The modes in the order Bone::Mode counts
-		add("mode", "Offset adds the angles to the animation, Fixed puts them on the bone's rest, Released leaves the bone to the animation and other mods.", ValueType::kMode, 0.f, 1.f, -1.f, { "Offset", "Fixed", "Released" });
+		add("mode", "Offset adds the angles and the moves to the animation, Fixed puts them on the bone's rest, Released leaves the bone to the animation and other mods.", ValueType::kMode, 0.f, 1.f, -1.f, { "Offset", "Fixed", "Released" });
 		add("scale", "Scales the bone and everything below it.", ValueType::kNumber, 0.25f, 4.f, 1.f);
-		add("x", "Turns the bone about its x axis, in radians.", ValueType::kNumber, -1.5f, 1.5f, 0.f);
-		add("y", "Turns the bone about its y axis, in radians.", ValueType::kNumber, -1.5f, 1.5f, 0.f);
-		add("z", "Turns the bone about its z axis, in radians.", ValueType::kNumber, -1.5f, 1.5f, 0.f);
+		add("x", "Turns the bone about its x axis, in radians.", ValueType::kNumber, -std::numbers::pi_v<float>, std::numbers::pi_v<float>, 0.f);
+		add("y", "Turns the bone about its y axis, in radians.", ValueType::kNumber, -std::numbers::pi_v<float>, std::numbers::pi_v<float>, 0.f);
+		add("z", "Turns the bone about its z axis, in radians.", ValueType::kNumber, -std::numbers::pi_v<float>, std::numbers::pi_v<float>, 0.f);
 		add("length", "Moves the bone's children away from it, in game units, as XPMSE's length sliders do.", ValueType::kNumber, -10.f, 10.f, 0.f);
+		add("move x", "Moves the bone along its own x axis as posed, before its turns, in game units, everything below it with it.", ValueType::kNumber, -20.f, 20.f, 0.f);
+		add("move y", "Moves the bone along its own y axis as posed, before its turns, in game units, everything below it with it.", ValueType::kNumber, -20.f, 20.f, 0.f);
+		add("move z", "Moves the bone along its own z axis as posed, before its turns, in game units, everything below it with it.", ValueType::kNumber, -20.f, 20.f, 0.f);
 	}
 
 	void Entries::Populate(const Scan::Catalogue& a_catalogue)

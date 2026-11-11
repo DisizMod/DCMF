@@ -67,6 +67,7 @@ add_commonlibsse_plugin(DCMF
     UI/UIManager.cpp
     UI/UIMain.cpp
     UI/UIActor.cpp
+    UI/BoneGizmo.cpp
     UI/UIModifierLog.cpp
     UI/UITimeline.cpp
     UI/UIErrorBanner.cpp

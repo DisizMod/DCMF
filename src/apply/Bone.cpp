@@ -174,7 +174,9 @@ namespace Apply
 			logger::error("bone: BSFadeNode vtable slot 0x{:X} is empty; nothing patched", kUpdateDownwardPassVtableIndex);
 			return false;
 		}
-		g_original = reinterpret_cast<UpdateDownwardPass_t*>(vtable.write_vfunc(kUpdateDownwardPassVtableIndex, UpdateDownwardPassHook));
+		// The engine's own in hand before the hook goes in: a job thread may call the slot the moment it is written
+		g_original = *reinterpret_cast<UpdateDownwardPass_t**>(slot);
+		vtable.write_vfunc(kUpdateDownwardPassVtableIndex, UpdateDownwardPassHook);
 		logger::info("bone: hooked BSFadeNode::UpdateDownwardPass at vtable slot 0x{:X}", kUpdateDownwardPassVtableIndex);
 		return true;
 	}
@@ -206,6 +208,9 @@ namespace Apply
 					}
 					if (a_bone.node->local.scale == a_bone.written.scale) {
 						a_bone.node->local.scale = a_bone.animated.scale;
+					}
+					if (SamePoint(a_bone.node->local.translate, a_bone.written.translate)) {
+						a_bone.node->local.translate = a_bone.animated.translate;
 					}
 				}
 				for (auto& child : a_bone.children) {
@@ -261,13 +266,13 @@ namespace Apply
 					}
 					auto held = std::ranges::find(a_data.bones, slot, [](const auto& a_entry) { return a_entry.first; });
 					if (held == a_data.bones.end()) {
-						held = a_data.bones.insert(a_data.bones.end(), { slot, BoneWrite{ .node = RE::NiPointer(a_node), .first = a_node->local.rotate } });
+						held = a_data.bones.insert(a_data.bones.end(), { slot, BoneWrite{ .node = RE::NiPointer(a_node), .first = a_node->local.rotate, .firstTranslate = a_node->local.translate } });
 					}
 					record = &held->second;
 				} else {
 					auto held = std::ranges::find(a_data.named, std::string_view(a_name), [](const auto& a_entry) { return std::string_view(a_entry.first); });
 					if (held == a_data.named.end()) {
-						held = a_data.named.insert(a_data.named.end(), { std::string(a_name), BoneWrite{ .node = RE::NiPointer(a_node), .first = a_node->local.rotate } });
+						held = a_data.named.insert(a_data.named.end(), { std::string(a_name), BoneWrite{ .node = RE::NiPointer(a_node), .first = a_node->local.rotate, .firstTranslate = a_node->local.translate } });
 					}
 					record = &held->second;
 				}
@@ -383,7 +388,7 @@ namespace Apply
 				}
 			}
 
-			// Per bone: its mode, scale, three angles and length, gathered from the sorted samples, on top of the aims:
+			// Per bone: its mode, scale, three angles, length and three moves, gathered from the sorted samples, on top of the aims:
 			// an angle the author sets is an offset on whatever the tracking or the rest did
 			for (std::size_t i = 0; i < samples.size();) {
 				const auto slot = samples[i].index / perBone;
@@ -391,6 +396,7 @@ namespace Apply
 				float scale = 1.f;
 				float angles[3]{};
 				float length = 0.f;
+				float moves[3]{};
 				for (; i < samples.size() && samples[i].index / perBone == slot; ++i) {
 					switch (static_cast<Property>(samples[i].index % perBone)) {
 					case Property::kMode:
@@ -411,6 +417,15 @@ namespace Apply
 					case Property::kLength:
 						length = samples[i].value;
 						break;
+					case Property::kMoveX:
+						moves[0] = samples[i].value;
+						break;
+					case Property::kMoveY:
+						moves[1] = samples[i].value;
+						break;
+					case Property::kMoveZ:
+						moves[2] = samples[i].value;
+						break;
 					default:
 						break;
 					}
@@ -429,6 +444,7 @@ namespace Apply
 					}
 					if (write.node) {
 						write.first = write.node->local.rotate;
+						write.firstTranslate = write.node->local.translate;
 					} else {
 						logger::info("bone: '{}' is not on this actor's skeleton", name);
 					}
@@ -446,10 +462,19 @@ namespace Apply
 				if (mode == Mode::kFixed && !write.bRested) {
 					write.node->local.rotate = write.first;
 				}
+				// The bone's own axes as posed, before the angles turn it: the moves go along them, as NiOverride's do
+				const auto posed = write.node->local.rotate;
 				RE::NiMatrix3 turn;
 				turn.SetEulerAnglesXYZ(angles[0], angles[1], angles[2]);
 				write.node->local.rotate = write.node->local.rotate * turn;
 				write.node->local.scale = write.animated.scale * scale;
+				// The moves, in the bone's own axes and scale: on the animation's place, or on its first place when Fixed
+				const auto move = posed * (RE::NiPoint3{ moves[0], moves[1], moves[2] } * write.animated.scale);
+				if (mode == Mode::kFixed) {
+					write.node->local.translate = write.firstTranslate + move;
+				} else if (move.x != 0.f || move.y != 0.f || move.z != 0.f) {
+					write.node->local.translate = write.node->local.translate + move;
+				}
 				// Length: each child moved away from the bone along the line to it, its offset as found kept for the take-back
 				if (length != 0.f) {
 					if (auto* node = write.node->AsNode()) {

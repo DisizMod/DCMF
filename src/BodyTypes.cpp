@@ -60,6 +60,13 @@ namespace BodyTypes
 						}
 					}
 				}
+				if (const auto mouth = item.FindMember("mouth"); mouth != item.MemberEnd() && mouth->value.IsArray()) {
+					for (const auto& part : mouth->value.GetArray()) {
+						if (part.IsString()) {
+							row.mouth.emplace_back(part.GetString());
+						}
+					}
+				}
 				if (!row.name.empty()) {
 					a_out.push_back(std::move(row));
 				}
@@ -78,6 +85,13 @@ namespace BodyTypes
 					matches.PushBack(rapidjson::Value(match.data(), a_allocator), a_allocator);
 				}
 				item.AddMember("matches", matches, a_allocator);
+				if (!row.mouth.empty()) {
+					rapidjson::Value mouth(rapidjson::kArrayType);
+					for (const auto& part : row.mouth) {
+						mouth.PushBack(rapidjson::Value(part.data(), a_allocator), a_allocator);
+					}
+					item.AddMember("mouth", mouth, a_allocator);
+				}
 				out.PushBack(item, a_allocator);
 			}
 			return out;
@@ -228,6 +242,7 @@ namespace BodyTypes
 					if (out.uv.empty()) {
 						out.uv = VanillaUv(Scan::SkinPart::kBody, model.bFemale);
 					}
+					logger::info("bodytypes: '{}' is {}{}", out.path, out.type, out.reason.empty() ? std::string{} : " -- " + out.reason);
 					g_resolutions.push_back(std::move(out));
 				} else if (model.part == Scan::SkinPart::kHead) {
 					Resolution out{ .part = Scan::SkinPart::kHead, .path = model.model };
@@ -270,6 +285,11 @@ namespace BodyTypes
 				for (auto& match : row.matches) {
 					if (std::ranges::find(it->matches, match) == it->matches.end()) {
 						it->matches.push_back(std::move(match));
+					}
+				}
+				for (auto& part : row.mouth) {
+					if (std::ranges::find(it->mouth, part) == it->mouth.end()) {
+						it->mouth.push_back(std::move(part));
 					}
 				}
 				it->files.push_back(a_file);
@@ -339,7 +359,10 @@ namespace BodyTypes
 		std::scoped_lock lock(g_lock);
 		std::vector<std::string> out{ std::string(kVanilla) };
 		for (const auto& row : a_part == Scan::SkinPart::kHead ? g_config.heads : g_config.bodies) {
-			out.push_back(row.name);
+			// The vanilla row holds vanilla's mouths; vanilla is offered once
+			if (!SameName(row.name, kVanilla)) {
+				out.push_back(row.name);
+			}
 		}
 		return out;
 	}
@@ -422,7 +445,15 @@ namespace BodyTypes
 		}
 		EnsureResolvedLocked();
 		const auto it = std::ranges::find_if(g_resolutions, [&](const Resolution& a_resolution) { return a_resolution.part == a_part && a_resolution.path == a_path; });
-		return it != g_resolutions.end() ? it->type : std::string(kVanilla);
+		if (it == g_resolutions.end()) {
+			// A body no race's skin wears, as an NPC's own skin's: the scan never resolved it
+			static std::unordered_set<std::string> said;
+			if (said.emplace(a_path).second) {
+				logger::warn("bodytypes: '{}' is no race's skin body, so the scan never read it; it counts as vanilla", a_path);
+			}
+			return std::string(kVanilla);
+		}
+		return it->type;
 	}
 
 	std::vector<std::string> TypesOf(Scan::SkinPart a_part, std::string_view a_path)
@@ -492,6 +523,16 @@ namespace BodyTypes
 			*a_why = std::format("no scanned {} for a race whose body is {}", Scan::SkinPartName(a_part), a_uv);
 		}
 		return {};
+	}
+
+	std::vector<std::string> MouthsOf(std::string_view a_headPath)
+	{
+		std::scoped_lock lock(g_lock);
+		if (const auto* row = HeadRow(g_config, a_headPath)) {
+			return row->mouth;
+		}
+		const auto vanilla = std::ranges::find_if(g_config.heads, [](const Row& a_row) { return SameName(a_row.name, kVanilla); });
+		return vanilla != g_config.heads.end() ? vanilla->mouth : std::vector<std::string>{};
 	}
 
 	std::string UvOf(Scan::SkinPart a_part, std::string_view a_path, bool a_bFemale)

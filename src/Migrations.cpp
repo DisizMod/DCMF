@@ -174,6 +174,36 @@ namespace Migrations
 			return changed;
 		}
 
+		// 1.5.0: a clip with no triggers fired when its conditions came to hold; an OnConditionsTrue trigger does that now
+		std::size_t TriggerlessToConditionsTrue(rapidjson::Document& a_doc, std::string_view)
+		{
+			auto& allocator = a_doc.GetAllocator();
+			std::size_t changed = 0;
+			const auto clips = a_doc.FindMember("clips");
+			if (clips == a_doc.MemberEnd() || !clips->value.IsArray()) {
+				return 0;
+			}
+			for (auto& clip : clips->value.GetArray()) {
+				if (!clip.IsObject()) {
+					continue;
+				}
+				auto triggers = clip.FindMember("triggers");
+				if (triggers == clip.MemberEnd()) {
+					clip.AddMember("triggers", rapidjson::Value(rapidjson::kArrayType), allocator);
+					triggers = clip.FindMember("triggers");
+				}
+				if (!triggers->value.IsArray() || !triggers->value.Empty()) {
+					continue;
+				}
+				rapidjson::Value trigger(rapidjson::kObjectType);
+				trigger.AddMember("type", "OnConditionsTrue", allocator);
+				trigger.AddMember("disabled", false, allocator);
+				triggers->value.PushBack(trigger, allocator);
+				++changed;
+			}
+			return changed;
+		}
+
 		struct Step
 		{
 			REL::Version to;
@@ -185,6 +215,7 @@ namespace Migrations
 		const std::array kSteps{
 			Step{ { 1, 1, 0 }, "random scopes to seeds"sv, &RandomScopeToSeed },
 			Step{ { 1, 2, 0 }, "the slot conditions to IsWornNamed, IsWorn and IsWornFromPlugin"sv, &SlotlessWorn },
+			Step{ { 1, 5, 0 }, "clips with no triggers to an OnConditionsTrue trigger"sv, &TriggerlessToConditionsTrue },
 		};
 	}
 

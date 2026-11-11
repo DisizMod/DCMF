@@ -1,6 +1,8 @@
 #include "Scan.h"
 #include "Tri.h"
 
+#include <rapidjson/document.h>
+
 #include <charconv>
 
 namespace Scan
@@ -8,6 +10,7 @@ namespace Scan
 	namespace
 	{
 		constexpr auto kFaceGenMorphs = "meshes/actors/character/facegenmorphs"sv;
+		constexpr auto kMfee = "SKSE/Plugins/MuFacialExpressionExtended"sv;
 
 		std::string_view Trim(std::string_view a_text)
 		{
@@ -174,6 +177,137 @@ namespace Scan
 			}
 		};
 
+		// DCMF's *.morphs.json: extra TRIs added onto a head part's TRI, Data-relative; registered first, so it wins
+		class DcmfMorphFiles : public ISource
+		{
+		public:
+			std::string_view GetName() const override { return "Morph files"sv; }
+			Target GetTarget() const override { return Target::kFaceMorphs; }
+
+			void Run(Context& a_context) override
+			{
+				struct Extension
+				{
+					std::string origin;
+					std::string source;
+					std::string tri;
+					std::string category;
+				};
+				std::vector<Extension> extensions;
+
+				for (const auto& listed : Files::DcmfFiles(".morphs.json"sv)) {
+					const auto origin = DataRelative(listed);
+					rapidjson::Document document;
+					const auto text = Files::ReadText(listed);
+					const bool bValid = !document.Parse(text.data()).HasParseError() && document.IsObject();
+					const auto list = bValid ? document.FindMember("extensions") : document.MemberEnd();
+					if (!bValid || list == document.MemberEnd() || !list->value.IsArray()) {
+						a_context.Report(origin, "not valid JSON with an extensions list; its morphs are not scanned");
+						continue;
+					}
+					for (const auto& entry : list->value.GetArray()) {
+						const auto extends = entry.IsObject() ? entry.FindMember("extends") : entry.MemberEnd();
+						const auto tri = entry.IsObject() ? entry.FindMember("tri") : entry.MemberEnd();
+						if (!entry.IsObject() || extends == entry.MemberEnd() || !extends->value.IsString() || tri == entry.MemberEnd() || !tri->value.IsString()) {
+							a_context.Report(origin, "an extension without extends and tri is skipped");
+							continue;
+						}
+						const auto category = entry.FindMember("category");
+						extensions.push_back({ origin, Files::Normalize(extends->value.GetString()), Files::Normalize(tri->value.GetString()),
+							category != entry.MemberEnd() && category->value.IsString() ? category->value.GetString() : "" });
+					}
+				}
+
+				a_context.progress.total = static_cast<uint32_t>(extensions.size());
+				for (const auto& extension : extensions) {
+					FaceMorphSet set;
+					if (ReadSet(a_context, extension.tri, set, std::format("listed in {}, but the file is missing", extension.origin))) {
+						set.extends = extension.source;
+						if (!extension.category.empty()) {
+							for (auto& morph : set.morphs) {
+								morph.category = extension.category;
+							}
+						}
+						a_context.out.faceMorphs.push_back(std::move(set));
+					}
+					++a_context.progress.done;
+				}
+			}
+		};
+
+		// MuFacialExpressionExtended's ini files: extra TRIs added onto a head part's TRI, both relative to meshes
+		class MfeeExtensions : public ISource
+		{
+		public:
+			std::string_view GetName() const override { return "MFEE extensions"sv; }
+			Target GetTarget() const override { return Target::kFaceMorphs; }
+
+			void Run(Context& a_context) override
+			{
+				struct Extension
+				{
+					std::string ini;
+					std::string source;
+					std::string tri;
+				};
+				std::vector<Extension> extensions;
+
+				for (const auto& file : Files::List(kMfee, ".ini"sv, false)) {
+					const auto text = Files::ReadText(file);
+					for (const auto line : Lines(text)) {
+						const auto equals = line.find('=');
+						if (equals == std::string_view::npos) {
+							continue;
+						}
+						const auto key = Trim(line.substr(0, equals));
+						if (!EqualNoCase(key, "extension") && !EqualNoCase(key, "extensionfile")) {
+							continue;
+						}
+						const auto paths = Split(line.substr(equals + 1), ',');
+						if (paths.empty() || paths[0].empty()) {
+							continue;
+						}
+						const auto source = "meshes/" + Files::Normalize(paths[0]);
+						for (std::size_t i = 1; i < paths.size(); ++i) {
+							if (!paths[i].empty()) {
+								extensions.push_back({ DataRelative(file), source, "meshes/" + Files::Normalize(paths[i]) });
+							}
+						}
+					}
+				}
+
+				// Morphs/*.ini: Category|Morph, one per line
+				for (const auto& file : Files::List(std::format("{}/Morphs", kMfee), ".ini"sv, false)) {
+					const auto origin = DataRelative(file);
+					const auto text = Files::ReadText(file);
+					for (const auto line : Lines(text)) {
+						const auto bar = line.find('|');
+						if (bar == std::string_view::npos) {
+							continue;
+						}
+						Morph morph;
+						morph.name = Trim(line.substr(bar + 1));
+						morph.category = Trim(line.substr(0, bar));
+						if (morph.name.empty() || morph.category.empty()) {
+							continue;
+						}
+						morph.foundBy.push_back({ std::string(GetName()), origin });
+						a_context.out.faceSliders.push_back(std::move(morph));
+					}
+				}
+
+				a_context.progress.total = static_cast<uint32_t>(extensions.size());
+				for (const auto& extension : extensions) {
+					FaceMorphSet set;
+					if (ReadSet(a_context, extension.tri, set, std::format("listed in {}, but the file is missing", extension.ini))) {
+						set.extends = extension.source;
+						a_context.out.faceMorphs.push_back(std::move(set));
+					}
+					++a_context.progress.done;
+				}
+			}
+		};
+
 		// RaceMenu's facegenmorphs/<plugin>/sliders/*.ini: what each morph is for, and which two make one slider
 		class RaceMenuSliders : public ISource
 		{
@@ -325,9 +459,11 @@ namespace Scan
 
 	void AddFaceMorphSources(Scanner& a_scanner)
 	{
+		a_scanner.AddSource(std::make_unique<DcmfMorphFiles>());
 		a_scanner.AddSource(std::make_unique<RaceMenuHeadPartSliders>());
 		a_scanner.AddSource(std::make_unique<HeadPartTris>());
 		a_scanner.AddSource(std::make_unique<RaceMenuExtensions>());
+		a_scanner.AddSource(std::make_unique<MfeeExtensions>());
 		a_scanner.AddSource(std::make_unique<RaceMenuSliders>());
 	}
 }

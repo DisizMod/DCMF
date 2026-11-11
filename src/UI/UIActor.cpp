@@ -1,5 +1,7 @@
 #include "UIActor.h"
 
+#include "BoneGizmo.h"
+
 #include <imgui_stdlib.h>
 
 #include "Settings.h"
@@ -505,6 +507,8 @@ namespace UI
 			return filter.empty() || Utils::ContainsStringIgnoreCase(labelOf(a_row), filter) || Utils::ContainsStringIgnoreCase(a_row.entry.name, filter) || Utils::ContainsStringIgnoreCase(a_row.entry.group, filter);
 		};
 
+		// The value's widget's share of the row
+		constexpr float kFirstColumn = 0.72f;
 		const auto drawRow = [&](const Row& a_row) {
 			const auto key = a_row.id.raw;
 			const auto kind = a_row.id.GetKind();
@@ -665,7 +669,6 @@ namespace UI
 			// The value's widget: an on/off as legacy's toggle switch; anything else the channel editor's own widget over
 			// most of the row, clipped there, so what it writes in its second column is left out; a group, so a widget of
 			// more than one line keeps to its column. Editing a row not held holds it
-			constexpr float kFirstColumn = 0.72f;
 			ImGui::SameLine();
 			bool bChanged = false;
 			if (auto* toggle = dynamic_cast<Channels::SwitchChannel*>(channel)) {
@@ -693,7 +696,11 @@ namespace UI
 			// The name just past the widget's column, in the key colour while held; what it is on hover: its id, and
 			// what it does, or what kind of value it takes for one read from the load order
 			ImGui::SameLine(ImGui::GetWindowContentRegionMax().x * kFirstColumn);
-			if (bHeld) {
+			// A bone row the gizmo drags, in its handle's colour
+			const auto gizmoColour = kind == Apply::Kind::kBone && BoneGizmo::IsOn(refr->GetFormID(), a_row.entry.group) ? BoneGizmo::ColourOf(a_row.entry.display) : std::nullopt;
+			if (gizmoColour) {
+				UICommon::TextUnformattedColored(ImGui::ColorConvertU32ToFloat4(*gizmoColour), label.data());
+			} else if (bHeld) {
 				UICommon::TextUnformattedColored(UICommon::KEY_TEXT_COLOR, label.data());
 			} else {
 				ImGui::TextUnformatted(label.data());
@@ -816,11 +823,53 @@ namespace UI
 				}
 				bFirst = false;
 				ImGui::TextDisabled("%s", category.data());
+				// A bone's gizmo, over the game
+				if (families[f] == "Bone"sv) {
+					// Its right edge on the sliders'
+					const char* gizmoLabel = BoneGizmo::IsOn(refr->GetFormID(), category) ? "Hide gizmo" : "Gizmo";
+					const auto& style = ImGui::GetStyle();
+					ImGui::SameLine(ImGui::GetWindowContentRegionMax().x * kFirstColumn - style.ItemSpacing.x - ImGui::CalcTextSize(gizmoLabel).x - style.FramePadding.x * 2);
+					ImGui::PushID(category.data());
+					if (ImGui::SmallButton(gizmoLabel)) {
+						BoneGizmo::Toggle(refr->GetFormID(), category);
+					}
+					ImGui::PopID();
+					UICommon::AddTooltip("Draws arrows and rings on the bone over the game: an arrow moves it along its own axis, a ring turns it. The rows a drag changes are held.");
+				}
 				for (const auto& row : rows) {
 					drawRow(row);
 				}
 			}
 			ImGui::Unindent();
+		}
+
+		// The gizmo's bone, when it is this actor's and the menu is open: its six rows at their values, a drag holding the
+		// ones it changes
+		if (UIManager::GetSingleton().GetShowMain() && BoneGizmo::Actor() == refr->GetFormID() && !BoneGizmo::Bone().empty()) {
+			constexpr std::array properties{ "x"sv, "y"sv, "z"sv, "move x"sv, "move y"sv, "move z"sv };
+			std::array<Apply::ChannelId, 6> ids;
+			std::array<float, 6> values{};
+			bool bFound = true;
+			for (std::size_t i = 0; bFound && i < properties.size(); ++i) {
+				ids[i] = entries.Find(Apply::Kind::kBone, std::format("{}.{}", BoneGizmo::Bone(), properties[i]));
+				bFound = ids[i].IsValid();
+				if (bFound) {
+					const auto it = manual.values.find(ids[i].raw);
+					values[i] = it != manual.values.end() ? it->second : liveNumber(ids[i]).value_or(entries.Get(ids[i]).neutral);
+				}
+			}
+			auto* root = refr->Get3D(false);
+			auto* bone = bFound && root ? root->GetObjectByName(RE::BSFixedString(BoneGizmo::Bone())) : nullptr;
+			const auto before = values;
+			if (bone && BoneGizmo::Draw(bone, values)) {
+				state->manual.With([&](ActorState::Manual& a_manual) {
+					for (std::size_t i = 0; i < ids.size(); ++i) {
+						if (values[i] != before[i]) {
+							a_manual.values[ids[i].raw] = values[i];
+						}
+					}
+				});
+			}
 		}
 	}
 }

@@ -14,7 +14,7 @@ namespace Apply
 		// The vtable hook the pass runs from; false when nothing was patched
 		static bool Install();
 
-		// Six entries per bone, in this order
+		// Nine entries per bone, in this order
 		enum class Property : std::uint32_t
 		{
 			kMode,
@@ -23,6 +23,9 @@ namespace Apply
 			kY,
 			kZ,
 			kLength,
+			kMoveX,
+			kMoveY,
+			kMoveZ,
 			kTotal
 		};
 

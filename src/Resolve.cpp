@@ -901,14 +901,23 @@ namespace Resolve
 			}
 			case Apply::ValueType::kReference: {
 				// Set at once: the highest priority that names something. A skin set or an overlay goes by its name,
-				// looked up when it is applied; anything else by what its applier counts
+				// looked up when it is applied; anything else by what its applier counts. A skin set merged takes the
+				// rows below it too, down to an Overwrite
 				const bool bByName = id.GetKind() == Apply::Kind::kSkin || id.GetKind() == Apply::Kind::kOverlay;
+				std::vector<std::string> stacked;
 				for (auto it = list.rbegin(); it != list.rend(); ++it) {
 					const PickContext context{ a_refr, it->subMod, it->enteredAt };
 					bool bNothing = false;
 					if (bByName) {
-						if (const auto name = NameOf(it->channel, context, &bNothing); !name.empty()) {
-							a_out.texts[kind].push_back({ id.GetIndex(), name });
+						if (auto name = NameOf(it->channel, context, &bNothing); !name.empty()) {
+							const auto* row = dynamic_cast<Channels::ReferenceChannel*>(it->channel);
+							const bool bMerge = row && row->layer && row->layer->mode == Channels::LayerChannelComponent::Mode::kMerge;
+							if (std::ranges::find(stacked, name) == stacked.end()) {
+								stacked.push_back(std::move(name));
+							}
+							if (bMerge) {
+								continue;
+							}
 							break;
 						}
 					} else if (const auto value = ReferenceValue(it->channel, entry, context, &bNothing)) {
@@ -918,6 +927,13 @@ namespace Resolve
 					if (bNothing) {
 						break;
 					}
+				}
+				if (!stacked.empty()) {
+					std::string value;
+					for (auto name = stacked.rbegin(); name != stacked.rend(); ++name) {
+						value += value.empty() ? *name : Apply::kSkinSetSeparator + *name;
+					}
+					a_out.texts[kind].push_back({ id.GetIndex(), std::move(value) });
 				}
 				break;
 			}

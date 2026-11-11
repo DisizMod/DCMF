@@ -29,5 +29,7 @@ namespace Apply
 			std::vector<std::pair<std::uint32_t, std::uint32_t>> morphs;
 		};
 		[[nodiscard]] static std::optional<Morphable> MorphableOf(const RE::BSGeometry* a_geometry, std::uint32_t a_vertexCount);
+		// Any thread: the actor's face was written with new offsets; its morph generation goes up
+		static void FaceWritten(RE::FormID a_actor);
 	};
 }
