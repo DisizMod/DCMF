@@ -250,6 +250,16 @@ namespace Scan
 		{
 			std::vector<MorphSummary> out;
 			std::unordered_map<std::string, std::size_t> index;
+			// Each summary's provenances by source and origin, so foundBy takes each once without being searched
+			std::vector<std::unordered_set<std::string>> seen;
+			std::string provenanceKey;
+			const auto addProvenance = [&](std::size_t a_summary, const Provenance& a_provenance) {
+				provenanceKey.assign(a_provenance.source).append(1, '\n').append(a_provenance.origin);
+				if (!seen[a_summary].contains(provenanceKey)) {
+					seen[a_summary].insert(provenanceKey);
+					out[a_summary].foundBy.push_back(a_provenance);
+				}
+			};
 			for (std::size_t i = 0; i < a_sets.size(); ++i) {
 				for (const auto& morph : a_sets[i].morphs) {
 					const auto key = Lower(morph.name);
@@ -257,6 +267,7 @@ namespace Scan
 					if (it == index.end()) {
 						it = index.emplace(key, out.size()).first;
 						out.push_back({ .name = morph.name, .min = morph.min, .max = morph.max });
+						seen.emplace_back();
 					}
 					auto& summary = out[it->second];
 					summary.min = std::min(summary.min, morph.min);
@@ -271,10 +282,10 @@ namespace Scan
 						summary.sets.push_back(i);
 					}
 					for (const auto& provenance : a_sets[i].foundBy) {
-						AddProvenance(summary.foundBy, provenance);
+						addProvenance(it->second, provenance);
 					}
 					for (const auto& provenance : morph.foundBy) {
-						AddProvenance(summary.foundBy, provenance);
+						addProvenance(it->second, provenance);
 					}
 				}
 			}
@@ -305,6 +316,17 @@ namespace Scan
 			}
 		}
 
+		// Each entry's position by its key, the first when two share one
+		template <class T, class Key>
+		std::unordered_map<std::string, std::size_t> IndexBy(const std::vector<T>& a_items, Key a_key)
+		{
+			std::unordered_map<std::string, std::size_t> index;
+			for (std::size_t i = 0; i < a_items.size(); ++i) {
+				index.emplace(std::invoke(a_key, a_items[i]), i);
+			}
+			return index;
+		}
+
 		// Folds one source's findings into the whole
 		void Merge(Catalogue& a_to, const Catalogue& a_from)
 		{
@@ -320,18 +342,19 @@ namespace Scan
 			Append(a_to.boneSources, a_from.boneSources);
 			Append(a_to.bones, a_from.bones);
 
+			auto faces = IndexBy(a_to.faceMorphs, &FaceMorphSet::tri);
 			for (const auto& set : a_from.faceMorphs) {
-				auto it = std::ranges::find_if(a_to.faceMorphs, [&](const FaceMorphSet& s) { return s.tri == set.tri; });
-				if (it == a_to.faceMorphs.end()) {
+				const auto [at, bNew] = faces.try_emplace(set.tri, a_to.faceMorphs.size());
+				if (bNew) {
 					a_to.faceMorphs.push_back(set);
 					continue;
 				}
+				auto* it = &a_to.faceMorphs[at->second];
 				if (it->extends.empty()) {
 					it->extends = set.extends;
 				}
 				if (it->vertexCount == 0) {
 					it->vertexCount = set.vertexCount;
-					it->sample = set.sample;
 				}
 				MergeMorphs(it->morphs, set.morphs);
 				AppendUnique(it->headParts, set.headParts);
@@ -340,12 +363,14 @@ namespace Scan
 				}
 			}
 
+			auto bodies = IndexBy(a_to.bodyMorphs, &BodyMorphSet::key);
 			for (const auto& set : a_from.bodyMorphs) {
-				auto it = std::ranges::find_if(a_to.bodyMorphs, [&](const BodyMorphSet& s) { return s.key == set.key; });
-				if (it == a_to.bodyMorphs.end()) {
+				const auto [at, bNew] = bodies.try_emplace(set.key, a_to.bodyMorphs.size());
+				if (bNew) {
 					a_to.bodyMorphs.push_back(set);
 					continue;
 				}
+				auto* it = &a_to.bodyMorphs[at->second];
 				if (it->project.empty()) {
 					it->project = set.project;
 				}
@@ -370,12 +395,14 @@ namespace Scan
 				}
 			}
 
+			auto models = IndexBy(a_to.skinModels, &SkinModel::model);
 			for (const auto& model : a_from.skinModels) {
-				auto it = std::ranges::find_if(a_to.skinModels, [&](const SkinModel& m) { return m.model == model.model; });
-				if (it == a_to.skinModels.end()) {
+				const auto [at, bNew] = models.try_emplace(model.model, a_to.skinModels.size());
+				if (bNew) {
 					a_to.skinModels.push_back(model);
 					continue;
 				}
+				auto* it = &a_to.skinModels[at->second];
 				it->bMale = it->bMale || model.bMale;
 				it->bFemale = it->bFemale || model.bFemale;
 				AppendUnique(it->races, model.races);
@@ -385,12 +412,14 @@ namespace Scan
 				}
 			}
 
+			auto categories = IndexBy(a_to.categories, &BodySlideCategory::name);
 			for (const auto& category : a_from.categories) {
-				auto it = std::ranges::find_if(a_to.categories, [&](const BodySlideCategory& c) { return c.name == category.name; });
-				if (it == a_to.categories.end()) {
+				const auto [at, bNew] = categories.try_emplace(category.name, a_to.categories.size());
+				if (bNew) {
 					a_to.categories.push_back(category);
 					continue;
 				}
+				auto* it = &a_to.categories[at->second];
 				MergeMorphs(it->sliders, category.sliders);
 				for (const auto& provenance : category.foundBy) {
 					AddProvenance(it->foundBy, provenance);
@@ -402,32 +431,23 @@ namespace Scan
 		void Link(Catalogue& a_catalogue)
 		{
 			// Face: a RaceMenu extension applies to every head part naming the TRI it extends
+			std::unordered_map<std::string_view, std::vector<RE::FormID>> partsByTri;
+			for (const auto& part : a_catalogue.headParts) {
+				for (auto tri = std::begin(part.tris); tri != std::end(part.tris); ++tri) {
+					if (!tri->empty() && std::find(std::begin(part.tris), tri, *tri) == tri) {
+						partsByTri[*tri].push_back(part.formID);
+					}
+				}
+			}
 			for (auto& set : a_catalogue.faceMorphs) {
 				if (set.extends.empty()) {
 					continue;
 				}
-				for (const auto& part : a_catalogue.headParts) {
-					if (std::ranges::find(part.tris, set.extends) != std::end(part.tris)) {
-						if (std::ranges::find(set.headParts, part.formID) == set.headParts.end()) {
-							set.headParts.push_back(part.formID);
+				if (const auto parts = partsByTri.find(set.extends); parts != partsByTri.end()) {
+					for (const auto formID : parts->second) {
+						if (std::ranges::find(set.headParts, formID) == set.headParts.end()) {
+							set.headParts.push_back(formID);
 						}
-					}
-				}
-			}
-
-			// Face: a TRI nothing names applies to the head parts of any TRI of the same mesh
-			constexpr float kSameShape = 0.05f;
-			for (auto& set : a_catalogue.faceMorphs) {
-				if (!set.headParts.empty() || set.vertexCount == 0) {
-					continue;
-				}
-				for (const auto& other : a_catalogue.faceMorphs) {
-					if (&other == &set || other.headParts.empty() || other.vertexCount != set.vertexCount) {
-						continue;
-					}
-					if (Tri::ShapeDistance(other.sample, set.sample) <= kSameShape) {
-						AppendUnique(set.headParts, other.headParts);
-						AddProvenance(set.foundBy, { "Topology match"s, other.tri });
 					}
 				}
 			}
@@ -468,14 +488,22 @@ namespace Scan
 				}
 				return key;
 			};
+			std::unordered_map<std::string_view, std::vector<std::size_t>> setsByKey;
+			for (std::size_t i = 0; i < a_catalogue.bodyMorphs.size(); ++i) {
+				setsByKey[a_catalogue.bodyMorphs[i].key].push_back(i);
+			}
 			for (const auto& addon : a_catalogue.armorAddons) {
 				for (const auto& model : addon.models) {
 					if (model.empty()) {
 						continue;
 					}
-					const auto key = meshKey(model);
-					for (auto& set : a_catalogue.bodyMorphs) {
-						if (set.key == key && std::ranges::find(set.armorAddons, addon.formID) == set.armorAddons.end()) {
+					const auto sets = setsByKey.find(meshKey(model));
+					if (sets == setsByKey.end()) {
+						continue;
+					}
+					for (const auto index : sets->second) {
+						auto& set = a_catalogue.bodyMorphs[index];
+						if (std::ranges::find(set.armorAddons, addon.formID) == set.armorAddons.end()) {
 							set.armorAddons.push_back(addon.formID);
 						}
 					}

@@ -298,10 +298,11 @@ namespace Scan
 					const Provenance provenance{ std::string(GetName()), path };
 					BuiltBodyTri built{ .key = key, .tri = path };
 					std::unordered_map<std::string_view, std::size_t> index;
+					std::unordered_set<std::string_view> builtMorphs;
 					for (const auto& shape : shapes) {
 						built.shapes.push_back(shape.name);
 						for (const auto& name : shape.morphs) {
-							if (std::ranges::find(built.morphs, name) == built.morphs.end()) {
+							if (builtMorphs.insert(name).second) {
 								built.morphs.push_back(name);
 							}
 							if (const auto it = index.find(name); it != index.end()) {

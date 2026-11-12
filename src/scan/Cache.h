@@ -30,11 +30,11 @@ namespace Scan::Cache
 	// The scan's worker, once every source is done: the cache written when anything in it changed
 	void End();
 
-	// Reading a payload: a member's strings, a member's text
+	// Any thread, reading a payload: a member's strings, a member's text, each held as an index into the cache's strings
 	[[nodiscard]] std::vector<std::string> Strings(const rapidjson::Value& a_object, const char* a_key);
 	[[nodiscard]] std::string String(const rapidjson::Value& a_object, const char* a_key);
 
-	// Building a payload in a document's allocator
+	// Any thread, building a payload in a document's allocator: each text stored once in the cache's strings, the payload holding its index
 	[[nodiscard]] rapidjson::Value Strings(const std::vector<std::string>& a_texts, rapidjson::Document::AllocatorType& a_allocator);
 	[[nodiscard]] rapidjson::Value String(std::string_view a_text, rapidjson::Document::AllocatorType& a_allocator);
 }

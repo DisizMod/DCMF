@@ -119,7 +119,6 @@ namespace Scan
 		std::string tri;       // Data-relative, lowercased
 		std::string extends;   // the chargen TRI a RaceMenu extension adds to
 		uint32_t vertexCount = 0;
-		std::vector<Vec3> sample;
 		std::vector<Morph> morphs;
 		std::vector<RE::FormID> headParts;
 		std::vector<Provenance> foundBy;

@@ -11,7 +11,7 @@ namespace Scan::Cache
 {
 	namespace
 	{
-		constexpr int kVersion = 3;
+		constexpr int kVersion = 4;
 		constexpr auto kPath = "Data/SKSE/Plugins/DCMF/DCMF.scancache.json";
 
 		std::mutex g_lock;
@@ -30,6 +30,65 @@ namespace Scan::Cache
 		std::size_t g_kept = 0;
 		std::size_t g_read = 0;
 
+		// Every text the payloads hold, once, by index; 0 is the empty text, any other empty one a free slot
+		std::vector<std::string> g_strings;
+		std::unordered_map<std::string, std::uint32_t> g_stringIndex;
+		std::vector<std::uint32_t> g_freeStrings;
+		std::vector<bool> g_usedStrings;  // held by a row this session; the rest are freed as the cache is written
+
+		void ResetStrings()
+		{
+			g_strings = { std::string{} };
+			g_stringIndex = { { std::string{}, 0 } };
+			g_freeStrings.clear();
+			g_usedStrings = { true };
+		}
+
+		// Under the lock: a kept row's texts held. A number that is not a text's index holds a text needlessly, never loses one
+		void MarkStrings(const rapidjson::Value& a_value)
+		{
+			if (a_value.IsUint() && a_value.GetUint() < g_usedStrings.size()) {
+				g_usedStrings[a_value.GetUint()] = true;
+			} else if (a_value.IsArray()) {
+				for (const auto& item : a_value.GetArray()) {
+					MarkStrings(item);
+				}
+			} else if (a_value.IsObject()) {
+				for (auto it = a_value.MemberBegin(); it != a_value.MemberEnd(); ++it) {
+					MarkStrings(it->value);
+				}
+			}
+		}
+
+		// Under the lock: a text's index, stored if new
+		std::uint32_t Intern(std::string_view a_text)
+		{
+			const auto key = std::string(a_text);
+			if (const auto it = g_stringIndex.find(key); it != g_stringIndex.end()) {
+				g_usedStrings[it->second] = true;
+				return it->second;
+			}
+			std::uint32_t index;
+			if (!g_freeStrings.empty()) {
+				index = g_freeStrings.back();
+				g_freeStrings.pop_back();
+				g_strings[index] = key;
+				g_usedStrings[index] = true;
+			} else {
+				index = static_cast<std::uint32_t>(g_strings.size());
+				g_strings.push_back(key);
+				g_usedStrings.push_back(true);
+			}
+			g_stringIndex.emplace(key, index);
+			return index;
+		}
+
+		// Under the lock: an index's text; empty for a value that is no index, as a malformed row reads
+		std::string Resolve(const rapidjson::Value& a_value)
+		{
+			return a_value.IsUint() && a_value.GetUint() < g_strings.size() ? g_strings[a_value.GetUint()] : std::string{};
+		}
+
 		std::uint64_t Fnv(std::string_view a_text, std::uint64_t a_hash = 14695981039346656037ull)
 		{
 			for (const unsigned char c : a_text) {
@@ -45,6 +104,7 @@ namespace Scan::Cache
 				return;
 			}
 			g_bLoaded = true;
+			ResetStrings();
 			if (!std::filesystem::exists(kPath)) {
 				return;
 			}
@@ -58,10 +118,26 @@ namespace Scan::Cache
 				logger::info("scan: the cache is from another version; every file it keeps is read again");
 				return;
 			}
+			const auto strings = g_old.FindMember("strings");
+			if (strings == g_old.MemberEnd() || !strings->value.IsArray() || strings->value.Empty() || !strings->value[0].IsString() || strings->value[0].GetStringLength() != 0 ||
+				!std::ranges::all_of(strings->value.GetArray(), &rapidjson::Value::IsString)) {
+				logger::warn("scan: the cache's strings are malformed; every file it keeps is read again");
+				return;
+			}
 			const auto sections = g_old.FindMember("sections");
 			if (sections == g_old.MemberEnd() || !sections->value.IsObject()) {
 				logger::warn("scan: the cache has no sections; every file it keeps is read again");
 				return;
+			}
+			for (rapidjson::SizeType i = 1; i < strings->value.Size(); ++i) {
+				std::string text(strings->value[i].GetString(), strings->value[i].GetStringLength());
+				g_usedStrings.push_back(false);
+				if (text.empty()) {
+					g_freeStrings.push_back(i);
+				} else {
+					g_stringIndex.emplace(text, i);
+				}
+				g_strings.push_back(std::move(text));
 			}
 			for (auto it = sections->value.MemberBegin(); it != sections->value.MemberEnd(); ++it) {
 				const auto& section = *it;
@@ -82,11 +158,11 @@ namespace Scan::Cache
 			}
 		}
 
-		// Under the lock: a row into this session's cache, once per path
-		void Write(std::string_view a_section, const std::string& a_path, const Stamp& a_stamp, const rapidjson::Value& a_data)
+		// Under the lock: a row into this session's cache, once per path; false when it was already there
+		bool Write(std::string_view a_section, const std::string& a_path, const Stamp& a_stamp, const rapidjson::Value& a_data)
 		{
 			if (!g_written[std::string(a_section)].insert(a_path).second) {
-				return;
+				return false;
 			}
 			auto& allocator = g_new.GetAllocator();
 			auto [section, bNew] = g_sections.try_emplace(std::string(a_section));
@@ -100,6 +176,7 @@ namespace Scan::Cache
 			row.AddMember("archives", rapidjson::Value(a_stamp.archives), allocator);
 			row.AddMember("data", rapidjson::Value(a_data, allocator), allocator);
 			section->second.PushBack(row, allocator);
+			return true;
 		}
 	}
 
@@ -185,8 +262,10 @@ namespace Scan::Cache
 		if (value["size"].GetUint64() != a_stamp.size || value["time"].GetInt64() != a_stamp.time || value["archives"].GetUint64() != a_stamp.archives) {
 			return nullptr;
 		}
-		Write(a_section, a_path, a_stamp, value["data"]);
-		++g_kept;
+		if (Write(a_section, a_path, a_stamp, value["data"])) {
+			MarkStrings(value["data"]);
+			++g_kept;
+		}
 		return &value["data"];
 	}
 
@@ -210,6 +289,17 @@ namespace Scan::Cache
 		writer.StartObject();
 		writer.Key("version");
 		writer.Int(kVersion);
+		// The texts no row holds now are freed, their slots taken by the next session's new ones
+		writer.Key("strings");
+		writer.StartArray();
+		for (std::size_t i = 0; i < g_strings.size(); ++i) {
+			if (g_usedStrings[i]) {
+				writer.String(g_strings[i].data(), static_cast<rapidjson::SizeType>(g_strings[i].size()));
+			} else {
+				writer.String("");
+			}
+		}
+		writer.EndArray();
 		writer.Key("sections");
 		writer.StartObject();
 		for (const auto& [name, rows] : g_sections) {
@@ -228,9 +318,12 @@ namespace Scan::Cache
 	{
 		std::vector<std::string> out;
 		if (const auto it = a_object.FindMember(a_key); it != a_object.MemberEnd() && it->value.IsArray()) {
+			std::scoped_lock lock(g_lock);
+			Load();
+			out.reserve(it->value.Size());
 			for (const auto& item : it->value.GetArray()) {
-				if (item.IsString()) {
-					out.emplace_back(item.GetString());
+				if (item.IsUint() && item.GetUint() < g_strings.size()) {
+					out.push_back(g_strings[item.GetUint()]);
 				}
 			}
 		}
@@ -240,21 +333,30 @@ namespace Scan::Cache
 	std::string String(const rapidjson::Value& a_object, const char* a_key)
 	{
 		const auto it = a_object.FindMember(a_key);
-		return it != a_object.MemberEnd() && it->value.IsString() ? std::string(it->value.GetString()) : std::string{};
+		if (it == a_object.MemberEnd()) {
+			return {};
+		}
+		std::scoped_lock lock(g_lock);
+		Load();
+		return Resolve(it->value);
 	}
 
 	rapidjson::Value Strings(const std::vector<std::string>& a_texts, rapidjson::Document::AllocatorType& a_allocator)
 	{
 		rapidjson::Value out(rapidjson::kArrayType);
 		out.Reserve(static_cast<rapidjson::SizeType>(a_texts.size()), a_allocator);
+		std::scoped_lock lock(g_lock);
+		Load();
 		for (const auto& text : a_texts) {
-			out.PushBack(String(text, a_allocator), a_allocator);
+			out.PushBack(Intern(text), a_allocator);
 		}
 		return out;
 	}
 
-	rapidjson::Value String(std::string_view a_text, rapidjson::Document::AllocatorType& a_allocator)
+	rapidjson::Value String(std::string_view a_text, rapidjson::Document::AllocatorType&)
 	{
-		return rapidjson::Value(a_text.data(), static_cast<rapidjson::SizeType>(a_text.size()), a_allocator);
+		std::scoped_lock lock(g_lock);
+		Load();
+		return rapidjson::Value(Intern(a_text));
 	}
 }

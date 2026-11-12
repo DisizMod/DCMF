@@ -64,18 +64,12 @@ namespace Scan
 			return Files::Normalize(a_path.generic_string());
 		}
 
-		// A face TRI as the cache keeps it: its vertex count, its sample flattened, its morph names
+		// A face TRI as the cache keeps it: its vertex count and its morph names
 		Tri::FaceTri FaceTriFromCache(const rapidjson::Value& a_data)
 		{
 			Tri::FaceTri out;
 			if (const auto vertices = a_data.FindMember("vertices"); vertices != a_data.MemberEnd() && vertices->value.IsUint()) {
 				out.vertexCount = vertices->value.GetUint();
-			}
-			if (const auto sample = a_data.FindMember("sample"); sample != a_data.MemberEnd() && sample->value.IsArray()) {
-				const auto& values = sample->value;
-				for (rapidjson::SizeType i = 0; i + 2 < values.Size(); i += 3) {
-					out.sample.push_back({ values[i].GetFloat(), values[i + 1].GetFloat(), values[i + 2].GetFloat() });
-				}
 			}
 			out.morphs = Cache::Strings(a_data, "morphs");
 			return out;
@@ -85,11 +79,6 @@ namespace Scan
 		{
 			rapidjson::Value out(rapidjson::kObjectType);
 			out.AddMember("vertices", a_tri.vertexCount, a_allocator);
-			rapidjson::Value sample(rapidjson::kArrayType);
-			for (const auto& vertex : a_tri.sample) {
-				sample.PushBack(vertex.x, a_allocator).PushBack(vertex.y, a_allocator).PushBack(vertex.z, a_allocator);
-			}
-			out.AddMember("sample", sample, a_allocator);
 			out.AddMember("morphs", Cache::Strings(a_tri.morphs, a_allocator), a_allocator);
 			return out;
 		}
@@ -120,7 +109,6 @@ namespace Scan
 			}
 			a_out.tri = a_tri;
 			a_out.vertexCount = tri.vertexCount;
-			a_out.sample = std::move(tri.sample);
 			const Provenance provenance{ std::string(a_context.source), a_tri };
 			for (auto& name : tri.morphs) {
 				a_out.morphs.push_back({ .name = std::move(name), .foundBy = { provenance } });

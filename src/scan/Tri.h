@@ -8,7 +8,6 @@ namespace Scan::Tri
 	struct FaceTri
 	{
 		uint32_t vertexCount = 0;
-		std::vector<Vec3> sample;  // the base vertices at SampleIndices
 		std::vector<std::string> morphs;
 	};
 
@@ -61,10 +60,4 @@ namespace Scan::Tri
 	};
 
 	[[nodiscard]] bool ReadBodyTriDeltas(std::span<const std::byte> a_bytes, std::vector<BodyTriShapeDeltas>& a_out, std::string& a_error);
-
-	// Spread over the mesh, so two meshes with the same vertex count can be told apart
-	[[nodiscard]] std::vector<uint32_t> SampleIndices(uint32_t a_vertexCount);
-
-	// Zero for the same mesh; the samples are compared relative to their first vertex
-	[[nodiscard]] float ShapeDistance(const std::vector<Vec3>& a_a, const std::vector<Vec3>& a_b);
 }
