@@ -76,6 +76,7 @@ add_commonlibsse_plugin(DCMF
     UI/MeshThumbs.cpp
     UI/ColliderDraw.cpp
     scan/Scan.cpp
+    scan/Cache.cpp
     scan/HeadPartSources.cpp
     scan/FaceMorphSources.cpp
     scan/BodyMorphSources.cpp

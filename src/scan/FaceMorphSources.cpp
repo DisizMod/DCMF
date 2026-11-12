@@ -1,3 +1,4 @@
+#include "Cache.h"
 #include "Scan.h"
 #include "Tri.h"
 
@@ -63,19 +64,59 @@ namespace Scan
 			return Files::Normalize(a_path.generic_string());
 		}
 
+		// A face TRI as the cache keeps it: its vertex count, its sample flattened, its morph names
+		Tri::FaceTri FaceTriFromCache(const rapidjson::Value& a_data)
+		{
+			Tri::FaceTri out;
+			if (const auto vertices = a_data.FindMember("vertices"); vertices != a_data.MemberEnd() && vertices->value.IsUint()) {
+				out.vertexCount = vertices->value.GetUint();
+			}
+			if (const auto sample = a_data.FindMember("sample"); sample != a_data.MemberEnd() && sample->value.IsArray()) {
+				const auto& values = sample->value;
+				for (rapidjson::SizeType i = 0; i + 2 < values.Size(); i += 3) {
+					out.sample.push_back({ values[i].GetFloat(), values[i + 1].GetFloat(), values[i + 2].GetFloat() });
+				}
+			}
+			out.morphs = Cache::Strings(a_data, "morphs");
+			return out;
+		}
+
+		rapidjson::Value FaceTriToCache(const Tri::FaceTri& a_tri, rapidjson::Document::AllocatorType& a_allocator)
+		{
+			rapidjson::Value out(rapidjson::kObjectType);
+			out.AddMember("vertices", a_tri.vertexCount, a_allocator);
+			rapidjson::Value sample(rapidjson::kArrayType);
+			for (const auto& vertex : a_tri.sample) {
+				sample.PushBack(vertex.x, a_allocator).PushBack(vertex.y, a_allocator).PushBack(vertex.z, a_allocator);
+			}
+			out.AddMember("sample", sample, a_allocator);
+			out.AddMember("morphs", Cache::Strings(a_tri.morphs, a_allocator), a_allocator);
+			return out;
+		}
+
 		// Reads one face TRI into a set; false, with the reason reported, when it cannot
 		bool ReadSet(const Context& a_context, const std::string& a_tri, FaceMorphSet& a_out, std::string a_missing = "not found, loose or in an archive")
 		{
-			const auto bytes = Files::Read(a_tri);
-			if (bytes.empty()) {
-				a_context.Report(a_tri, std::move(a_missing));
-				return false;
-			}
 			Tri::FaceTri tri;
-			std::string error;
-			if (!Tri::ReadFaceTri(bytes, tri, error)) {
-				a_context.Report(a_tri, error);
-				return false;
+			Cache::Stamp stamp;
+			const bool bStamped = Cache::StampOf(a_tri, true, stamp);
+			if (const auto* cached = bStamped ? Cache::Find("faceTris"sv, a_tri, stamp) : nullptr) {
+				tri = FaceTriFromCache(*cached);
+			} else {
+				const auto bytes = Files::Read(a_tri);
+				if (bytes.empty()) {
+					a_context.Report(a_tri, std::move(a_missing));
+					return false;
+				}
+				std::string error;
+				if (!Tri::ReadFaceTri(bytes, tri, error)) {
+					a_context.Report(a_tri, error);
+					return false;
+				}
+				if (bStamped) {
+					rapidjson::Document doc;
+					Cache::Put("faceTris"sv, a_tri, stamp, FaceTriToCache(tri, doc.GetAllocator()));
+				}
 			}
 			a_out.tri = a_tri;
 			a_out.vertexCount = tri.vertexCount;

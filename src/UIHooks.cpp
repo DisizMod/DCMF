@@ -14,8 +14,8 @@ namespace UIHooks
 	namespace
 	{
 		// Right held on the game, not on a window, while the menu takes the input: the mouse turns the camera, the
-		// wheel zooms it and the movement keys move. The events the game is handed are copies, the engine's own list
-		// left as it is
+		// wheel zooms it, and the movement and sneak keys work. The game is handed the engine's own events that go through,
+		// linked for the call and put back as they were after it
 		bool g_bLooking = false;
 		std::set<std::uint32_t> g_heldMoves;  // a movement key pressed while looking goes through until it is let go
 
@@ -26,25 +26,25 @@ namespace UIHooks
 			if (!controls || !events) {
 				return false;
 			}
-			for (const auto& event : { events->forward, events->back, events->strafeLeft, events->strafeRight }) {
+			for (const auto& event : { events->forward, events->back, events->strafeLeft, events->strafeRight, events->sneak }) {
 				if (controls->GetMappedKey(event.c_str(), RE::INPUT_DEVICE::kKeyboard) == a_key) {
 					return true;
 				}
 			}
 			return false;
 		}
-		constexpr std::size_t kEventSize = (std::max)(sizeof(RE::MouseMoveEvent), sizeof(RE::ButtonEvent));
-		struct alignas(RE::ButtonEvent) LookEvent
+		// The events linked for the call, each with the link it had
+		std::vector<std::pair<RE::InputEvent*, RE::InputEvent*>> g_relinked;
+		// The wheel events given a zoom name for the call, each with the name it had
+		struct NameBits
 		{
-			std::byte bytes[kEventSize];
+			std::byte bytes[sizeof(RE::BSFixedString)];
 		};
-		std::array<LookEvent, 8> g_lookEvents;
+		std::vector<std::pair<RE::BSFixedString*, NameBits>> g_renamed;
 
 		RE::InputEvent* LookEvents(RE::InputEvent* const* a_events)
 		{
-			RE::InputEvent* first = nullptr;
-			RE::InputEvent* last = nullptr;
-			std::size_t count = 0;
+			std::vector<RE::InputEvent*> through;
 			for (auto* it = a_events ? *a_events : nullptr; it; it = it->next) {
 				const auto* button = it->AsButtonEvent();
 				const bool bMouse = it->GetDevice() == RE::INPUT_DEVICE::kMouse;
@@ -69,17 +69,38 @@ namespace UIHooks
 						g_heldMoves.erase(key);
 					}
 				}
-				if (!((g_bLooking && bLook) || bMove) || count == g_lookEvents.size()) {
+				if (!((g_bLooking && bLook) || bMove)) {
 					continue;
 				}
-				const auto size = button ? sizeof(RE::ButtonEvent) : sizeof(RE::MouseMoveEvent);
-				std::memcpy(g_lookEvents[count].bytes, it, size);
-				auto* copy = reinterpret_cast<RE::InputEvent*>(g_lookEvents[count++].bytes);
-				copy->next = nullptr;
-				(last ? last->next : first) = copy;
-				last = copy;
+				through.push_back(it);
+				// The wheel has no zoom name while the menu is open: the game's own given for the call
+				if (auto* events = RE::UserEvents::GetSingleton(); events && button && bMouse && (button->GetIDCode() == 8 || button->GetIDCode() == 9)) {
+					auto* name = &static_cast<RE::IDEvent*>(it)->userEvent;
+					auto& renamed = g_renamed.emplace_back(name, NameBits{});
+					std::memcpy(renamed.second.bytes, static_cast<const void*>(name), sizeof(RE::BSFixedString));
+					std::memcpy(static_cast<void*>(name), static_cast<const void*>(button->GetIDCode() == 8 ? &events->zoomIn : &events->zoomOut), sizeof(RE::BSFixedString));
+				}
 			}
-			return first;
+			g_relinked.clear();
+			for (std::size_t i = 0; i < through.size(); ++i) {
+				g_relinked.emplace_back(through[i], through[i]->next);
+				through[i]->next = i + 1 < through.size() ? through[i + 1] : nullptr;
+			}
+			return through.empty() ? nullptr : through.front();
+		}
+
+		// The links as the engine made them
+		void PutBack()
+		{
+			for (const auto& [event, next] : g_relinked) {
+				event->next = next;
+			}
+			g_relinked.clear();
+			// The names as the engine made them; the pool's counts were never touched
+			for (const auto& [name, bits] : g_renamed) {
+				std::memcpy(static_cast<void*>(name), bits.bytes, sizeof(RE::BSFixedString));
+			}
+			g_renamed.clear();
 		}
 	}
 
@@ -99,6 +120,7 @@ namespace UIHooks
 		if (UI::UIManager::GetSingleton().ShouldConsumeInput()) {
 			RE::InputEvent* const look[] = { LookEvents(a_events) };
 			_InputFunc(a_dispatcher, look);
+			PutBack();
 		} else {
 			g_bLooking = false;
 			_InputFunc(a_dispatcher, a_events);

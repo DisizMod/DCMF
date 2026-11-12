@@ -1,5 +1,6 @@
 #include "Scan.h"
 
+#include "Cache.h"
 #include "Nif.h"
 
 #include <rapidjson/document.h>
@@ -78,15 +79,29 @@ namespace Scan
 					auto cached = byModel.find(source.model);
 					if (cached == byModel.end()) {
 						std::vector<std::string> names;
-						const auto bytes = Files::Read(source.model);
-						std::string error;
-						if (bytes.empty()) {
-							logger::info("scan: {} is not in the load order; its bones are skipped", source.model);
-						} else if (!Nif::ReadNodeNames(bytes, names, error)) {
-							a_context.Report(source.model, error);
-							names.clear();
-						} else if (!names.empty()) {
-							names.erase(names.begin());
+						Cache::Stamp stamp;
+						const bool bStamped = Cache::StampOf(source.model, true, stamp);
+						if (const auto* cached = bStamped ? Cache::Find("boneMeshes"sv, source.model, stamp) : nullptr) {
+							names = Cache::Strings(*cached, "nodes");
+						} else {
+							const auto bytes = Files::Read(source.model);
+							std::string error;
+							if (bytes.empty()) {
+								logger::info("scan: {} is not in the load order; its bones are skipped", source.model);
+							} else if (!Nif::ReadNodeNames(bytes, names, error)) {
+								a_context.Report(source.model, error);
+								names.clear();
+							} else {
+								if (!names.empty()) {
+									names.erase(names.begin());
+								}
+								if (bStamped) {
+									rapidjson::Document doc;
+									rapidjson::Value data(rapidjson::kObjectType);
+									data.AddMember("nodes", Cache::Strings(names, doc.GetAllocator()), doc.GetAllocator());
+									Cache::Put("boneMeshes"sv, source.model, stamp, data);
+								}
+							}
 						}
 						cached = byModel.emplace(source.model, std::move(names)).first;
 					}

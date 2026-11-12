@@ -1,5 +1,6 @@
 #include "Scan.h"
 
+#include "Cache.h"
 #include "Nif.h"
 
 namespace Scan
@@ -114,18 +115,30 @@ namespace Scan
 				a_context.progress.total = static_cast<uint32_t>(a_context.records.skinModels.size());
 				for (const auto& record : a_context.records.skinModels) {
 					++a_context.progress.done;
-					const auto bytes = Files::Read(record.model);
-					if (bytes.empty()) {
-						a_context.Report(record.model, "not found, loose or in an archive");
-						continue;
-					}
 					SkinModel out;
 					out.model = record.model;
 					out.part = record.part;
-					std::string error;
-					if (!Nif::ReadShapeNames(bytes, out.shapes, error)) {
-						a_context.Report(record.model, error);
-						continue;
+					Cache::Stamp stamp;
+					const bool bStamped = Cache::StampOf(record.model, true, stamp);
+					if (const auto* cached = bStamped ? Cache::Find("skinMeshes"sv, record.model, stamp) : nullptr) {
+						out.shapes = Cache::Strings(*cached, "shapes");
+					} else {
+						const auto bytes = Files::Read(record.model);
+						if (bytes.empty()) {
+							a_context.Report(record.model, "not found, loose or in an archive");
+							continue;
+						}
+						std::string error;
+						if (!Nif::ReadShapeNames(bytes, out.shapes, error)) {
+							a_context.Report(record.model, error);
+							continue;
+						}
+						if (bStamped) {
+							rapidjson::Document doc;
+							rapidjson::Value data(rapidjson::kObjectType);
+							data.AddMember("shapes", Cache::Strings(out.shapes, doc.GetAllocator()), doc.GetAllocator());
+							Cache::Put("skinMeshes"sv, record.model, stamp, data);
+						}
 					}
 					out.foundBy.push_back({ std::string(GetName()), record.model });
 					a_context.out.skinModels.push_back(std::move(out));

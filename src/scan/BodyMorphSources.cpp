@@ -1,14 +1,12 @@
+#include "Cache.h"
 #include "Pex.h"
 #include "Scan.h"
 #include "Tri.h"
 #include "Xml.h"
 
 #include <rapidjson/document.h>
-#include <rapidjson/stringbuffer.h>
-#include <rapidjson/writer.h>
 
 #include <filesystem>
-#include <fstream>
 
 namespace Scan
 {
@@ -62,16 +60,6 @@ namespace Scan
 			}
 		};
 
-		// What each output TRI read to, and what each BodySlide project file holds, kept in DCMF's plugin folder between
-		// sessions: a file whose size and time have not changed is not opened again
-		struct TriCacheEntry
-		{
-			std::uintmax_t size = 0;
-			std::int64_t time = 0;
-			std::vector<Tri::BodyTriShape> shapes;
-		};
-		using TriCache = std::unordered_map<std::string, TriCacheEntry>;
-
 		// One project of a project file as the scan reads it: what it builds, its shapes, and each slider with the shapes it moves
 		struct CachedSlider
 		{
@@ -86,207 +74,70 @@ namespace Scan
 			std::vector<std::string> shapes;
 			std::vector<CachedSlider> sliders;
 		};
-		struct ProjectCacheEntry
+
+		// A project file's projects as the cache keeps them
+		std::vector<CachedProject> ProjectsFromCache(const rapidjson::Value& a_data)
 		{
-			std::uintmax_t size = 0;
-			std::int64_t time = 0;
-			std::vector<CachedProject> projects;
-		};
-		using ProjectCache = std::unordered_map<std::string, ProjectCacheEntry>;
-
-		constexpr int kCacheVersion = 2;
-		constexpr auto kCachePath = "Data/SKSE/Plugins/DCMF/DCMF.scancache.json";
-
-		// Loaded once, and written whole by each source that changed its part
-		std::mutex g_cacheLock;
-		bool g_bCacheLoaded = false;
-		TriCache g_tris;
-		ProjectCache g_projects;
-
-		std::vector<std::string> Strings(const rapidjson::Value& a_object, const char* a_key)
-		{
-			std::vector<std::string> out;
-			if (const auto it = a_object.FindMember(a_key); it != a_object.MemberEnd() && it->value.IsArray()) {
-				for (const auto& item : it->value.GetArray()) {
-					if (item.IsString()) {
-						out.emplace_back(item.GetString());
+			std::vector<CachedProject> out;
+			if (!a_data.IsArray()) {
+				return out;
+			}
+			for (const auto& project : a_data.GetArray()) {
+				auto& at = out.emplace_back(CachedProject{ .name = Cache::String(project, "name"), .key = Cache::String(project, "key"), .shapes = Cache::Strings(project, "shapes") });
+				if (const auto sliders = project.FindMember("sliders"); sliders != project.MemberEnd() && sliders->value.IsArray()) {
+					for (const auto& slider : sliders->value.GetArray()) {
+						const auto zap = slider.FindMember("zap");
+						at.sliders.push_back({ .name = Cache::String(slider, "name"), .bZap = zap != slider.MemberEnd() && zap->value.IsBool() && zap->value.GetBool(), .targets = Cache::Strings(slider, "targets") });
 					}
 				}
 			}
 			return out;
 		}
 
-		std::string String(const rapidjson::Value& a_object, const char* a_key)
+		rapidjson::Value ProjectsToCache(const std::vector<CachedProject>& a_projects, rapidjson::Document::AllocatorType& a_allocator)
 		{
-			const auto it = a_object.FindMember(a_key);
-			return it != a_object.MemberEnd() && it->value.IsString() ? std::string(it->value.GetString()) : std::string{};
+			rapidjson::Value out(rapidjson::kArrayType);
+			for (const auto& project : a_projects) {
+				rapidjson::Value row(rapidjson::kObjectType);
+				row.AddMember("name", Cache::String(project.name, a_allocator), a_allocator);
+				row.AddMember("key", Cache::String(project.key, a_allocator), a_allocator);
+				row.AddMember("shapes", Cache::Strings(project.shapes, a_allocator), a_allocator);
+				rapidjson::Value sliders(rapidjson::kArrayType);
+				for (const auto& slider : project.sliders) {
+					rapidjson::Value item(rapidjson::kObjectType);
+					item.AddMember("name", Cache::String(slider.name, a_allocator), a_allocator);
+					item.AddMember("zap", slider.bZap, a_allocator);
+					item.AddMember("targets", Cache::Strings(slider.targets, a_allocator), a_allocator);
+					sliders.PushBack(item, a_allocator);
+				}
+				row.AddMember("sliders", sliders, a_allocator);
+				out.PushBack(row, a_allocator);
+			}
+			return out;
 		}
 
-		// A row's file stamp, false when the row has none
-		bool Stamp(const rapidjson::Value& a_row, std::string& a_path, std::uintmax_t& a_size, std::int64_t& a_time)
+		// An output TRI's shapes as the cache keeps them
+		std::vector<Tri::BodyTriShape> ShapesFromCache(const rapidjson::Value& a_data)
 		{
-			const auto file = a_row.FindMember("path");
-			const auto size = a_row.FindMember("size");
-			const auto time = a_row.FindMember("time");
-			if (file == a_row.MemberEnd() || !file->value.IsString() || size == a_row.MemberEnd() || !size->value.IsUint64() || time == a_row.MemberEnd() || !time->value.IsInt64()) {
-				return false;
+			std::vector<Tri::BodyTriShape> out;
+			if (a_data.IsArray()) {
+				for (const auto& shape : a_data.GetArray()) {
+					out.push_back({ .name = Cache::String(shape, "name"), .morphs = Cache::Strings(shape, "morphs") });
+				}
 			}
-			a_path = file->value.GetString();
-			a_size = size->value.GetUint64();
-			a_time = time->value.GetInt64();
-			return true;
+			return out;
 		}
 
-		// Under the lock: nothing when there is none yet; a cache that cannot be read is said, and every file read again
-		void LoadCache()
+		rapidjson::Value ShapesToCache(const std::vector<Tri::BodyTriShape>& a_shapes, rapidjson::Document::AllocatorType& a_allocator)
 		{
-			if (g_bCacheLoaded) {
-				return;
+			rapidjson::Value out(rapidjson::kArrayType);
+			for (const auto& shape : a_shapes) {
+				rapidjson::Value row(rapidjson::kObjectType);
+				row.AddMember("name", Cache::String(shape.name, a_allocator), a_allocator);
+				row.AddMember("morphs", Cache::Strings(shape.morphs, a_allocator), a_allocator);
+				out.PushBack(row, a_allocator);
 			}
-			g_bCacheLoaded = true;
-			if (!std::filesystem::exists(kCachePath)) {
-				return;
-			}
-			const auto text = Files::ReadText(kCachePath);
-			rapidjson::Document doc;
-			if (doc.Parse(text.data()).HasParseError() || !doc.IsObject()) {
-				logger::warn("scan: the cache {} is not valid JSON; every file it keeps is read again", kCachePath);
-				return;
-			}
-			const auto version = doc.FindMember("version");
-			if (version == doc.MemberEnd() || !version->value.IsInt() || version->value.GetInt() != kCacheVersion) {
-				logger::info("scan: the cache is from another version; every file it keeps is read again");
-				return;
-			}
-			if (const auto tris = doc.FindMember("tris"); tris != doc.MemberEnd() && tris->value.IsArray()) {
-				for (const auto& tri : tris->value.GetArray()) {
-					std::string path;
-					TriCacheEntry entry;
-					const auto shapes = tri.FindMember("shapes");
-					if (!Stamp(tri, path, entry.size, entry.time) || shapes == tri.MemberEnd() || !shapes->value.IsArray()) {
-						logger::warn("scan: a TRI cache row is malformed and is read again");
-						continue;
-					}
-					for (const auto& shape : shapes->value.GetArray()) {
-						entry.shapes.push_back({ .name = String(shape, "name"), .morphs = Strings(shape, "morphs") });
-					}
-					g_tris.emplace(std::move(path), std::move(entry));
-				}
-			}
-			if (const auto files = doc.FindMember("projects"); files != doc.MemberEnd() && files->value.IsArray()) {
-				for (const auto& file : files->value.GetArray()) {
-					std::string path;
-					ProjectCacheEntry entry;
-					const auto projects = file.FindMember("sets");
-					if (!Stamp(file, path, entry.size, entry.time) || projects == file.MemberEnd() || !projects->value.IsArray()) {
-						logger::warn("scan: a project cache row is malformed and is read again");
-						continue;
-					}
-					for (const auto& project : projects->value.GetArray()) {
-						auto& out = entry.projects.emplace_back(CachedProject{ .name = String(project, "name"), .key = String(project, "key"), .shapes = Strings(project, "shapes") });
-						if (const auto sliders = project.FindMember("sliders"); sliders != project.MemberEnd() && sliders->value.IsArray()) {
-							for (const auto& slider : sliders->value.GetArray()) {
-								const auto zap = slider.FindMember("zap");
-								out.sliders.push_back({ .name = String(slider, "name"), .bZap = zap != slider.MemberEnd() && zap->value.IsBool() && zap->value.GetBool(), .targets = Strings(slider, "targets") });
-							}
-						}
-					}
-					g_projects.emplace(std::move(path), std::move(entry));
-				}
-			}
-		}
-
-		// Under the lock
-		void SaveCache()
-		{
-			rapidjson::StringBuffer buffer;
-			rapidjson::Writer writer(buffer);
-			const auto string = [&](const std::string& a_text) { writer.String(a_text.data(), static_cast<rapidjson::SizeType>(a_text.size())); };
-			const auto strings = [&](const std::vector<std::string>& a_texts) {
-				writer.StartArray();
-				for (const auto& text : a_texts) {
-					string(text);
-				}
-				writer.EndArray();
-			};
-			const auto stamp = [&](const std::string& a_path, std::uintmax_t a_size, std::int64_t a_time) {
-				writer.Key("path");
-				string(a_path);
-				writer.Key("size");
-				writer.Uint64(a_size);
-				writer.Key("time");
-				writer.Int64(a_time);
-			};
-			writer.StartObject();
-			writer.Key("version");
-			writer.Int(kCacheVersion);
-			writer.Key("tris");
-			writer.StartArray();
-			for (const auto& [file, entry] : g_tris) {
-				writer.StartObject();
-				stamp(file, entry.size, entry.time);
-				writer.Key("shapes");
-				writer.StartArray();
-				for (const auto& shape : entry.shapes) {
-					writer.StartObject();
-					writer.Key("name");
-					string(shape.name);
-					writer.Key("morphs");
-					strings(shape.morphs);
-					writer.EndObject();
-				}
-				writer.EndArray();
-				writer.EndObject();
-			}
-			writer.EndArray();
-			writer.Key("projects");
-			writer.StartArray();
-			for (const auto& [file, entry] : g_projects) {
-				writer.StartObject();
-				stamp(file, entry.size, entry.time);
-				writer.Key("sets");
-				writer.StartArray();
-				for (const auto& project : entry.projects) {
-					writer.StartObject();
-					writer.Key("name");
-					string(project.name);
-					writer.Key("key");
-					string(project.key);
-					writer.Key("shapes");
-					strings(project.shapes);
-					writer.Key("sliders");
-					writer.StartArray();
-					for (const auto& slider : project.sliders) {
-						writer.StartObject();
-						writer.Key("name");
-						string(slider.name);
-						writer.Key("zap");
-						writer.Bool(slider.bZap);
-						writer.Key("targets");
-						strings(slider.targets);
-						writer.EndObject();
-					}
-					writer.EndArray();
-					writer.EndObject();
-				}
-				writer.EndArray();
-				writer.EndObject();
-			}
-			writer.EndArray();
-			writer.EndObject();
-			std::ofstream out(kCachePath, std::ios::binary | std::ios::trunc);
-			if (!out || !out.write(buffer.GetString(), static_cast<std::streamsize>(buffer.GetSize()))) {
-				logger::warn("scan: the cache {} could not be written", kCachePath);
-			}
-		}
-
-		// A file's size and time, false when it cannot be read
-		bool StampOf(const std::filesystem::path& a_file, std::uintmax_t& a_size, std::int64_t& a_time)
-		{
-			std::error_code ec;
-			a_size = std::filesystem::file_size(a_file, ec);
-			a_time = ec ? 0 : static_cast<std::int64_t>(std::filesystem::last_write_time(a_file, ec).time_since_epoch().count());
-			return !ec;
+			return out;
 		}
 
 		// BodySlide's CalienteTools/BodySlide/SliderSets/*.osp: what each project builds, and its sliders
@@ -301,20 +152,16 @@ namespace Scan
 				const auto files = Files::List("CalienteTools/BodySlide/SliderSets"sv, ".osp"sv, true);
 				a_context.progress.total = static_cast<uint32_t>(files.size());
 
-				std::scoped_lock lock(g_cacheLock);
-				LoadCache();
-				ProjectCache next;
 				std::uint32_t reused = 0;
 				std::uint32_t read = 0;
 				for (const auto& file : files) {
 					const auto origin = DataRelative(file);
 					++a_context.progress.done;
-					std::uintmax_t size = 0;
-					std::int64_t time = 0;
-					const bool bStamped = StampOf(file, size, time);
+					Cache::Stamp stamp;
+					const bool bStamped = Cache::StampOf(file, stamp);
 					std::vector<CachedProject> projects;
-					if (const auto cached = g_projects.find(origin); bStamped && cached != g_projects.end() && cached->second.size == size && cached->second.time == time) {
-						projects = cached->second.projects;
+					if (const auto* cached = bStamped ? Cache::Find("projects"sv, origin, stamp) : nullptr) {
+						projects = ProjectsFromCache(*cached);
 						++reused;
 					} else {
 						Xml::Node root;
@@ -325,17 +172,14 @@ namespace Scan
 						}
 						projects = Read(root);
 						++read;
-					}
-					if (bStamped) {
-						next.insert_or_assign(origin, ProjectCacheEntry{ size, time, projects });
+						if (bStamped) {
+							rapidjson::Document doc;
+							Cache::Put("projects"sv, origin, stamp, ProjectsToCache(projects, doc.GetAllocator()));
+						}
 					}
 					for (const auto& project : projects) {
 						Add(a_context, project, origin);
 					}
-				}
-				if (read > 0 || next.size() != g_projects.size()) {
-					g_projects = std::move(next);
-					SaveCache();
 				}
 				logger::info("scan: BodySlide projects: {} file(s) from the cache, {} read from disk", reused, read);
 			}
@@ -417,26 +261,20 @@ namespace Scan
 				}
 				a_context.progress.total = static_cast<uint32_t>(tris.size());
 
-				std::scoped_lock lock(g_cacheLock);
-				LoadCache();
-				const auto& cache = g_tris;
-				TriCache next;
 				std::uint32_t reused = 0;
 				std::uint32_t read = 0;
 				for (const auto& [key, path] : tris) {
 					++a_context.progress.done;
 
 					// BodySlide writes loose files; an archive would only be probed for nothing. A project not built has none
-					const auto file = std::filesystem::path("Data") / Files::Normalize(path);
-					std::uintmax_t size = 0;
-					std::int64_t time = 0;
-					if (!StampOf(file, size, time)) {
+					Cache::Stamp stamp;
+					if (!Cache::StampOf(path, false, stamp)) {
 						continue;
 					}
 
 					std::vector<Tri::BodyTriShape> shapes;
-					if (const auto cached = cache.find(path); cached != cache.end() && cached->second.size == size && cached->second.time == time) {
-						shapes = cached->second.shapes;
+					if (const auto* cached = Cache::Find("tris"sv, path, stamp)) {
+						shapes = ShapesFromCache(*cached);
 						++reused;
 					} else {
 						const auto bytes = Files::Read(path, false);
@@ -449,8 +287,9 @@ namespace Scan
 							continue;
 						}
 						++read;
+						rapidjson::Document doc;
+						Cache::Put("tris"sv, path, stamp, ShapesToCache(shapes, doc.GetAllocator()));
 					}
-					next.insert_or_assign(path, TriCacheEntry{ size, time, shapes });
 
 					BodyMorphSet set;
 					set.key = key;
@@ -476,10 +315,6 @@ namespace Scan
 					set.foundBy.push_back(provenance);
 					a_context.out.bodyMorphs.push_back(std::move(set));
 					a_context.out.builtTris.push_back(std::move(built));
-				}
-				if (read > 0 || next.size() != g_tris.size()) {
-					g_tris = std::move(next);
-					SaveCache();
 				}
 				logger::info("scan: output TRIs: {} from the cache, {} read from disk", reused, read);
 			}

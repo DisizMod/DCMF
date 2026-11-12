@@ -1,5 +1,6 @@
 #include "Scan.h"
 
+#include "Cache.h"
 #include "Tri.h"
 
 #include <chrono>
@@ -573,6 +574,7 @@ namespace Scan
 		}
 
 		RegisterSources();
+		Cache::Begin();
 
 		for (auto& entry : _sources) {
 			entry.progress->done = 0;
@@ -645,6 +647,7 @@ namespace Scan
 
 		runStage(ISource::Stage::kFiles);
 		runStage(ISource::Stage::kFollowUp);
+		Cache::End();
 
 		Link(*catalogue);
 
