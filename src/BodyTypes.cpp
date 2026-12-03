@@ -1,4 +1,5 @@
 #include "BodyTypes.h"
+#include "Utils.h"
 
 #include <rapidjson/document.h>
 #include <rapidjson/prettywriter.h>
@@ -413,7 +414,8 @@ namespace BodyTypes
 
 	std::string HeadPathOf(RE::Actor* a_actor)
 	{
-		auto* base = a_actor ? a_actor->GetActorBase() : nullptr;
+		// the face is drawn from the faceNPC record, not a runtime copy's own head parts
+		auto* base = a_actor ? Utils::GetActorBase(a_actor) : nullptr;
 		if (!base) {
 			return {};
 		}

@@ -93,6 +93,7 @@ namespace Apply
 				target.subSurfaceLightRolloff = lighting->subSurfaceLightRolloff;
 				target.rimLightPower = lighting->rimLightPower;
 				target.bSpecular = shader->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kSpecular);
+				target.bRim = shader->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kRimLighting);
 				switch (material->GetFeature()) {
 				case Feature::kFaceGenRGBTint:
 					target.kind = MaterialTarget::Kind::kSkin;
@@ -353,6 +354,8 @@ namespace Apply
 				lighting->rimLightPower = rim ? rim->value : a_target.rimLightPower;
 				// The gloss only shows with the specular flag on; a skin shipped without it gets it while driven
 				shader->SetFlags(RE::BSShaderProperty::EShaderPropertyFlag8::kSpecular, (gloss || specular) ? true : a_target.bSpecular);
+				// The rim the same: a skin shipped without it gets it while driven
+				shader->SetFlags(RE::BSShaderProperty::EShaderPropertyFlag8::kRimLighting, rim ? true : a_target.bRim);
 				// The skin's colour with the face's tone: the body's, hands' and feet's tint, the player's own back without one
 				if (a_target.kind == MaterialTarget::Kind::kSkin && material->GetFeature() == RE::BSShaderMaterial::Feature::kFaceGenRGBTint) {
 					const auto* tone = a_bLetGo ? nullptr : a_skinTone;

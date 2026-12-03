@@ -69,8 +69,33 @@ namespace Apply
 
 		void UpdateDownwardPassHook(RE::BSFaceGenNiNode* a_node, RE::NiUpdateData& a_data, std::uint32_t a_arg2)
 		{
+			// TODO: temporary, for the face that gets stuck: whether the engine takes the flag we set, for the player
+			auto* animation = a_node ? a_node->GetRuntimeData().animationData.get() : nullptr;
+			const bool bPlayer = a_node && RE::PlayerCharacter::GetSingleton() && RE::PlayerCharacter::GetSingleton()->GetFaceNodeSkinned() == a_node;
+			const bool bFlagBefore = animation && animation->unk217;
 			// Vanilla runs first: lip sync, blink, look-at and dialogue emotion are its to compute
 			g_original(a_node, a_data, a_arg2);
+			// The player's face's flags and timers from 0x1A0 on, whenever their bytes change, to compare a stuck face with a working one
+			if (bPlayer && animation) {
+				static std::string last;
+				const auto* bytes = reinterpret_cast<const std::uint8_t*>(animation);
+				std::string now;
+				for (std::size_t at = 0x1D0; at < 0x220; ++at) {
+					if (at >= 0x200 && at < 0x214) {
+						continue;  // the blink and look timers, which change every frame
+					}
+					now += std::format("{:02X}{}", bytes[at], (at & 0xF) == 0xF ? "|" : "");
+				}
+				// And the node's own: its flags, and whether the actor it names is the player
+				const auto& node = a_node->GetRuntimeData();
+				const auto owner = node.unk15C.get();
+				now += std::format(" node flags {:04X}, actor {}", node.flags, owner ? (owner->IsPlayerRef() ? "player" : std::format("{:08X}", owner->GetFormID())) : std::string("none"));
+				if (now != last) {
+					last = now;
+					logger::info("facemorph: player's face {:X} flags after update (flag before {}): {} exprOverride {} blink stage {}", reinterpret_cast<std::uintptr_t>(a_node), bFlagBefore, now, animation->exprOverride,
+						static_cast<std::uint32_t>(animation->eyesBlinkingStage));
+				}
+			}
 			if (a_node) {
 				if (const auto state = ActorState::FindByAnimationData(a_node->GetRuntimeData().animationData.get())) {
 					Run(Pass::kFaceNode, *state);
@@ -382,6 +407,10 @@ namespace Apply
 			};
 
 			if (bLetGo) {
+				// TODO: temporary, for the face that gets stuck
+				if (refr && refr->IsPlayerRef() && a_data.bWritten) {
+					logger::info("facemorph: player let go: retired {}, face {}, parts {}, loaded {}, weights {}, offsets {}", bRetired, face != nullptr, parts != nullptr, parts && parts->bLoaded, weights.size(), offsets.size());
+				}
 				if (a_data.bWritten) {
 					bool bAny = false;
 					for (auto& shape : a_data.shapes) {
@@ -419,6 +448,10 @@ namespace Apply
 			}
 			if (!a_data.shapes.empty()) {
 				reapply();
+			}
+			// TODO: temporary, for the face that gets stuck
+			if (refr && refr->IsPlayerRef()) {
+				logger::info("facemorph: player written: {} weight(s), {} shape(s), rebind {}, face {:X}", weights.size(), a_data.shapes.size(), bRebind, reinterpret_cast<std::uintptr_t>(face));
 			}
 			if (a_data.appliedOffsets != offsetGeneration) {
 				BodyMorph::FaceWritten(actorID);

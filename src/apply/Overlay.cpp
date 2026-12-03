@@ -6,6 +6,8 @@
 #include "Entries.h"
 #include "ModRegistry.h"
 #include "RegisteredMods.h"
+#include "Resources.h"
+#include "Settings.h"
 
 namespace Apply
 {
@@ -35,6 +37,17 @@ namespace Apply
 			return false;
 		}
 
+		// The actor's own 3D, third or first person, that holds the object; none when it was taken out
+		RE::NiAVObject* ActorRootOf(RE::Actor* a_actor, const RE::NiAVObject* a_object)
+		{
+			for (auto* root : { a_actor->Get3D(false), a_actor->Get3D(true) }) {
+				if (root && Under(a_object, root)) {
+					return root;
+				}
+			}
+			return nullptr;
+		}
+
 		std::string_view NameOf(const RE::NiAVObject* a_object)
 		{
 			return a_object && a_object->name.c_str() ? a_object->name.c_str() : ""sv;
@@ -44,6 +57,51 @@ namespace Apply
 		bool IsOverlayName(std::string_view a_name)
 		{
 			return a_name.find("[Ovl") != std::string_view::npos || a_name.find("[SOvl") != std::string_view::npos || a_name.starts_with(kNodePrefix);
+		}
+
+		std::mutex g_orderLock;  // the menu sets the order, the main thread reads it
+
+		// Blended passes draw in traversal order: NPC Root's overlays put in the draw order, RaceMenu's at its place
+		// and kept in their own order, ours at their slots', anything unnamed last; the other children stay where they are
+		void Sort(const OverlayData& a_data, const std::vector<std::string>& a_order)
+		{
+			const auto rankOf = [&](std::string_view a_name) { return static_cast<std::size_t>(std::ranges::find(a_order, a_name) - a_order.begin()); };
+			const auto raceMenu = rankOf(Overlay::kRaceMenu);
+			auto& entries = Entries::GetSingleton();
+			std::vector<RE::NiNode*> parents;
+			for (const auto& layer : a_data.layers) {
+				if (layer.clone && layer.clone->parent && !std::ranges::contains(parents, layer.clone->parent)) {
+					parents.push_back(layer.clone->parent);
+				}
+			}
+			for (auto* parent : parents) {
+				auto& children = parent->GetChildren();
+				std::vector<std::size_t> at;
+				std::vector<std::pair<std::size_t, RE::NiPointer<RE::NiAVObject>>> overlays;
+				for (std::size_t i = 0; i < children.capacity(); ++i) {  // capacity: every slot, nulls included
+					auto* child = children[i].get();
+					const auto name = NameOf(child);
+					if (!child || !IsOverlayName(name)) {
+						continue;
+					}
+					std::size_t rank = a_order.size();
+					if (!name.starts_with(kNodePrefix)) {
+						rank = raceMenu;
+					} else if (const auto layer = std::ranges::find(a_data.layers, child, [](const OverlayLayer& a_layer) { return a_layer.clone.get(); }); layer != a_data.layers.end()) {
+						rank = rankOf(entries.Get({ Kind::kOverlay, layer->slot }).name);
+					}
+					at.push_back(i);
+					overlays.emplace_back(rank, RE::NiPointer(child));
+				}
+				std::ranges::stable_sort(overlays, {}, &std::pair<std::size_t, RE::NiPointer<RE::NiAVObject>>::first);
+				for (std::size_t k = 0; k < at.size(); ++k) {
+					if (children[at[k]].get() != overlays[k].second.get()) {
+						children[at[k]] = overlays[k].second;
+					}
+					// DetachChild goes by the child's own index, so it must follow the move
+					overlays[k].second->parentIndex = static_cast<std::uint32_t>(at[k]);
+				}
+			}
 		}
 
 		// The overlay of the name, when it is on, among every mod's overlays of the slot's name
@@ -60,15 +118,20 @@ namespace Apply
 			return found;
 		}
 
-		// The item's texture for the actor's layout on the slot's part; hands and feet are painted for the body's
-		const Overlays::Texture* TextureFor(RE::Actor* a_actor, Overlays::Slot* a_slot, Overlays::Item* a_item)
+		// The actor's layout for a part; hands and feet are painted for the body's
+		std::string UvFor(RE::Actor* a_actor, Scan::SkinPart a_part)
 		{
 			auto* base = a_actor->GetActorBase();
 			const bool bFemale = base && base->GetSex() == RE::SEX::kFemale;
-			const bool bHead = a_slot->GetPart() == Scan::SkinPart::kHead;
+			const bool bHead = a_part == Scan::SkinPart::kHead;
 			const auto path = bHead ? BodyTypes::HeadPathOf(a_actor) : BodyTypes::BodyPathOf(a_actor);
-			const auto uv = BodyTypes::UvOf(bHead ? Scan::SkinPart::kHead : Scan::SkinPart::kBody, path, bFemale);
-			const auto* texture = a_item->FindTexture(uv);
+			return BodyTypes::UvOf(bHead ? Scan::SkinPart::kHead : Scan::SkinPart::kBody, path, bFemale);
+		}
+
+		// The item's texture for the actor's layout on the slot's part
+		const Overlays::Texture* TextureFor(RE::Actor* a_actor, Overlays::Slot* a_slot, Overlays::Item* a_item)
+		{
+			const auto* texture = a_item->FindTexture(UvFor(a_actor, a_slot->GetPart()));
 			return texture && texture->bEnabled && !texture->diffuse.empty() ? texture : nullptr;
 		}
 
@@ -160,6 +223,62 @@ namespace Apply
 			return found;
 		}
 
+		std::string DiffusePathOf(RE::BSGeometry* a_geometry)
+		{
+			auto* material = MaterialOf(a_geometry);
+			const char* path = material && material->textureSet ? material->textureSet->GetTexturePath(RE::BSTextureSet::Texture::kDiffuse) : nullptr;
+			std::string out = path ? path : "";
+			std::ranges::replace(out, '/', '\\');
+			std::ranges::transform(out, out.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+			if (out.starts_with("data\\")) {
+				out.erase(0, 5);
+			}
+			if (out.starts_with("textures\\")) {
+				out.erase(0, 9);
+			}
+			return out;
+		}
+
+		// Skinned FaceGenRGBTint pieces beside the part's skin, in any slot, with its diffuse (so its UVs) or any when a_bAnyDiffuse
+		std::vector<RE::BSGeometry*> ExtraSkins(RE::Actor* a_actor, RE::BSGeometry* a_skin, bool a_bAnyDiffuse)
+		{
+			std::vector<RE::BSGeometry*> found;
+			const auto diffuse = DiffusePathOf(a_skin);
+			const auto& biped = a_actor->GetCurrentBiped();
+			if (diffuse.empty() || !biped) {
+				return found;
+			}
+			auto* faceNode = a_actor->GetFaceNodeSkinned();
+			std::vector<RE::NiAVObject*> visited;
+			const auto visit = [&](auto& a_self, RE::NiAVObject* a_object) -> void {
+				if (!a_object || a_object == faceNode) {
+					return;
+				}
+				if (auto* geometry = a_object->AsGeometry()) {
+					auto* material = MaterialOf(geometry);
+					if (geometry != a_skin && !IsOverlayName(NameOf(a_object)) && material && geometry->GetGeometryRuntimeData().skinInstance &&
+						material->GetFeature() == RE::BSShaderMaterial::Feature::kFaceGenRGBTint && (a_bAnyDiffuse || DiffusePathOf(geometry) == diffuse) &&!std::ranges::contains(found, geometry)) {
+						found.push_back(geometry);
+					}
+					return;
+				}
+				if (auto* node = a_object->AsNode()) {
+					for (const auto& child : node->GetChildren()) {
+						a_self(a_self, child.get());
+					}
+				}
+			};
+			// An addon over several slots is the same clone in each
+			for (const auto& object : biped->objects) {
+				auto* clone = object.partClone.get();
+				if (clone && !std::ranges::contains(visited, clone)) {
+					visited.push_back(clone);
+					visit(visit, clone);
+				}
+			}
+			return found;
+		}
+
 		// An alpha property from nothing, the engine having no constructor to call: source alpha over inverse
 		// source alpha, test greater than zero, RaceMenu's overlay defaults
 		RE::NiAlphaProperty* MakeAlpha()
@@ -211,18 +330,27 @@ namespace Apply
 			to.lock.Unlock();
 			from.lock.Unlock();
 			DynamicData::Release(own);
+			// TODO: temporary, for the face that gets stuck
+			logger::info("overlay: '{}' shares the face '{}''s vertex block {:X} ({} bytes), its own {:X} let go", a_layer.item, NameOf(skin), reinterpret_cast<std::uintptr_t>(from.dynamicData), from.dataSize, reinterpret_cast<std::uintptr_t>(own));
 			return true;
 		}
 
 		void TearDown(OverlayLayer& a_layer);
 
 		// Clones the skin and builds the rest; the error says why not
-		bool Build(OverlayLayer& a_layer, RE::Actor* a_actor, Scan::SkinPart a_part, const Overlays::Texture& a_texture, std::string& a_error)
+		bool Build(OverlayLayer& a_layer, RE::Actor* a_actor, Scan::SkinPart a_part, const Overlays::Texture& a_texture, RE::BSGeometry* a_skin, std::string& a_error)
 		{
-			auto* skin = FindSkin(a_actor, a_part);
-			auto* parent = skin ? skin->parent : nullptr;
-			if (!skin || !parent) {
+			auto* skin = a_skin;
+			if (!skin || !skin->parent) {
 				a_error = std::format("nothing in the {} slot to build on yet", Scan::SkinPartName(a_part));
+				return false;
+			}
+			// Under the skeleton's NPC Root beside RaceMenu's overlays, so one blended list draws both in child order
+			auto* top = ActorRootOf(a_actor, skin);
+			auto* npcRoot = top ? top->GetObjectByName("NPC Root [Root]"sv) : nullptr;
+			auto* parent = npcRoot ? npcRoot->AsNode() : nullptr;
+			if (!parent) {
+				a_error = std::format("skin '{}''s actor 3D '{}' has no 'NPC Root [Root]' node", NameOf(skin), NameOf(top));
 				return false;
 			}
 			auto* skinShader = ShaderOf(skin);
@@ -231,15 +359,36 @@ namespace Apply
 				a_error = std::format("skin '{}' has no lighting shader", NameOf(skin));
 				return false;
 			}
-			const auto diffuse = ResolveTexture(a_texture.diffuse);
-			if (diffuse.empty()) {
+			// A "provider:<name>" texture is asked of that plugin; a file is looked for
+			const auto diffuseProvider = Resources::ProviderOf(a_texture.diffuse);
+			const auto normalProvider = Resources::ProviderOf(a_texture.normal);
+			const auto diffuse = diffuseProvider.empty() ? ResolveTexture(a_texture.diffuse) : std::string{};
+			if (diffuseProvider.empty() && diffuse.empty()) {
 				a_error = std::format("texture not found, loose or in an archive: '{}'", a_texture.diffuse);
 				return false;
 			}
-			const auto normal = a_texture.normal.empty() ? std::string{} : ResolveTexture(a_texture.normal);
-			if (!a_texture.normal.empty() && normal.empty()) {
+			const auto normal = a_texture.normal.empty() || !normalProvider.empty() ? std::string{} : ResolveTexture(a_texture.normal);
+			if (!a_texture.normal.empty() && normalProvider.empty() && normal.empty()) {
 				a_error = std::format("normal map not found: '{}'", a_texture.normal);
 				return false;
+			}
+			using T = RE::BSTextureSet::Texture;
+			const auto part = Scan::SkinPartName(a_part);
+			const auto uv = UvFor(a_actor, a_part);
+			RE::NiPointer<RE::NiSourceTexture> providedDiffuse, providedNormal;
+			if (!diffuseProvider.empty()) {
+				a_layer.diffuseGeneration = Resources::TextureGeneration(diffuseProvider, a_actor->GetFormID());
+				providedDiffuse = Resources::ProvidedTexture(diffuseProvider, a_actor, part, uv, skin, a_error);
+				if (!providedDiffuse) {
+					return false;
+				}
+			}
+			if (!normalProvider.empty()) {
+				a_layer.normalGeneration = Resources::TextureGeneration(normalProvider, a_actor->GetFormID());
+				providedNormal = Resources::ProvidedTexture(normalProvider, a_actor, part, uv, skin, a_error);
+				if (!providedNormal) {
+					return false;
+				}
 			}
 
 			auto* cloned = skin->Clone();
@@ -273,16 +422,17 @@ namespace Apply
 				*colour = RE::NiColor{ 0.f, 0.f, 0.f };
 				shader->emissiveColor = colour;
 			}
-			// What the geometry is comes from the skin; what an overlay is, a blended decal not writing depth, is ours
+			// What the geometry is comes from the skin; what an overlay is, blended and not a decal as RaceMenu's, is ours
 			using Flag = RE::BSShaderProperty::EShaderPropertyFlag8;
 			for (const auto flag : { Flag::kSkinned, Flag::kModelSpaceNormals, Flag::kVertexColors, Flag::kVertexAlpha, Flag::kSpecular, Flag::kReceiveShadows, Flag::kCastShadows, Flag::kZBufferTest, Flag::kRemappableTextures }) {
 				shader->SetFlags(flag, skinShader->flags.any(static_cast<RE::BSShaderProperty::EShaderPropertyFlag>(std::uint64_t{ 1 } << static_cast<std::uint8_t>(flag))));
 			}
-			shader->SetFlags(Flag::kDecal, true);
-			shader->SetFlags(Flag::kDynamicDecal, true);
+			shader->SetFlags(Flag::kDecal, false);
+			shader->SetFlags(Flag::kDynamicDecal, false);
 			shader->SetFlags(Flag::kOwnEmit, true);
 			shader->SetFlags(Flag::kFaceGenRGBTint, true);
-			shader->SetFlags(Flag::kZBufferWrite, false);
+			shader->SetFlags(Flag::kZBufferWrite, true);
+			shader->SetFlags(Flag::kAssumeShadowmask, true);  // without it a blended pass misses shadow-casting lights
 
 			// Tintable and lit like the skin; SetMaterial copies, so the shader's own is what gets the textures
 			auto* material = RE::BSLightingShaderMaterialBase::CreateMaterial(RE::BSShaderMaterial::Feature::kFaceGenRGBTint);
@@ -298,8 +448,8 @@ namespace Apply
 				return false;
 			}
 
-			// Our diffuse over the skin's other maps, loaded before the material is given them
-			using T = RE::BSTextureSet::Texture;
+			// Our diffuse over the skin's other maps, loaded before the material is given them; a provided map keeps the
+			// skin's path in the set and is put in after
 			auto textures = RE::NiPointer<RE::BSTextureSet>{ RE::BSShaderTextureSet::Create() };
 			if (skinMaterial->textureSet) {
 				for (std::uint32_t i = 1; i < static_cast<std::uint32_t>(T::kTotal); ++i) {
@@ -308,13 +458,23 @@ namespace Apply
 					}
 				}
 			}
-			textures->SetTexturePath(T::kDiffuse, diffuse.c_str());
+			if (!diffuse.empty()) {
+				textures->SetTexturePath(T::kDiffuse, diffuse.c_str());
+			} else if (const auto* path = skinMaterial->textureSet ? skinMaterial->textureSet->GetTexturePath(T::kDiffuse) : nullptr) {
+				textures->SetTexturePath(T::kDiffuse, path);
+			}
 			if (!normal.empty()) {
 				textures->SetTexturePath(T::kNormal, normal.c_str());
 			}
 			RE::NiPointer<RE::NiSourceTexture> diffuseTexture, normalTexture;
 			textures->SetTexture(T::kDiffuse, diffuseTexture);
 			textures->SetTexture(T::kNormal, normalTexture);
+			if (providedDiffuse) {
+				diffuseTexture = providedDiffuse;
+			}
+			if (providedNormal) {
+				normalTexture = providedNormal;
+			}
 			if (!diffuseTexture || !normalTexture) {
 				a_error = std::format("could not load the textures (diffuse {}, normal {})", diffuseTexture ? "ok" : "missing", normalTexture ? "ok" : "missing");
 				return false;
@@ -334,12 +494,14 @@ namespace Apply
 			shader->SetupGeometry(clone);
 			shader->FinishSetupGeometry(clone);
 
-			// Appended: same-depth decals draw in traversal order, and ours goes over what RaceMenu put on the skin
+			// Appended; Sort puts it at its place in the draw order
 			parent->AttachChild(clone, false);
 
 			a_layer.clone = RE::NiPointer(clone);
 			a_layer.skin = RE::NiPointer(skin);
-			a_layer.bOwnNormal = !normal.empty();
+			a_layer.bOwnNormal = !normal.empty() || providedNormal;
+			a_layer.diffuseProvider = diffuseProvider;
+			a_layer.normalProvider = normalProvider;
 			// The face's vertices move every frame: a clone of a dynamic face draws from its block, or is not drawn
 			if (skin->AsDynamicTriShape()) {
 				if (!Share(a_layer, a_error)) {
@@ -355,6 +517,12 @@ namespace Apply
 		void TearDown(OverlayLayer& a_layer)
 		{
 			if (a_layer.clone) {
+				// TODO: temporary, for the face that gets stuck
+				if (auto* dynamic = a_layer.clone->AsDynamicTriShape()) {
+					auto* face = a_layer.skin ? a_layer.skin->AsDynamicTriShape() : nullptr;
+					logger::info("overlay: '{}' torn down, its block {:X}, the face's {:X}, clone refs {}", a_layer.item, reinterpret_cast<std::uintptr_t>(dynamic->GetDynamicTrishapeRuntimeData().dynamicData),
+						face ? reinterpret_cast<std::uintptr_t>(face->GetDynamicTrishapeRuntimeData().dynamicData) : 0, a_layer.clone->GetRefCount());
+				}
 				a_layer.clone->GetGeometryRuntimeData().skinInstance = nullptr;
 				if (auto* parent = a_layer.clone->parent) {
 					parent->DetachChild2(a_layer.clone.get());
@@ -362,6 +530,37 @@ namespace Apply
 			}
 			a_layer.clone.reset();
 			a_layer.skin.reset();
+		}
+
+		// Provided textures whose provider was invalidated since: asked again; false when one has none now
+		bool Refresh(OverlayLayer& a_layer, RE::Actor* a_actor, Scan::SkinPart a_part)
+		{
+			auto* material = MaterialOf(a_layer.clone.get());
+			if (!material) {
+				return true;
+			}
+			const auto refresh = [&](const std::string& a_provider, std::uint64_t& a_generation, RE::NiPointer<RE::NiSourceTexture>& a_into) {
+				if (a_provider.empty()) {
+					return true;
+				}
+				const auto generation = Resources::TextureGeneration(a_provider, a_actor->GetFormID());
+				if (generation == a_generation) {
+					return true;
+				}
+				a_generation = generation;
+				std::string error;
+				auto texture = Resources::ProvidedTexture(a_provider, a_actor, Scan::SkinPartName(a_part), UvFor(a_actor, a_part), a_layer.skin.get(), error);
+				if (!texture) {
+					logger::info("overlay: {:08X} '{}': {}; built again once it has one", a_actor->GetFormID(), a_layer.item, error);
+					return false;
+				}
+				// TODO: temporary, for the tan that goes missing in game
+				logger::info("overlay: {:08X} '{}': provider '{}' texture {} at generation {}", a_actor->GetFormID(), a_layer.item, a_provider, a_into.get() == texture.get() ? "kept" : "replaced", generation);
+				a_into = texture;
+				return true;
+			};
+			return refresh(a_layer.diffuseProvider, a_layer.diffuseGeneration, material->diffuseTexture) &&
+			       refresh(a_layer.normalProvider, a_layer.normalGeneration, material->normalTexture);
 		}
 
 		const NumberSample* NumberAt(const std::vector<NumberSample>& a_samples, std::uint32_t a_index)
@@ -400,6 +599,62 @@ namespace Apply
 
 		}
 
+		// The providers the layers draw from told who started or stopped drawing them, and updated for an actor drawing them
+		void TellProviders(OverlayData& a_data, RE::Actor* a_actor)
+		{
+			std::vector<std::string> using_;
+			if (a_actor) {
+				for (const auto& layer : a_data.layers) {
+					for (const auto* provider : { &layer.diffuseProvider, &layer.normalProvider }) {
+						if (!provider->empty() && !std::ranges::contains(using_, *provider)) {
+							using_.push_back(*provider);
+						}
+					}
+				}
+			}
+			const auto id = a_actor ? a_actor->GetFormID() : a_data.actor;
+			for (const auto& provider : a_data.providers) {
+				if (!std::ranges::contains(using_, provider) || id != a_data.actor) {
+					Resources::ProviderUsing(provider, a_data.actor, false);
+				}
+			}
+			const auto now = std::chrono::steady_clock::now();
+			for (const auto& provider : using_) {
+				const bool bNew = !std::ranges::contains(a_data.providers, provider) || id != a_data.actor;
+				if (bNew) {
+					Resources::ProviderUsing(provider, id, true);
+				}
+				Resources::ProviderUpdate(provider, a_actor, bNew ? 0.f : std::chrono::duration<float>(now - a_data.lastUpdate).count());
+			}
+			a_data.providers = std::move(using_);
+			a_data.actor = id;
+			a_data.lastUpdate = now;
+		}
+	}
+
+	std::vector<Overlay::Provided> Overlay::ProvidedTextures(ActorState::State& a_state)
+	{
+		std::vector<Provided> out;
+		const auto refr = a_state.handle.get();
+		auto* actor = refr ? refr->As<RE::Actor>() : nullptr;
+		auto& entries = Entries::GetSingleton();
+		a_state.overlay.With([&](OverlayData& a_data) {
+			for (const auto& layer : a_data.layers) {
+				auto* material = MaterialOf(layer.clone.get());
+				auto* slot = Overlays::SlotNamed(entries.Get({ Kind::kOverlay, layer.slot }).name);
+				if (!material || !slot || !actor) {
+					continue;
+				}
+				const auto label = std::format("{} on {}", layer.item, NameOf(layer.skin.get()));
+				const auto part = slot->GetPart();
+				for (const auto& [provider, texture] : { std::pair{ &layer.diffuseProvider, material->diffuseTexture }, std::pair{ &layer.normalProvider, material->normalTexture } }) {
+					if (!provider->empty() && texture && !std::ranges::any_of(out, [&](const Provided& a_seen) { return a_seen.texture == texture; })) {
+						out.push_back({ *provider, label, texture, part, UvFor(actor, part) });
+					}
+				}
+			}
+		});
+		return out;
 	}
 
 	void Overlay::Apply(Pass a_pass, ActorState::State& a_state)
@@ -415,7 +670,19 @@ namespace Apply
 					if (layer.bShares) {
 						auto* clone = layer.clone ? layer.clone->AsDynamicTriShape() : nullptr;
 						auto* skin = layer.skin ? layer.skin->AsDynamicTriShape() : nullptr;
+						// TODO: temporary, for the face that gets stuck: the face's and the clone's block and frame count, every two seconds
+						static auto lastLog = std::chrono::steady_clock::now();
+						if (actor && actor->IsPlayerRef() && clone && skin && std::chrono::steady_clock::now() - lastLog > std::chrono::seconds(2)) {
+							lastLog = std::chrono::steady_clock::now();
+							const auto& c = clone->GetDynamicTrishapeRuntimeData();
+							const auto& s = skin->GetDynamicTrishapeRuntimeData();
+							logger::info("overlay: player '{}': face block {:X} frame {} unk178 {}, clone block {:X} frame {} unk178 {}, clone hidden {}", layer.item, reinterpret_cast<std::uintptr_t>(s.dynamicData), s.frameCount, s.unk178,
+								reinterpret_cast<std::uintptr_t>(c.dynamicData), c.frameCount, c.unk178, clone->GetFlags().any(RE::NiAVObject::Flag::kHidden));
+						}
 						if (clone && skin && clone->GetDynamicTrishapeRuntimeData().dynamicData != skin->GetDynamicTrishapeRuntimeData().dynamicData) {
+							// TODO: temporary, for the face that gets stuck
+							logger::info("overlay: {:08X} '{}': the face's vertex block moved {:X} -> {:X}; sharing again", actor ? actor->GetFormID() : 0, layer.item,
+								reinterpret_cast<std::uintptr_t>(clone->GetDynamicTrishapeRuntimeData().dynamicData), reinterpret_cast<std::uintptr_t>(skin->GetDynamicTrishapeRuntimeData().dynamicData));
 							std::string error;
 							layer.bShares = Share(layer, error);
 							if (!layer.bShares) {
@@ -442,13 +709,19 @@ namespace Apply
 
 			// Everything off: the actor is going, its 3D was rebuilt, or nothing is picked
 			if (bLetGo || bRebind) {
+				// TODO: temporary, for the tan that goes missing in game
+				if (!a_data.layers.empty()) {
+					logger::info("overlay: {:08X} all {} layer(s) off: retired {}, root {}, parts {}, loaded {}, picks {}, rebind {} (generation {} -> {})", actor ? actor->GetFormID() : 0, a_data.layers.size(), bRetired, root != nullptr, parts != nullptr, parts && parts->bLoaded, picks.size(), bRebind, a_data.boundGeneration, parts ? parts->generation : 0);
+				}
 				for (auto& layer : a_data.layers) {
 					if (layer.clone && Under(layer.clone.get(), root)) {
 						TearDown(layer);
 					}
 				}
 				a_data.layers.clear();
+				a_data.waiting.clear();
 				if (bLetGo) {
+					TellProviders(a_data, nullptr);
 					a_data = {};
 					return;
 				}
@@ -459,6 +732,30 @@ namespace Apply
 			std::erase_if(a_data.layers, [&](OverlayLayer& a_layer) {
 				const auto pick = std::ranges::find(picks, a_layer.slot, &TextSample::index);
 				if (pick != picks.end() && pick->value == a_layer.item) {
+					return false;
+				}
+				logger::info("overlay: {:08X} '{}' off: its pick went or changed", actor ? actor->GetFormID() : 0, a_layer.item);  // TODO: temporary
+				TearDown(a_layer);
+				return true;
+			});
+
+			// A skin taken out of the 3D, as an armor piece unequipped, takes its layer off; built again on the skin that replaced it
+			std::erase_if(a_data.layers, [&](OverlayLayer& a_layer) {
+				if (auto* home = a_layer.skin && a_layer.clone ? ActorRootOf(actor, a_layer.skin.get()) : nullptr; home && Under(a_layer.clone.get(), home)) {
+					return false;
+				}
+				logger::info("overlay: {:08X} '{}' off: its skin left the 3D", actor->GetFormID(), a_layer.item);
+				TearDown(a_layer);
+				return true;
+			});
+
+			// A provider's texture that changed is put in, or the layer comes off to be built again
+			std::erase_if(a_data.layers, [&](OverlayLayer& a_layer) {
+				if (a_layer.diffuseProvider.empty() && a_layer.normalProvider.empty()) {
+					return false;
+				}
+				auto* slot = Overlays::SlotNamed(entries.Get({ Kind::kOverlay, a_layer.slot }).name);
+				if (!slot || Refresh(a_layer, actor, slot->GetPart())) {
 					return false;
 				}
 				TearDown(a_layer);
@@ -495,19 +792,116 @@ namespace Apply
 				layer.glow = glow.GetIndex();
 				layer.glowStrength = glowStrength.GetIndex();
 				std::string error;
-				if (Build(layer, actor, slot->GetPart(), *texture, error)) {
-					logger::info("overlay: {:08X} '{}' shows '{}' from '{}'", actor->GetFormID(), entry.name, item->name, texture->diffuse);
-					a_data.layers.push_back(std::move(layer));
-				} else if (error != a_data.lastError) {
-					// Said once per reason; the build is tried again each frame, a body being re-equipped is back within a few
-					a_data.lastError = error;
-					logger::warn("overlay: {:08X} '{}' '{}': {}", actor->GetFormID(), entry.name, item->name, error);
+				auto* skin = FindSkin(actor, slot->GetPart());
+				if (!Build(layer, actor, slot->GetPart(), *texture, skin, error)) {
+					if (error != a_data.lastError) {
+						// Said once per reason; the build is tried again each frame, a body being re-equipped is back within a few
+						a_data.lastError = error;
+						logger::warn("overlay: {:08X} '{}' '{}': {}", actor->GetFormID(), entry.name, item->name, error);
+					}
+					continue;
 				}
+				// The pieces an armor adds get a layer each; a new piece comes with a re-read of the parts, which builds them all again
+				// A provider paints each piece for its own texture, so a provided body overlay goes on every skin piece
+				const bool bAnyDiffuse = slot->GetPart() == Scan::SkinPart::kBody && !layer.diffuseProvider.empty();
+				const auto extras = slot->GetPart() == Scan::SkinPart::kHead ? std::vector<RE::BSGeometry*>{} : ExtraSkins(actor, skin, bAnyDiffuse);
+				const auto base = layer;
+				a_data.layers.push_back(std::move(layer));
+				std::erase_if(a_data.waiting, [&](const OverlayLayer& a_piece) { return a_piece.slot == pick.index; });
+				for (auto* extra : extras) {
+					auto piece = base;
+					piece.clone.reset();
+					piece.skin.reset();
+					if (Build(piece, actor, slot->GetPart(), *texture, extra, error)) {
+						a_data.layers.push_back(std::move(piece));
+					} else {
+						logger::warn("overlay: {:08X} '{}' '{}' on '{}': {}; asked again each frame", actor->GetFormID(), entry.name, item->name, NameOf(extra), error);
+						piece.skin = RE::NiPointer(extra);
+						a_data.waiting.push_back(std::move(piece));
+					}
+				}
+				logger::info("overlay: {:08X} '{}' shows '{}' from '{}' on {} skin shapes", actor->GetFormID(), entry.name, item->name, texture->diffuse, 1 + extras.size());
 			}
 
+			// A piece whose provider had no texture for it yet is asked again while its slot's layer stands
+			std::erase_if(a_data.waiting, [&](OverlayLayer& a_piece) {
+				if (!std::ranges::any_of(a_data.layers, [&](const OverlayLayer& a_layer) { return a_layer.slot == a_piece.slot && a_layer.item == a_piece.item; })) {
+					return true;
+				}
+				auto* slot = Overlays::SlotNamed(entries.Get({ Kind::kOverlay, a_piece.slot }).name);
+				auto* item = slot ? ItemNamed(slot, a_piece.item) : nullptr;
+				const auto* texture = item ? TextureFor(actor, slot, item) : nullptr;
+				if (!texture) {
+					return true;
+				}
+				const auto skin = a_piece.skin;
+				std::string error;
+				if (!Build(a_piece, actor, slot->GetPart(), *texture, skin.get(), error)) {
+					a_piece.skin = skin;
+					return false;
+				}
+				logger::info("overlay: {:08X} '{}' now on '{}'", actor->GetFormID(), a_piece.item, NameOf(skin.get()));
+				a_data.layers.push_back(std::move(a_piece));
+				return true;
+			});
+
+			Sort(a_data, DrawOrder());
 			for (auto& layer : a_data.layers) {
+				// Hidden with its skin: what hides the skin's parents, a helmet's head or a covered slot, no longer reaches the clone
+				bool bHidden = false;
+				for (const RE::NiAVObject* at = layer.skin.get(); at && !bHidden; at = at->parent) {
+					bHidden = at->GetAppCulled();
+				}
+				if (layer.clone->GetAppCulled() != bHidden) {
+					layer.clone->SetAppCulled(bHidden);
+				}
 				Write(layer, numbers, colours);
 			}
+			TellProviders(a_data, actor);
 		});
+	}
+
+	std::vector<std::string> Overlay::DrawOrder()
+	{
+		std::vector<std::string> live;
+		Entries::GetSingleton().ForEach(Kind::kOverlay, [&](ChannelId, const Entry& a_entry) {
+			if (a_entry.type == ValueType::kReference && !a_entry.bRetired) {
+				live.push_back(a_entry.name);
+			}
+		});
+		std::string saved;
+		{
+			std::scoped_lock lock(g_orderLock);
+			saved = Settings::sOverlayOrder;
+		}
+		std::vector<std::string> order;
+		for (const auto part : std::views::split(saved, '|')) {
+			std::string name(part.begin(), part.end());
+			if ((name == kRaceMenu || std::ranges::contains(live, name)) && !std::ranges::contains(order, name)) {
+				order.push_back(std::move(name));
+			}
+		}
+		if (!std::ranges::contains(order, kRaceMenu)) {
+			order.insert(order.begin(), std::string(kRaceMenu));
+		}
+		for (auto& name : live) {
+			if (!std::ranges::contains(order, name)) {
+				order.push_back(std::move(name));
+			}
+		}
+		return order;
+	}
+
+	void Overlay::SetDrawOrder(const std::vector<std::string>& a_order)
+	{
+		std::string joined;
+		for (const auto& name : a_order) {
+			joined += (joined.empty() ? "" : "|") + name;
+		}
+		{
+			std::scoped_lock lock(g_orderLock);
+			Settings::sOverlayOrder = joined;
+		}
+		Settings::WriteSettings();
 	}
 }

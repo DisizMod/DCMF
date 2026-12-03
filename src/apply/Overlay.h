@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Applier.h"
+#include "scan/Scan.h"
 
 namespace Apply
 {
@@ -15,5 +16,23 @@ namespace Apply
 
 		[[nodiscard]] Kind GetKind() const override { return Kind::kOverlay; }
 		void Apply(Pass a_pass, ActorState::State& a_state) override;
+
+		// For the panel: a texture a provider gave one of the actor's layers, with the layer's overlay and the skin shape it covers
+		struct Provided
+		{
+			std::string provider;
+			std::string label;
+			RE::NiPointer<RE::NiSourceTexture> texture;
+			Scan::SkinPart part = Scan::SkinPart::kBody;  // the layer's slot's part, and the actor's layout on it
+			std::string uv;
+		};
+		[[nodiscard]] static std::vector<Provided> ProvidedTextures(ActorState::State& a_state);
+
+		// What "RaceMenu" stands for in the draw order: every RaceMenu overlay, in RaceMenu's own order
+		static constexpr auto kRaceMenu = "RaceMenu"sv;
+		// The overlay slots, first drawn first: the saved order's live names, then slots it does not name yet; RaceMenu's first by default
+		[[nodiscard]] static std::vector<std::string> DrawOrder();
+		// Any thread: the draw order kept and saved; every actor's overlays sorted to it on their next update
+		static void SetDrawOrder(const std::vector<std::string>& a_order);
 	};
 }

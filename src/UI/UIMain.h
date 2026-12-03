@@ -58,7 +58,8 @@ namespace UI
 		void DrawScan();
 		void DrawBodyTypes();
 		void DrawPatches();
-		void DrawFeeds();
+		void DrawPlugins();
+		void DrawOverlayOrder();
 		bool DrawConditionSet(Conditions::ConditionSet* a_conditionSet, SubMod* a_parentSubMod, EditMode a_editMode, Conditions::ConditionType a_conditionType, RE::TESObjectREFR* a_refrToEvaluate, bool a_bDrawLines, const ImVec2& a_drawStartPos);
 		// How a channel set is drawn: whole, as a modifier's; bare, a clip's claims, names and toggles that never open;
 		// locked, a keyframe's rows, opened for their values but never added to, removed or toggled

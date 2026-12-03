@@ -830,13 +830,14 @@ float4 PS(VSOut i, bool front : SV_IsFrontFace) : SV_Target
 
 		// An overlay scene: the layout's naked model drawn grey, then again with the texture blended over it, bright
 		// red and lit from within, since a card is for seeing where the paint lands, not what colour it is. Main thread
-		void LoadOverlay(const std::string& a_key, const std::string& a_texture, Scan::SkinPart a_part, std::string_view a_uv)
+		// a_provided: a provider's texture, drawn in its own colours, in place of a_texture's file
+		void LoadOverlay(const std::string& a_key, const std::string& a_texture, Scan::SkinPart a_part, std::string_view a_uv, RE::NiPointer<RE::NiSourceTexture> a_provided = nullptr)
 		{
 			auto* tasks = SKSE::GetTaskInterface();
 			if (!tasks) {
 				return;
 			}
-			tasks->AddTask([a_key, a_texture, a_part, uv = std::string(a_uv)]() {
+			tasks->AddTask([a_key, a_texture, a_part, uv = std::string(a_uv), a_provided]() {
 				Entry loaded;
 				std::string why;
 				const auto modelPath = BodyTypes::ModelFor(a_part, uv, &why);
@@ -858,7 +859,7 @@ float4 PS(VSOut i, bool front : SV_IsFrontFace) : SV_Target
 						}
 					}
 					if (loaded.state != State::kFailed) {
-						loaded.partDiffuse = LoadTexture(a_texture.c_str());
+						loaded.partDiffuse = a_provided ? a_provided : LoadTexture(a_texture.c_str());
 						if (!loaded.partDiffuse) {
 							loaded.state = State::kFailed;
 							loaded.error = std::format("could not load '{}'", a_texture);
@@ -869,10 +870,12 @@ float4 PS(VSOut i, bool front : SV_IsFrontFace) : SV_Target
 								over.bAlphaTest = false;
 								over.bAlphaBlend = true;
 								over.cutoff = 0.f;
-								over.tint[0] = 1.f;
-								over.tint[1] = 0.15f;
-								over.tint[2] = 0.15f;
-								over.glow[0] = 0.45f;
+								if (!a_provided) {
+									over.tint[0] = 1.f;
+									over.tint[1] = 0.15f;
+									over.tint[2] = 0.15f;
+									over.glow[0] = 0.45f;
+								}
 								loaded.pieces.push_back(std::move(over));
 							}
 							loaded.state = State::kExtracted;
@@ -1267,7 +1270,7 @@ float4 PS(VSOut i, bool front : SV_IsFrontFace) : SV_Target
 			return bFailed;
 		}
 
-		void DrawCardOf(ImTextureID a_id, bool a_bFailed, const std::string& a_why, float a_size, bool a_bTooltip);
+		void DrawCardOf(ImTextureID a_id, bool a_bFailed, const std::string& a_why, float a_size, bool a_bTooltip, ImTextureID a_under = 0);
 	}
 
 	ImTextureID Card(RE::FormID a_part)
@@ -1304,9 +1307,29 @@ float4 PS(VSOut i, bool front : SV_IsFrontFace) : SV_Target
 		DrawCardOf(id, bFailed, why, a_size, a_bTooltip);
 	}
 
+	void DrawOverlayCard(RE::NiSourceTexture* a_texture, std::string_view a_provider, std::uint64_t a_generation, Scan::SkinPart a_part, std::string_view a_uv, float a_size, bool a_bTooltip)
+	{
+		ImTextureID id = 0;
+		bool bFailed = false;
+		std::string why;
+		if (a_texture && Scan::Scanner::GetSingleton().GetCatalogue()) {
+			const auto base = std::format("provided:{}|{}|{}|{}|", a_provider, static_cast<const void*>(a_texture), Scan::SkinPartName(a_part), a_uv);
+			const auto key = std::format("{}{}", base, a_generation);
+			{
+				// The texture's earlier cards go
+				std::lock_guard<std::mutex> lock(g_mutex);
+				std::erase_if(g_entries, [&](const auto& a_entry) { return a_entry.first.starts_with(base) && a_entry.first != key && a_entry.second.state != State::kLoading; });
+			}
+			id = CardFor(key, [&] { LoadOverlay(key, std::format("provider:{}", a_provider), a_part, a_uv, RE::NiPointer(a_texture)); });
+			bFailed = id == 0 && FailedFor(key, &why);
+		}
+		auto* renderer = a_texture ? a_texture->rendererTexture : nullptr;
+		DrawCardOf(id, bFailed, why, a_size, a_bTooltip, renderer ? reinterpret_cast<ImTextureID>(renderer->resourceView) : 0);
+	}
+
 	namespace
 	{
-	void DrawCardOf(ImTextureID id, bool bFailed, const std::string& why, float a_size, bool a_bTooltip)
+	void DrawCardOf(ImTextureID id, bool bFailed, const std::string& why, float a_size, bool a_bTooltip, ImTextureID a_under)
 	{
 		const auto origin = ImGui::GetCursorScreenPos();
 		auto* draw = ImGui::GetWindowDrawList();
@@ -1317,6 +1340,12 @@ float4 PS(VSOut i, bool front : SV_IsFrontFace) : SV_Target
 			ImGui::Image(id, ImVec2{ a_size, a_size });
 			if (a_bTooltip && ImGui::IsItemHovered() && ImGui::BeginTooltip()) {
 				ImGui::Image(id, ImVec2{ a_size * 3.f, a_size * 3.f });
+				// White behind, since a texture may hold only alpha
+				if (a_under) {
+					const auto at = ImGui::GetCursorScreenPos();
+					ImGui::GetWindowDrawList()->AddRectFilled(at, ImVec2{ at.x + a_size * 3.f, at.y + a_size * 3.f }, IM_COL32_WHITE);
+					ImGui::Image(a_under, ImVec2{ a_size * 3.f, a_size * 3.f });
+				}
 				ImGui::EndTooltip();
 			}
 		} else {

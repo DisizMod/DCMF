@@ -1,6 +1,9 @@
 #include "Resources.h"
 
 #include "Conditions.h"
+#include "Settings.h"
+
+#include <SimpleIni.h>
 
 #include <atomic>
 #include <bit>
@@ -38,6 +41,19 @@ namespace Resources
 		};
 
 		std::shared_mutex g_lock;
+
+		// Texture providers, with how often each was invalidated
+		struct Provider
+		{
+			DCMF_API::Resources::ITextureProvider* provider = nullptr;
+			std::string plugin;  // the plugin that registered it
+			std::uint64_t everyone = 0;  // invalidations for every actor
+			std::unordered_map<RE::FormID, std::uint64_t> actors;  // and for each actor
+		};
+		std::mutex g_providerLock;
+		std::map<std::string, Provider, std::less<>> g_providers;
+		std::mutex g_pluginLock;
+		std::vector<PluginInfo> g_plugins;
 		std::map<std::string, Resource, std::less<>> g_resources;
 		std::atomic<std::uint64_t> g_tick{ 1 };
 		std::atomic<std::thread::id> g_mainThread;
@@ -446,9 +462,352 @@ namespace Resources
 				resource.held.erase(a_actor);
 			}
 		}
+		{
+			std::scoped_lock lock(g_providerLock);
+			for (auto& [name, provider] : g_providers) {
+				provider.actors.erase(a_actor);
+			}
+		}
 		for (auto* listener : Listeners()) {
 			listener->OnActorUntracked(a_actor);
 		}
+	}
+
+	Result RegisterTextureProvider(std::string a_name, DCMF_API::Resources::ITextureProvider* a_provider, std::string a_plugin)
+	{
+		std::scoped_lock lock(g_providerLock);
+		if (a_name.empty() || !a_provider || g_providers.contains(a_name)) {
+			return Result::InvalidName;
+		}
+		g_providers.emplace(std::move(a_name), Provider{ .provider = a_provider, .plugin = std::move(a_plugin) });
+		return Result::OK;
+	}
+
+	std::vector<std::pair<std::string, std::string>> TextureProviders()
+	{
+		std::scoped_lock lock(g_providerLock);
+		std::vector<std::pair<std::string, std::string>> out;
+		for (const auto& [name, provider] : g_providers) {
+			out.emplace_back(name, provider.plugin);
+		}
+		return out;
+	}
+
+	void NotePlugin(std::string_view a_name, REL::Version a_version, std::string_view a_interface)
+	{
+		std::scoped_lock lock(g_pluginLock);
+		auto it = std::ranges::find(g_plugins, a_name, &PluginInfo::name);
+		if (it == g_plugins.end()) {
+			it = g_plugins.insert(g_plugins.end(), PluginInfo{ .name = std::string(a_name), .version = a_version });
+		}
+		if (!std::ranges::contains(it->interfaces, a_interface)) {
+			it->interfaces.emplace_back(a_interface);
+		}
+	}
+
+	std::vector<PluginInfo> Plugins()
+	{
+		std::scoped_lock lock(g_pluginLock);
+		return g_plugins;
+	}
+
+	namespace
+	{
+		struct KeptSetting
+		{
+			Setting setting;
+			DCMF_API::Resources::ISettingsListener* listener = nullptr;
+		};
+		std::mutex g_settingLock;
+		std::vector<KeptSetting> g_settings;
+
+		// Each plugin's values in DCMF/Plugins/<name>.ini
+		constexpr auto kSection = "Settings";
+		std::unordered_set<std::string> g_movedPlugins;  // whose DCMF.ini section was looked for, under g_settingLock
+
+		std::string PathOf(std::string_view a_plugin)
+		{
+			return std::format("Data/SKSE/Plugins/DCMF/Plugins/{}.ini", a_plugin);
+		}
+
+		bool SaveIni(CSimpleIniA& a_ini, const std::string& a_path)
+		{
+			std::error_code ec;
+			std::filesystem::create_directories(std::filesystem::path(a_path).parent_path(), ec);
+			if (a_ini.SaveFile(a_path.c_str()) < 0) {
+				logger::error("settings: {} could not be written", a_path);
+				return false;
+			}
+			return true;
+		}
+
+		// A plugin's values from before, in DCMF.ini under "Plugin: <name>", moved to its own file once
+		void MoveOldSection(std::string_view a_plugin)
+		{
+			{
+				std::scoped_lock lock(g_settingLock);
+				if (!g_movedPlugins.emplace(a_plugin).second) {
+					return;
+				}
+			}
+			CSimpleIniA old;
+			old.SetUnicode();
+			if (old.LoadFile(Settings::iniPath.data()) < 0) {
+				return;
+			}
+			const auto section = std::format("Plugin: {}", a_plugin);
+			CSimpleIniA::TNamesDepend keys;
+			if (!old.GetAllKeys(section.c_str(), keys) || keys.empty()) {
+				return;
+			}
+			const auto path = PathOf(a_plugin);
+			CSimpleIniA ini;
+			ini.SetUnicode();
+			ini.LoadFile(path.c_str());
+			for (const auto& key : keys) {
+				if (!ini.GetValue(kSection, key.pItem)) {
+					ini.SetValue(kSection, key.pItem, old.GetValue(section.c_str(), key.pItem));
+				}
+			}
+			if (!SaveIni(ini, path)) {
+				return;
+			}
+			old.Delete(section.c_str(), nullptr);
+			old.SaveFile(Settings::iniPath.data());
+			logger::info("settings: {}'s {} values moved from DCMF.ini to {}", a_plugin, keys.size(), path);
+		}
+
+		void SaveSetting(const Setting& a_setting)
+		{
+			const auto path = PathOf(a_setting.plugin);
+			CSimpleIniA ini;
+			ini.SetUnicode();
+			ini.LoadFile(path.c_str());
+			ini.SetDoubleValue(kSection, a_setting.key.c_str(), a_setting.value);
+			SaveIni(ini, path);
+		}
+
+		float Clamped(const Setting& a_setting, float a_value)
+		{
+			using T = DCMF_API::Resources::SettingType;
+			switch (a_setting.type) {
+			case T::Bool:
+				return a_value != 0.f ? 1.f : 0.f;
+			case T::Number:
+				return std::clamp(a_value, a_setting.min, a_setting.max);
+			case T::Integer:
+				return std::clamp(std::round(a_value), a_setting.min, a_setting.max);
+			case T::Choice:
+				return std::clamp(std::round(a_value), 0.f, static_cast<float>((std::max)(a_setting.choices.size(), std::size_t{ 1 }) - 1));
+			default:
+				return 0.f;
+			}
+		}
+	}
+
+	Result RegisterSetting(std::string_view a_plugin, const DCMF_API::Resources::SettingInfo& a_info, DCMF_API::Resources::ISettingsListener* a_listener)
+	{
+		const auto text = [](const char* a_text) { return a_text ? std::string(a_text) : std::string{}; };
+		Setting setting{ .plugin = std::string(a_plugin), .key = text(a_info.key), .group = text(a_info.group), .label = text(a_info.label), .description = text(a_info.description),
+			.format = a_info.format ? a_info.format : "%.2f", .type = a_info.type, .defaultValue = a_info.defaultValue, .min = a_info.min, .max = a_info.max,
+			.bLogarithmic = a_info.bLogarithmic, .bAdvanced = a_info.bAdvanced };
+		for (std::uint32_t i = 0; a_info.choices && i < a_info.choiceCount; ++i) {
+			setting.choices.push_back(text(a_info.choices[i]));
+		}
+		if (setting.label.empty()) {
+			setting.label = setting.key;
+		}
+		setting.defaultValue = Clamped(setting, setting.defaultValue);
+		MoveOldSection(a_plugin);
+		{
+			CSimpleIniA ini;
+			ini.SetUnicode();
+			ini.LoadFile(PathOf(a_plugin).c_str());
+			setting.value = Clamped(setting, static_cast<float>(ini.GetDoubleValue(kSection, setting.key.c_str(), setting.defaultValue)));
+		}
+		{
+			std::scoped_lock lock(g_settingLock);
+			if (!ValidKey(setting.key) || std::ranges::any_of(g_settings, [&](const KeptSetting& a_kept) { return a_kept.setting.plugin == a_plugin && a_kept.setting.key == setting.key; })) {
+				return Result::InvalidKey;
+			}
+			g_settings.push_back({ setting, a_listener });
+		}
+		if (a_listener && setting.type != DCMF_API::Resources::SettingType::Action && setting.type != DCMF_API::Resources::SettingType::List) {
+			a_listener->OnSettingChanged(setting.key.c_str(), setting.value);
+		}
+		return Result::OK;
+	}
+
+	Result SetSetting(std::string_view a_plugin, std::string_view a_key, float a_value)
+	{
+		Setting changed;
+		DCMF_API::Resources::ISettingsListener* listener = nullptr;
+		{
+			std::scoped_lock lock(g_settingLock);
+			const auto it = std::ranges::find_if(g_settings, [&](const KeptSetting& a_kept) { return a_kept.setting.plugin == a_plugin && a_kept.setting.key == a_key; });
+			if (it == g_settings.end() || it->setting.type == DCMF_API::Resources::SettingType::Action || it->setting.type == DCMF_API::Resources::SettingType::List) {
+				return Result::NotFound;
+			}
+			it->setting.value = Clamped(it->setting, a_value);
+			changed = it->setting;
+			listener = it->listener;
+		}
+		SaveSetting(changed);
+		if (listener) {
+			listener->OnSettingChanged(changed.key.c_str(), changed.value);
+		}
+		return Result::OK;
+	}
+
+	void PressSetting(std::string_view a_plugin, std::string_view a_key)
+	{
+		DCMF_API::Resources::ISettingsListener* listener = nullptr;
+		std::string key;
+		{
+			std::scoped_lock lock(g_settingLock);
+			const auto it = std::ranges::find_if(g_settings, [&](const KeptSetting& a_kept) { return a_kept.setting.plugin == a_plugin && a_kept.setting.key == a_key; });
+			if (it == g_settings.end()) {
+				return;
+			}
+			listener = it->listener;
+			key = it->setting.key;
+		}
+		if (listener) {
+			listener->OnAction(key.c_str());
+		}
+	}
+
+	std::vector<DCMF_API::Resources::SettingRow> SettingRows(std::string_view a_plugin, std::string_view a_key, RE::Actor* a_actor)
+	{
+		constexpr std::uint32_t kMaxRows = 64;
+		DCMF_API::Resources::ISettingsListener* listener = nullptr;
+		std::string key;
+		{
+			std::scoped_lock lock(g_settingLock);
+			const auto it = std::ranges::find_if(g_settings, [&](const KeptSetting& a_kept) { return a_kept.setting.plugin == a_plugin && a_kept.setting.key == a_key; });
+			if (it == g_settings.end() || it->setting.type != DCMF_API::Resources::SettingType::List) {
+				return {};
+			}
+			listener = it->listener;
+			key = it->setting.key;
+		}
+		std::vector<DCMF_API::Resources::SettingRow> rows(kMaxRows);
+		const auto count = listener && a_actor ? listener->GetRows(key.c_str(), a_actor, rows.data(), kMaxRows) : 0;
+		rows.resize((std::min)(count, kMaxRows));
+		for (auto& row : rows) {
+			row.label[sizeof(row.label) - 1] = '\0';
+		}
+		return rows;
+	}
+
+	void PressRow(std::string_view a_plugin, std::string_view a_key, std::uint64_t a_id)
+	{
+		DCMF_API::Resources::ISettingsListener* listener = nullptr;
+		std::string key;
+		{
+			std::scoped_lock lock(g_settingLock);
+			const auto it = std::ranges::find_if(g_settings, [&](const KeptSetting& a_kept) { return a_kept.setting.plugin == a_plugin && a_kept.setting.key == a_key; });
+			if (it == g_settings.end() || it->setting.type != DCMF_API::Resources::SettingType::List) {
+				return;
+			}
+			listener = it->listener;
+			key = it->setting.key;
+		}
+		if (listener) {
+			listener->OnRowAction(key.c_str(), a_id);
+		}
+	}
+
+	void ResetSettings(std::string_view a_plugin)
+	{
+		for (const auto& setting : PluginSettings(a_plugin)) {
+			if (setting.type != DCMF_API::Resources::SettingType::Action && setting.type != DCMF_API::Resources::SettingType::List) {
+				SetSetting(a_plugin, setting.key, setting.defaultValue);
+			}
+		}
+	}
+
+	std::vector<Setting> PluginSettings(std::string_view a_plugin)
+	{
+		std::scoped_lock lock(g_settingLock);
+		std::vector<Setting> out;
+		for (const auto& kept : g_settings) {
+			if (kept.setting.plugin == a_plugin) {
+				out.push_back(kept.setting);
+			}
+		}
+		return out;
+	}
+
+	Result InvalidateTexture(std::string_view a_name, RE::TESObjectREFR* a_actor)
+	{
+		std::scoped_lock lock(g_providerLock);
+		const auto it = g_providers.find(a_name);
+		if (it == g_providers.end()) {
+			return Result::NotFound;
+		}
+		++(a_actor ? it->second.actors[a_actor->GetFormID()] : it->second.everyone);
+		return Result::OK;
+	}
+
+	std::string_view ProviderOf(std::string_view a_path)
+	{
+		constexpr auto kPrefix = "provider:"sv;
+		return a_path.size() > kPrefix.size() && _strnicmp(a_path.data(), kPrefix.data(), kPrefix.size()) == 0 ? a_path.substr(kPrefix.size()) : std::string_view{};
+	}
+
+	RE::NiPointer<RE::NiSourceTexture> ProvidedTexture(std::string_view a_name, RE::Actor* a_actor, std::string_view a_part, std::string_view a_uv, RE::BSGeometry* a_geometry, std::string& a_error)
+	{
+		DCMF_API::Resources::ITextureProvider* provider = nullptr;
+		{
+			std::scoped_lock lock(g_providerLock);
+			const auto it = g_providers.find(a_name);
+			provider = it != g_providers.end() ? it->second.provider : nullptr;
+		}
+		if (!provider) {
+			a_error = std::format("no texture provider '{}' is registered", a_name);
+			return nullptr;
+		}
+		RE::NiPointer<RE::NiSourceTexture> texture{ provider->GetTexture(a_actor, std::string(a_part).c_str(), std::string(a_uv).c_str(), a_geometry) };
+		if (!texture) {
+			a_error = std::format("texture provider '{}' has no texture for it yet", a_name);
+		}
+		return texture;
+	}
+
+	namespace
+	{
+		DCMF_API::Resources::ITextureProvider* ProviderNamed(std::string_view a_name)
+		{
+			std::scoped_lock lock(g_providerLock);
+			const auto it = g_providers.find(a_name);
+			return it != g_providers.end() ? it->second.provider : nullptr;
+		}
+	}
+
+	void ProviderUsing(std::string_view a_name, RE::FormID a_actor, bool a_bUsing)
+	{
+		if (auto* provider = ProviderNamed(a_name)) {
+			provider->OnActorUsing(a_actor, a_bUsing);
+		}
+	}
+
+	void ProviderUpdate(std::string_view a_name, RE::Actor* a_actor, float a_seconds)
+	{
+		if (auto* provider = ProviderNamed(a_name)) {
+			provider->Update(a_actor, a_seconds);
+		}
+	}
+
+	std::uint64_t TextureGeneration(std::string_view a_name, RE::FormID a_actor)
+	{
+		std::scoped_lock lock(g_providerLock);
+		const auto it = g_providers.find(a_name);
+		if (it == g_providers.end()) {
+			return 0;
+		}
+		const auto actor = it->second.actors.find(a_actor);
+		return it->second.everyone + (actor != it->second.actors.end() ? actor->second : 0);
 	}
 
 	void SetMainThread()
@@ -465,7 +824,7 @@ namespace Resources
 namespace
 {
 	// One per plugin, so a resource knows who registered it
-	class ResourcesInterface : public DCMF_API::Resources::IResourcesInterface
+	class ResourcesInterface : public DCMF_API::Resources::IResourcesInterface2
 	{
 	public:
 		explicit ResourcesInterface(std::string a_plugin) :
@@ -526,6 +885,37 @@ namespace
 				logger::info("resources: {} listens for tracked actors", _plugin);
 			}
 			return DCMF_API::Resources::APIResult::OK;
+		}
+
+		DCMF_API::Resources::APIResult RegisterTextureProvider(const char* a_name, DCMF_API::Resources::ITextureProvider* a_provider) noexcept override
+		{
+			const std::string name = a_name ? a_name : "";
+			const auto result = Resources::RegisterTextureProvider(name, a_provider, _plugin);
+			if (result == DCMF_API::Resources::APIResult::OK) {
+				logger::info("resources: {} registered texture provider '{}'", _plugin, name);
+			} else {
+				logger::warn("resources: {} could not register texture provider '{}': no name, no provider, or the name is taken", _plugin, name);
+			}
+			return result;
+		}
+
+		DCMF_API::Resources::APIResult InvalidateTexture(const char* a_name, RE::TESObjectREFR* a_actor) noexcept override
+		{
+			return a_name ? Resources::InvalidateTexture(a_name, a_actor) : DCMF_API::Resources::APIResult::NotFound;
+		}
+
+		DCMF_API::Resources::APIResult RegisterSetting(const DCMF_API::Resources::SettingInfo& a_info, DCMF_API::Resources::ISettingsListener* a_listener) noexcept override
+		{
+			const auto result = Resources::RegisterSetting(_plugin, a_info, a_listener);
+			if (result != DCMF_API::Resources::APIResult::OK) {
+				logger::warn("resources: {} could not register setting '{}': no key, a malformed one, or one it has already", _plugin, a_info.key ? a_info.key : "");
+			}
+			return result;
+		}
+
+		DCMF_API::Resources::APIResult SetSetting(const char* a_key, float a_value) noexcept override
+		{
+			return a_key ? Resources::SetSetting(_plugin, a_key, a_value) : DCMF_API::Resources::APIResult::NotFound;
 		}
 
 	private:
@@ -634,10 +1024,11 @@ extern "C" __declspec(dllexport) DCMF_API::Resources::IResourcesInterface* Reque
 		return nullptr;
 	}
 	logger::info("resources: RequestPluginAPI_Resources called by {} {}, interface version {}", a_pluginName, a_pluginVersion, static_cast<std::uint8_t>(a_interfaceVersion) + 1);
-	if (a_interfaceVersion != DCMF_API::Resources::InterfaceVersion::V1) {
+	if (a_interfaceVersion > DCMF_API::Resources::InterfaceVersion::Latest) {
 		logger::warn("resources: RequestPluginAPI_Resources asked for an interface version this build does not have");
 		return nullptr;
 	}
+	Resources::NotePlugin(a_pluginName, a_pluginVersion, "Resources");
 	static std::mutex lock;
 	static std::map<std::string, std::unique_ptr<ResourcesInterface>, std::less<>> interfaces;
 	std::scoped_lock guard(lock);

@@ -16,6 +16,7 @@
 #include "../BodyTypes.h"
 #include "../Utils.h"
 #include "../apply/HeadPart.h"
+#include "../apply/Overlay.h"
 #include "../apply/RaceMenuMorphs.h"
 #include "MeshThumbs.h"
 #include "../scan/Scan.h"
@@ -114,8 +115,12 @@ namespace UI
 						DrawPatches();
 						ImGui::EndTabItem();
 					}
-					if (ImGui::BeginTabItem("Feeds")) {
-						DrawFeeds();
+					if (ImGui::BeginTabItem("Plugins")) {
+						DrawPlugins();
+						ImGui::EndTabItem();
+					}
+					if (ImGui::BeginTabItem("Overlays")) {
+						DrawOverlayOrder();
 						ImGui::EndTabItem();
 					}
 
@@ -3104,63 +3109,275 @@ namespace UI
 		}
 	}
 
-	void UIMain::DrawFeeds()
+	namespace
 	{
-		// Every resource a plugin flagged as a feed, as it registered it, and what it holds on the reference actor
-		std::vector<Resources::Info> feeds;
-		for (auto& info : Resources::List()) {
-			if (info.bFeed) {
-				feeds.push_back(std::move(info));
+		// Resources as each was registered, and what it holds on the reference actor
+		void DrawResourceTable(const std::vector<Resources::Info>& a_resources)
+		{
+			const auto& feeds = a_resources;
+			auto* refr = UIManager::GetSingleton().GetRefrToEvaluate();
+			if (ImGui::BeginTable("Feeds", 6, ImGuiTableFlags_NoSavedSettings | ImGuiTableFlags_BordersOuter | ImGuiTableFlags_RowBg)) {
+				ImGui::TableSetupColumn("Key", ImGuiTableColumnFlags_WidthStretch);
+				ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, 60.f);
+				ImGui::TableSetupColumn("Scope", ImGuiTableColumnFlags_WidthFixed, 90.f);
+				ImGui::TableSetupColumn("Refresh", ImGuiTableColumnFlags_WidthFixed, 110.f);
+				ImGui::TableSetupColumn("Default", ImGuiTableColumnFlags_WidthFixed, 90.f);
+				ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch);
+				ImGui::TableHeadersRow();
+				const auto formText = [](RE::TESForm* a_form) {
+					return a_form ? std::format("{} ({:08X})", a_form->GetName(), a_form->GetFormID()) : std::string("(none)");
+				};
+				for (const auto& feed : feeds) {
+					ImGui::TableNextRow();
+					ImGui::TableSetColumnIndex(0);
+					ImGui::TextUnformatted(feed.key.data());
+					if (!feed.displayName.empty() || !feed.description.empty()) {
+						UICommon::AddTooltip(feed.displayName.empty() ? feed.description.data() : feed.description.empty() ? feed.displayName.data() : std::format("{}: {}", feed.displayName, feed.description).data());
+					}
+					ImGui::TableSetColumnIndex(1);
+					ImGui::TextUnformatted(Resources::TypeName(feed.type).data());
+					ImGui::TableSetColumnIndex(2);
+					ImGui::TextUnformatted(Resources::ScopeName(feed.scope).data());
+					ImGui::TableSetColumnIndex(3);
+					ImGui::TextUnformatted(Resources::RefreshName(feed).data());
+					ImGui::TableSetColumnIndex(4);
+					if (feed.type == Resources::ValueType::Number) {
+						ImGui::Text("%.3f", feed.defaultNumber);
+					} else {
+						ImGui::TextUnformatted(formText(feed.defaultForm ? RE::TESForm::LookupByID(feed.defaultForm) : nullptr).data());
+					}
+					// What it holds on the reference actor, as last set or gathered
+					ImGui::TableSetColumnIndex(5);
+					if (feed.type == Resources::ValueType::Number) {
+						ImGui::Text("%.3f", Resources::GetNumber(feed.key, refr).value_or(feed.defaultNumber));
+					} else {
+						ImGui::TextUnformatted(formText(Resources::GetForm(feed.key, refr)).data());
+					}
+				}
+				ImGui::EndTable();
 			}
 		}
-		if (feeds.empty()) {
-			UICommon::TextUnformattedDisabled("No plugin has registered a feed.");
+	}
+
+	void UIMain::DrawPlugins()
+	{
+		ImGui::TextDisabled("Plugins that work with DCMF through its API, and what each gave it.");
+		ImGui::Spacing();
+
+		// Every plugin that asked for an interface, then any that only registered something, as scripts' feeds do
+		struct Entry
+		{
+			std::string name;
+			std::string version;
+			std::string interfaces;
+		};
+		std::vector<Entry> plugins;
+		for (const auto& plugin : Resources::Plugins()) {
+			std::string interfaces;
+			for (const auto& name : plugin.interfaces) {
+				interfaces += (interfaces.empty() ? "" : ", ") + name;
+			}
+			plugins.push_back({ plugin.name, std::format("{}", plugin.version), std::move(interfaces) });
+		}
+		const auto resources = Resources::List();
+		const auto providers = Resources::TextureProviders();
+		const auto add = [&](const std::string& a_name) {
+			if (!a_name.empty() && !std::ranges::contains(plugins, a_name, &Entry::name)) {
+				plugins.push_back({ a_name, {}, {} });
+			}
+		};
+		for (const auto& info : resources) {
+			add(info.plugin);
+		}
+		for (const auto& [name, plugin] : providers) {
+			add(plugin);
+		}
+		if (plugins.empty()) {
+			UICommon::TextUnformattedDisabled("No plugin works with DCMF.");
 			return;
 		}
-		auto* refr = UIManager::GetSingleton().GetRefrToEvaluate();
-		if (ImGui::BeginTable("Feeds", 7, ImGuiTableFlags_NoSavedSettings | ImGuiTableFlags_BordersOuter | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY)) {
-			ImGui::TableSetupColumn("Key", ImGuiTableColumnFlags_WidthStretch);
-			ImGui::TableSetupColumn("Plugin", ImGuiTableColumnFlags_WidthStretch);
-			ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, 60.f);
-			ImGui::TableSetupColumn("Scope", ImGuiTableColumnFlags_WidthFixed, 90.f);
-			ImGui::TableSetupColumn("Refresh", ImGuiTableColumnFlags_WidthFixed, 110.f);
-			ImGui::TableSetupColumn("Default", ImGuiTableColumnFlags_WidthFixed, 90.f);
-			ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch);
-			ImGui::TableSetupScrollFreeze(0, 1);
-			ImGui::TableHeadersRow();
-			const auto formText = [](RE::TESForm* a_form) {
-				return a_form ? std::format("{} ({:08X})", a_form->GetName(), a_form->GetFormID()) : std::string("(none)");
-			};
-			for (const auto& feed : feeds) {
+
+		// One plugin drawn as a patch is: the node and its name, its version on the right; open, what it registered
+		for (const auto& plugin : plugins) {
+			ImGui::PushID(plugin.name.c_str());
+			ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(0, 0));
+			if (ImGui::BeginTable("pluginTable", 1, ImGuiTableFlags_BordersOuter)) {
 				ImGui::TableNextRow();
 				ImGui::TableSetColumnIndex(0);
-				ImGui::TextUnformatted(feed.key.data());
-				if (!feed.displayName.empty() || !feed.description.empty()) {
-					UICommon::AddTooltip(feed.displayName.empty() ? feed.description.data() : feed.description.empty() ? feed.displayName.data() : std::format("{}: {}", feed.displayName, feed.description).data());
+				const bool bNodeOpen = ImGui::TreeNodeEx("plugin", ImGuiTreeNodeFlags_AllowOverlap | ImGuiTreeNodeFlags_FramePadding | ImGuiTreeNodeFlags_SpanAvailWidth, "");
+				ImGui::SameLine();
+				ImGui::TextUnformatted(plugin.name.c_str());
+				UICommon::SecondColumn(_firstColumnWidthPercent);
+				UICommon::TextUnformattedDisabled(plugin.version.empty() ? "" : std::format("version {}", plugin.version).c_str());
+
+				if (bNodeOpen) {
+					ImGui::Spacing();
+					if (!plugin.interfaces.empty()) {
+						UICommon::TextUnformattedDisabled(std::format("Uses: {}", plugin.interfaces).c_str());
+					}
+					std::vector<Resources::Info> feeds, others;
+					for (const auto& info : resources) {
+						if (info.plugin == plugin.name) {
+							(info.bFeed ? feeds : others).push_back(info);
+						}
+					}
+					bool bAny = false;
+
+					// Its settings as it declared them, by group, the advanced ones in their own section
+					const auto settings = Resources::PluginSettings(plugin.name);
+					const auto drawSetting = [&](const Resources::Setting& a_setting) {
+						using T = DCMF_API::Resources::SettingType;
+						ImGui::PushID(a_setting.key.c_str());
+						ImGui::Separator();
+						if (a_setting.type == T::List) {
+							// The selected actor's rows, each with its button on the right
+							ImGui::TextUnformatted(a_setting.label.c_str());
+							if (!a_setting.description.empty()) {
+								ImGui::SameLine();
+								UICommon::HelpMarker(a_setting.description.c_str());
+							}
+							auto* actor = UIManager::GetSingleton().GetRefrToEvaluate() ? UIManager::GetSingleton().GetRefrToEvaluate()->As<RE::Actor>() : nullptr;
+							const auto rows = Resources::SettingRows(plugin.name, a_setting.key, actor);
+							if (rows.empty()) {
+								UICommon::TextUnformattedDisabled(actor ? "Nothing for the selected actor." : "No actor selected.");
+							}
+							for (std::size_t i = 0; i < rows.size(); ++i) {
+								ImGui::PushID(static_cast<int>(i));
+								ImGui::TextUnformatted(rows[i].label);
+								UICommon::SecondColumn(_firstColumnWidthPercent);
+								ImGui::BeginDisabled(rows[i].bDisabled);
+								if (ImGui::Button(a_setting.format.c_str())) {
+									Resources::PressRow(plugin.name, a_setting.key, rows[i].id);
+								}
+								ImGui::EndDisabled();
+								ImGui::PopID();
+							}
+							ImGui::PopID();
+							return;
+						}
+						if (a_setting.type == T::Action) {
+							if (ImGui::Button(a_setting.label.c_str())) {
+								Resources::PressSetting(plugin.name, a_setting.key);
+							}
+						} else {
+							ImGui::SetNextItemWidth(UICommon::FirstColumnWidth(_firstColumnWidthPercent));
+							float value = a_setting.value;
+							bool bChanged = false;
+							if (a_setting.type == T::Bool) {
+								bool bValue = value != 0.f;
+								bChanged = ImGui::Checkbox("##value", &bValue);
+								value = bValue ? 1.f : 0.f;
+							} else if (a_setting.type == T::Number) {
+								bChanged = ImGui::SliderFloat("##value", &value, a_setting.min, a_setting.max, a_setting.format.c_str(), ImGuiSliderFlags_AlwaysClamp | (a_setting.bLogarithmic ? ImGuiSliderFlags_Logarithmic : 0));
+							} else {
+								int index = static_cast<int>(value);
+								const bool bChoice = a_setting.type == T::Choice;
+								const int last = bChoice ? static_cast<int>(a_setting.choices.size()) - 1 : static_cast<int>(a_setting.max);
+								const char* name = bChoice && index >= 0 && index <= last ? a_setting.choices[index].c_str() : "%d";
+								bChanged = ImGui::SliderInt("##value", &index, bChoice ? 0 : static_cast<int>(a_setting.min), last, name, ImGuiSliderFlags_AlwaysClamp);
+								value = static_cast<float>(index);
+							}
+							if (bChanged) {
+								Resources::SetSetting(plugin.name, a_setting.key, value);
+							}
+							UICommon::SecondColumn(_firstColumnWidthPercent);
+							ImGui::TextUnformatted(a_setting.label.c_str());
+						}
+						if (!a_setting.description.empty()) {
+							ImGui::SameLine();
+							UICommon::HelpMarker(a_setting.description.c_str());
+						}
+						ImGui::PopID();
+					};
+					const auto drawGroups = [&](bool a_bAdvanced) {
+						std::string group = "\x01";
+						for (const auto& setting : settings) {
+							if (setting.bAdvanced != a_bAdvanced) {
+								continue;
+							}
+							if (setting.group != group) {
+								group = setting.group;
+								if (!group.empty()) {
+									ImGui::Spacing();
+									ImGui::TextUnformatted(group.c_str());
+								}
+							}
+							drawSetting(setting);
+						}
+						ImGui::Separator();
+					};
+					if (!settings.empty()) {
+						ImGui::Spacing();
+						ImGui::TextUnformatted("Settings");
+						drawGroups(false);
+						if (std::ranges::any_of(settings, &Resources::Setting::bAdvanced)) {
+							if (ImGui::TreeNode("Advanced")) {
+								drawGroups(true);
+								ImGui::TreePop();
+							}
+						}
+						if (ImGui::Button("Reset to defaults")) {
+							Resources::ResetSettings(plugin.name);
+						}
+						bAny = true;
+					}
+					if (!feeds.empty()) {
+						ImGui::Spacing();
+						ImGui::TextUnformatted("Feeds");
+						DrawResourceTable(feeds);
+						bAny = true;
+					}
+					if (!others.empty()) {
+						ImGui::Spacing();
+						ImGui::TextUnformatted("Resources");
+						DrawResourceTable(others);
+						bAny = true;
+					}
+					bool bProviders = false;
+					auto* refr = UIManager::GetSingleton().GetRefrToEvaluate();
+					const auto state = refr ? ActorState::Get(refr->GetHandle()) : nullptr;
+					const auto provided = state ? Apply::Overlay::ProvidedTextures(*state) : std::vector<Apply::Overlay::Provided>{};
+					for (const auto& [name, owner] : providers) {
+						if (owner != plugin.name) {
+							continue;
+						}
+						if (!bProviders) {
+							ImGui::Spacing();
+							ImGui::TextUnformatted("Texture providers");
+							bProviders = bAny = true;
+						}
+						ImGui::BulletText("provider:%s", name.c_str());
+						// What it gave the reference actor's overlays, a card each on the figure; hovered, the texture under it
+						bool bFirst = true;
+						for (const auto& texture : provided) {
+							auto* renderer = texture.provider == name && texture.texture ? texture.texture->rendererTexture : nullptr;
+							if (!renderer || !renderer->resourceView) {
+								continue;
+							}
+							if (!bFirst) {
+								ImGui::SameLine();
+							}
+							bFirst = false;
+							constexpr float kSide = 256.f;
+							ImGui::BeginGroup();
+							ImGui::TextUnformatted(texture.label.c_str());
+							MeshThumbs::DrawOverlayCard(texture.texture.get(), name, Resources::TextureGeneration(name, refr->GetFormID()), texture.part, texture.uv, kSide);
+							ImGui::EndGroup();
+						}
+						if (bFirst) {
+							UICommon::TextUnformattedDisabled(refr ? std::format("Nothing on {} uses it now.", refr->GetDisplayFullName()).c_str() : "No reference actor.");
+						}
+					}
+					if (!bAny) {
+						UICommon::TextUnformattedDisabled("Nothing registered.");
+					}
+					ImGui::Spacing();
+					ImGui::TreePop();
 				}
-				ImGui::TableSetColumnIndex(1);
-				ImGui::TextUnformatted(feed.plugin.data());
-				ImGui::TableSetColumnIndex(2);
-				ImGui::TextUnformatted(Resources::TypeName(feed.type).data());
-				ImGui::TableSetColumnIndex(3);
-				ImGui::TextUnformatted(Resources::ScopeName(feed.scope).data());
-				ImGui::TableSetColumnIndex(4);
-				ImGui::TextUnformatted(Resources::RefreshName(feed).data());
-				ImGui::TableSetColumnIndex(5);
-				if (feed.type == Resources::ValueType::Number) {
-					ImGui::Text("%.3f", feed.defaultNumber);
-				} else {
-					ImGui::TextUnformatted(formText(feed.defaultForm ? RE::TESForm::LookupByID(feed.defaultForm) : nullptr).data());
-				}
-				// What it holds on the reference actor, as last set or gathered
-				ImGui::TableSetColumnIndex(6);
-				if (feed.type == Resources::ValueType::Number) {
-					ImGui::Text("%.3f", Resources::GetNumber(feed.key, refr).value_or(feed.defaultNumber));
-				} else {
-					ImGui::TextUnformatted(formText(Resources::GetForm(feed.key, refr)).data());
-				}
+				ImGui::EndTable();
 			}
-			ImGui::EndTable();
+			ImGui::PopStyleVar();  // ImGuiStyleVar_CellPadding
+			ImGui::PopID();
 		}
 	}
 
@@ -6863,6 +7080,39 @@ namespace UI
 			}
 			ImGui::PopStyleVar();
 		}
+	}
+
+	void UIMain::DrawOverlayOrder()
+	{
+		ImGui::TextUnformatted("Draw order");
+		ImGui::SameLine();
+		UICommon::HelpMarker("Overlays on the same skin, first drawn first: one lower in the list draws over the ones above it. RaceMenu stands for all of RaceMenu's overlays, in RaceMenu's own order.");
+		auto order = Apply::Overlay::DrawOrder();
+		for (std::size_t index = 0; index < order.size(); ++index) {
+			ImGui::PushID(static_cast<int>(index));
+			ImGui::Separator();
+			ImGui::BeginDisabled(index == 0);
+			if (ImGui::ArrowButton("Move overlay up", ImGuiDir_Up)) {
+				std::swap(order[index], order[index - 1]);
+				Apply::Overlay::SetDrawOrder(order);
+			}
+			ImGui::EndDisabled();
+			ImGui::SameLine();
+			ImGui::BeginDisabled(index + 1 >= order.size());
+			if (ImGui::ArrowButton("Move overlay down", ImGuiDir_Down)) {
+				std::swap(order[index], order[index + 1]);
+				Apply::Overlay::SetDrawOrder(order);
+			}
+			ImGui::EndDisabled();
+			ImGui::SameLine();
+			if (order[index] == Apply::Overlay::kRaceMenu) {
+				ImGui::TextUnformatted("RaceMenu overlays");
+			} else {
+				ImGui::TextUnformatted(order[index].c_str());
+			}
+			ImGui::PopID();
+		}
+		ImGui::Separator();
 	}
 
 	bool UIMain::BeginDragDropSourceEx(ImGuiDragDropFlags a_flags /*= 0*/, ImVec2 a_tooltipSize /*= ImVec2(0, 0)*/)

@@ -277,6 +277,7 @@ namespace Apply
 		float subSurfaceLightRolloff = 0.f;
 		float rimLightPower = 0.f;
 		bool bSpecular = false;
+		bool bRim = false;
 	};
 
 	struct MaterialData
@@ -309,13 +310,21 @@ namespace Apply
 		RE::NiPointer<RE::BSGeometry> skin;
 		bool bShares = false;   // a face clone drawing from the skin's own block, one owner of it
 		bool bOwnNormal = false;   // the texture brought a normal map; else the skin's is followed
+		std::string diffuseProvider;  // the providers the textures came from, and their counts then; empty for a file
+		std::string normalProvider;
+		std::uint64_t diffuseGeneration = 0;
+		std::uint64_t normalGeneration = 0;
 	};
 
 	struct OverlayData
 	{
 		std::uint32_t boundGeneration = 0;
 		std::vector<OverlayLayer> layers;
+		std::vector<OverlayLayer> waiting;  // skin pieces beside a layer whose provider had no texture for them yet; asked again each frame
 		std::string lastError;  // said once
+		std::vector<std::string> providers;  // the providers whose textures the layers draw, told so
+		RE::FormID actor = 0;                // whom they were told of
+		std::chrono::steady_clock::time_point lastUpdate;  // the providers' last update
 	};
 
 	// One skin or face shape whose maps a skin set replaces: what it held, and what we put there
@@ -334,6 +343,9 @@ namespace Apply
 		std::vector<SkinTarget> targets;
 		std::string applied;  // the set worn, by name; empty for none
 		bool bWritten = false;
+		std::vector<std::pair<std::string, std::uint64_t>> providers;  // the texture providers worn, and their counts then
+		bool bWaiting = false;  // a provider had no texture yet: worn again next frame
+		std::string lastWait;   // what was said of it, said once
 	};
 
 	// The look-at's gates on the actor's graph, as they were before we closed them

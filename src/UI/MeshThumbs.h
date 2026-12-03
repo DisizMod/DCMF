@@ -30,6 +30,10 @@ namespace UI::MeshThumbs
 	// tinted so a decal reads on grey; the same card, placeholder and hover as a head part's
 	void DrawOverlayCard(const std::string& a_texture, Scan::SkinPart a_part, std::string_view a_uv, float a_size, bool a_bTooltip = true);
 
+	// A provider's texture on the same figure, in its own colours; a new a_generation renders it again. Hovered, the
+	// texture itself under the large picture, on white
+	void DrawOverlayCard(RE::NiSourceTexture* a_texture, std::string_view a_provider, std::uint64_t a_generation, Scan::SkinPart a_part, std::string_view a_uv, float a_size, bool a_bTooltip = true);
+
 	// Every scanned part of the type (any of the slots' when none) matching the filter, as cards with their names, a
 	// labelled run per plugin; true when one was clicked, in a_picked. Hovered, a card is shown three times larger
 	// With a reference actor, a part its race or sex cannot wear is greyed, still pickable

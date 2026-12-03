@@ -128,16 +128,14 @@ namespace ActorState
 					return;
 				}
 				for (const auto& child : node->GetChildren()) {
-					// Our own overlay clones come and go under the skin, and are not a change of the actor
-					if (child && child->name.c_str() && std::string_view(child->name.c_str()).starts_with(Apply::Overlay::kNodePrefix)) {
+					// Our own overlay clones come and go under the skin, and are not a change of the actor; nor is the empty slot one leaves
+					if (!child || (child->name.c_str() && std::string_view(child->name.c_str()).starts_with(Apply::Overlay::kNodePrefix))) {
 						continue;
 					}
 					Combine(seed, reinterpret_cast<std::size_t>(child.get()));
-					if (child) {
-						Combine(seed, child->GetFlags().any(RE::NiAVObject::Flag::kHidden));
-						if (a_depth > 0) {
-							a_self(child.get(), a_depth - 1, a_self);
-						}
+					Combine(seed, child->GetFlags().any(RE::NiAVObject::Flag::kHidden));
+					if (a_depth > 0) {
+						a_self(child.get(), a_depth - 1, a_self);
 					}
 				}
 			};
@@ -146,6 +144,56 @@ namespace ActorState
 			Combine(seed, reinterpret_cast<std::size_t>(a_face));
 			addChildren(a_face, 0, addChildren);
 			return seed;
+		}
+
+		// TODO: temporary, for the tan that goes missing in game: what SignatureOf hashes, as text, for the player
+		std::set<std::string> DescribeOf(RE::NiAVObject* a_root, RE::NiAVObject* a_face)
+		{
+			std::set<std::string> out;
+			const auto addChildren = [&](RE::NiAVObject* a_object, int a_depth, const auto& a_self) -> void {
+				auto* node = a_object ? a_object->AsNode() : nullptr;
+				if (!node) {
+					return;
+				}
+				for (const auto& child : node->GetChildren()) {
+					if (child && child->name.c_str() && std::string_view(child->name.c_str()).starts_with(Apply::Overlay::kNodePrefix)) {
+						continue;
+					}
+					if (!child) {
+						continue;
+					}
+					out.insert(std::format("{}/{}@{:X}{}", a_object->name.c_str(), child->name.c_str(), reinterpret_cast<std::uintptr_t>(child.get()), child->GetFlags().any(RE::NiAVObject::Flag::kHidden) ? " hidden" : ""));
+					if (a_depth > 0) {
+						a_self(child.get(), a_depth - 1, a_self);
+					}
+				}
+			};
+			out.insert(std::format("root@{:X} face@{:X}", reinterpret_cast<std::uintptr_t>(a_root), reinterpret_cast<std::uintptr_t>(a_face)));
+			addChildren(a_root, 1, addChildren);
+			addChildren(a_face, 0, addChildren);
+			return out;
+		}
+
+		void LogSignatureChange(RE::TESObjectREFR* a_refr, RE::NiAVObject* a_root, RE::NiAVObject* a_face)
+		{
+			static std::set<std::string> last;
+			if (!a_refr || !a_refr->IsPlayerRef()) {
+				return;
+			}
+			auto now = DescribeOf(a_root, a_face);
+			std::string gone, added;
+			for (const auto& item : last) {
+				if (!now.contains(item)) {
+					gone += std::format(" [{}]", item);
+				}
+			}
+			for (const auto& item : now) {
+				if (!last.contains(item)) {
+					added += std::format(" [{}]", item);
+				}
+			}
+			logger::info("parts: player's 3D changed; gone:{} added:{}", gone, added);
+			last = std::move(now);
 		}
 
 		// The shapes an SMP config collides with, by config; read once each
@@ -368,6 +416,7 @@ namespace ActorState
 				lookups.push_back({ tracking.state, root, faceNode ? faceNode->GetRuntimeData().animationData.get() : nullptr, 0 });
 				const auto signature = SignatureOf(root, faceNode);
 				if (root != tracking.root || signature != tracking.signature) {
+					LogSignatureChange(refr.get(), root, faceNode);
 					tracking.bDirty = true;
 					tracking.root = root;
 					tracking.signature = signature;
@@ -623,6 +672,7 @@ namespace ActorState
 			if (it == g_states.end() || (it->second.root == root && it->second.signature == signature)) {
 				return false;
 			}
+			LogSignatureChange(refr.get(), root, faceNode);
 			// The frame's next start finds it read
 			it->second.root = root;
 			it->second.signature = signature;

@@ -4,6 +4,7 @@
 #include "ActorState.h"
 #include "Entries.h"
 #include "FaceMorph.h"
+#include "Resources.h"
 #include "scan/Scan.h"
 #include "Timing.h"
 
@@ -1392,6 +1393,7 @@ extern "C" __declspec(dllexport) DCMF_API::VertexOffset::IVertexOffsetInterface*
 	}
 	logger::info("vertexoffset: RequestPluginAPI_VertexOffset called by {} {}, interface version {}", a_pluginName, a_pluginVersion, static_cast<std::uint8_t>(a_interfaceVersion) + 1);
 	if (a_interfaceVersion == DCMF_API::VertexOffset::InterfaceVersion::V1) {
+		Resources::NotePlugin(a_pluginName, a_pluginVersion, "Vertex offset");
 		return VertexOffsetInterface::GetSingleton();
 	}
 	logger::warn("vertexoffset: RequestPluginAPI_VertexOffset asked for an interface version this build does not have");

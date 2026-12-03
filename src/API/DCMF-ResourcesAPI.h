@@ -9,7 +9,10 @@ namespace DCMF_API::Resources
 	{
 		V1,
 
-		Latest = V1
+		// Adds texture providers and settings
+		V2,
+
+		Latest = V2
 	};
 
 	// What a resource holds
@@ -142,6 +145,105 @@ namespace DCMF_API::Resources
 		virtual void OnActorUntracked([[maybe_unused]] RE::FormID a_actor) noexcept {}
 	};
 
+	// Textures a plugin makes for an actor: where DCMF takes a texture path, "provider:<name>" asks the provider of that
+	// name instead of loading a file; an overlay's diffuse and normal map take it. A provider is one texture: a plugin
+	// that makes a diffuse and a normal map registers a provider for each
+	class ITextureProvider
+	{
+	public:
+		virtual ~ITextureProvider() = default;
+
+		/// <summary>
+		/// The texture for an actor's skin part, painted for the UV layout named, asked on the main thread as what uses
+		/// it is built and after InvalidateTexture. DCMF holds its own reference to it.
+		/// </summary>
+		/// <param name="a_part">"Head", "Body", "Hands" or "Feet"</param>
+		/// <param name="a_uv">The layout, as body types name it; hands and feet are painted for the body's</param>
+		/// <param name="a_geometry">The skin shape it draws over, an overlay's; nullptr where it goes on every skin shape of the part</param>
+		/// <returns>The texture; nullptr while there is none, and DCMF asks again on later frames</returns>
+		virtual RE::NiSourceTexture* GetTexture(RE::Actor* a_actor, const char* a_part, const char* a_uv, RE::BSGeometry* a_geometry) noexcept = 0;
+
+		/// <summary>
+		/// An actor started drawing one of the provider's textures, or stopped drawing the last of them: its overlays
+		/// came off, or DCMF stopped tracking it. Main thread, during DCMF's tick.
+		/// </summary>
+		virtual void OnActorUsing([[maybe_unused]] RE::FormID a_actor, [[maybe_unused]] bool a_bUsing) noexcept {}
+
+		/// <summary>Every DCMF tick, for each actor drawing one of the provider's textures. Main thread.</summary>
+		/// <param name="a_seconds">Real seconds since the last update for the actor; 0 on the first</param>
+		virtual void Update([[maybe_unused]] RE::Actor* a_actor, [[maybe_unused]] float a_seconds) noexcept {}
+	};
+
+	// What a setting is drawn as
+	enum class SettingType : std::uint8_t
+	{
+		// A checkbox; its value 0 or 1
+		Bool,
+
+		// A slider between min and max
+		Number,
+
+		// A whole-number slider between min and max
+		Integer,
+
+		// One of the choices by name; its value the choice's index
+		Choice,
+
+		// A button; it has no value, and pressing it calls OnAction
+		Action,
+
+		// Rows for the actor selected in DCMF's menu, a button on each; it has no value, the rows come from GetRows and a
+		// press calls OnRowAction. Its format is the buttons' text
+		List
+	};
+
+	// One row of a List setting
+	struct SettingRow
+	{
+		char label[128]{};       // "Iron Armor (Skyrim.esm 0x12E4B)"
+		std::uint64_t id = 0;    // handed back when its button is pressed
+		bool bDisabled = false;  // its button drawn greyed out, as one already done
+	};
+
+	// A setting a plugin shows in DCMF's Plugins tab: DCMF draws it, keeps its value in DCMF.ini and hands it back
+	struct SettingInfo
+	{
+		const char* key = nullptr;          // unique within the plugin, "blur"; letters, digits, '.', '_' and '-'
+		const char* group = nullptr;        // the heading it is drawn under, "Tan"; settings of a group keep the order they were registered in
+		const char* label = nullptr;        // "Blur width"
+		const char* description = nullptr;  // optional, one sentence, shown by its help marker
+		SettingType type = SettingType::Number;
+		float defaultValue = 0.f;           // Bool 0 or 1, Choice the index
+		float min = 0.f;                    // Number and Integer
+		float max = 1.f;
+		const char* format = nullptr;       // Number: as printf, "%.2f units"; "%.2f" when none
+		bool bLogarithmic = false;          // Number: the slider moves by ratio
+		const char* const* choices = nullptr;  // Choice: the names, copied
+		std::uint32_t choiceCount = 0;
+		bool bAdvanced = false;             // drawn in the plugin's Advanced section, closed until opened
+	};
+
+	// Told a plugin's setting values. Called on the thread that registers a setting, then from DCMF's menu as the user
+	// edits; work that has to run on the main thread is queued from here
+	class ISettingsListener
+	{
+	public:
+		virtual ~ISettingsListener() = default;
+
+		/// <summary>A setting's value: once as it is registered, saved or default, then on each change.</summary>
+		virtual void OnSettingChanged(const char* a_key, float a_value) noexcept = 0;
+
+		/// <summary>An Action setting's button was pressed.</summary>
+		virtual void OnAction([[maybe_unused]] const char* a_key) noexcept {}
+
+		/// <summary>A List setting's rows for an actor, at most a_max of them into a_rows. DCMF's menu, each frame it shows them.</summary>
+		/// <returns>How many rows it wrote</returns>
+		virtual std::uint32_t GetRows([[maybe_unused]] const char* a_key, [[maybe_unused]] RE::Actor* a_actor, [[maybe_unused]] SettingRow* a_rows, [[maybe_unused]] std::uint32_t a_max) noexcept { return 0; }
+
+		/// <summary>A List setting's row button was pressed, for the row's id. DCMF's menu.</summary>
+		virtual void OnRowAction([[maybe_unused]] const char* a_key, [[maybe_unused]] std::uint64_t a_id) noexcept {}
+	};
+
 	struct ResourceInfo
 	{
 		const char* key = nullptr;          // what conditions and channels name it by, "mymod.wetness"
@@ -204,7 +306,39 @@ namespace DCMF_API::Resources
 		[[nodiscard]] virtual APIResult AddActorListener(IActorListener* a_listener) noexcept = 0;
 	};
 
-	using IResourcesInterface = IResourcesInterface1;
+	class IResourcesInterface2 : public IResourcesInterface1
+	{
+	public:
+		/// <summary>
+		/// Registers a texture provider under a name texture paths give as "provider:<name>". DCMF keeps it, so it has to
+		/// live as long as the game does. Any thread.
+		/// </summary>
+		/// <returns>OK, InvalidName when the name is empty or taken</returns>
+		[[nodiscard]] virtual APIResult RegisterTextureProvider(const char* a_name, ITextureProvider* a_provider) noexcept = 0;
+
+		/// <summary>
+		/// Tells DCMF a provider's textures changed, so what uses them asks again. Any thread.
+		/// </summary>
+		/// <param name="a_actor">The actor; nullptr for every actor</param>
+		/// <returns>OK, NotFound when no provider has the name</returns>
+		[[nodiscard]] virtual APIResult InvalidateTexture(const char* a_name, RE::TESObjectREFR* a_actor) noexcept = 0;
+
+		/// <summary>
+		/// Adds a setting to the plugin's block in DCMF's Plugins tab; the listener is told its saved or default value
+		/// before this returns. DCMF copies the info and keeps the listener, which has to live as long as the game does.
+		/// </summary>
+		/// <returns>OK, InvalidKey when the key is empty, malformed or the plugin has it already</returns>
+		[[nodiscard]] virtual APIResult RegisterSetting(const SettingInfo& a_info, ISettingsListener* a_listener) noexcept = 0;
+
+		/// <summary>
+		/// Sets one of the plugin's settings, as a preset moves others; DCMF saves it and shows it, and the listener is told
+		/// it. Any thread.
+		/// </summary>
+		/// <returns>OK, NotFound</returns>
+		[[nodiscard]] virtual APIResult SetSetting(const char* a_key, float a_value) noexcept = 0;
+	};
+
+	using IResourcesInterface = IResourcesInterface2;
 
 	using _RequestPluginAPI_Resources = IResourcesInterface* (*)(InterfaceVersion a_interfaceVersion, const char* a_pluginName, REL::Version a_pluginVersion);
 

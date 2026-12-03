@@ -382,6 +382,7 @@ public:
 	RE::BSVisit::BSVisitControl ForEachSkinSet(const std::function<RE::BSVisit::BSVisitControl(Skins::Set*)>& a_func) const;
 	void SortSkinSets();
 
+
 	bool HasInvalidConditions(bool a_bCheckPresetsOnly) const;
 	bool HasInvalidFunctions() const;
 

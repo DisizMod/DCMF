@@ -22,6 +22,7 @@ struct Settings
 	static inline bool bCreatePersonalMod = true;  // the user's own empty mod made at launch when there is none
 	static inline uint32_t uDefaultEditMode = 0;   // EditMode the editor opens in at launch
 	static inline uint32_t uAngleUnit = 0;         // bone angles shown in degrees (0) or radians (1), kept in radians
+	static inline std::string sOverlayOrder;       // overlay slots by name, first drawn first, '|' between; "RaceMenu" for RaceMenu's
 
 	// Tracking: how a turn is shared down the spine, sequential gains, and how far each bone may go, degrees
 	static inline float fTrackSpine1Share = 0.15f;

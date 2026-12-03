@@ -144,6 +144,11 @@ void Settings::ReadSettings()
 		// Debug
 		ReadBoolSetting(ini, "Debug", "bEnableDebugDraws", bEnableDebugDraws);
 
+		// Overlays
+		if (const auto* order = ini.GetValue("Overlays", "sOrder")) {
+			sOverlayOrder = order;
+		}
+
 		return true;
 	};
 
@@ -174,6 +179,9 @@ void Settings::WriteSettings()
 	ini.SetLongValue("General", "uDefaultEditMode", uDefaultEditMode);
 	ini.SetLongValue("General", "uAngleUnit", uAngleUnit);
 	ini.SetDoubleValue("General", "fDefaultTransitionTime", fDefaultTransitionTime);
+
+	// Overlays
+	ini.SetValue("Overlays", "sOrder", sOverlayOrder.c_str());
 
 	// Tracking
 	ini.SetDoubleValue("Tracking", "fTrackSpine1Share", fTrackSpine1Share);

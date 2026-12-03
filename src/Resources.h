@@ -81,6 +81,67 @@ namespace Resources
 	// Main thread: an actor DCMF stopped tracking, every value held for it dropped, stored ones too, the listeners told
 	void OnUntracked(RE::FormID a_actor);
 
+	// Any thread: a texture provider kept under its name, with the plugin that registered it; refused when the name is empty or taken
+	Result RegisterTextureProvider(std::string a_name, DCMF_API::Resources::ITextureProvider* a_provider, std::string a_plugin);
+	// Every texture provider's name and the plugin that registered it
+	[[nodiscard]] std::vector<std::pair<std::string, std::string>> TextureProviders();
+
+	// A plugin that asked for one of DCMF's interfaces: its name, version and the interfaces it asked for
+	struct PluginInfo
+	{
+		std::string name;
+		REL::Version version;
+		std::vector<std::string> interfaces;
+	};
+	// Any thread: a plugin asked for an interface
+	void NotePlugin(std::string_view a_name, REL::Version a_version, std::string_view a_interface);
+	// Every plugin that asked, in the order they first did
+	[[nodiscard]] std::vector<PluginInfo> Plugins();
+
+	// A plugin's setting as DCMF keeps it, its value as saved in DCMF.ini
+	struct Setting
+	{
+		std::string plugin;
+		std::string key;
+		std::string group;
+		std::string label;
+		std::string description;
+		std::string format;
+		DCMF_API::Resources::SettingType type = DCMF_API::Resources::SettingType::Number;
+		float value = 0.f;
+		float defaultValue = 0.f;
+		float min = 0.f;
+		float max = 1.f;
+		bool bLogarithmic = false;
+		bool bAdvanced = false;
+		std::vector<std::string> choices;
+	};
+	// Any thread: a plugin's setting kept, its saved value read, and the listener told it; refused for a bad or taken key
+	Result RegisterSetting(std::string_view a_plugin, const DCMF_API::Resources::SettingInfo& a_info, DCMF_API::Resources::ISettingsListener* a_listener);
+	// Any thread: a setting's value kept, saved and told its plugin, from the plugin or the menu
+	Result SetSetting(std::string_view a_plugin, std::string_view a_key, float a_value);
+	// An Action setting pressed
+	void PressSetting(std::string_view a_plugin, std::string_view a_key);
+	// A List setting's rows for an actor, from its plugin
+	[[nodiscard]] std::vector<DCMF_API::Resources::SettingRow> SettingRows(std::string_view a_plugin, std::string_view a_key, RE::Actor* a_actor);
+	// A List setting's row pressed
+	void PressRow(std::string_view a_plugin, std::string_view a_key, std::uint64_t a_id);
+	// Every setting of a plugin back to its default
+	void ResetSettings(std::string_view a_plugin);
+	// A plugin's settings, in the order registered
+	[[nodiscard]] std::vector<Setting> PluginSettings(std::string_view a_plugin);
+	// Any thread: a provider's textures asked again, for an actor or, with none, for everyone
+	Result InvalidateTexture(std::string_view a_name, RE::TESObjectREFR* a_actor);
+	// The provider a texture path names, "provider:<name>"; empty for a file
+	[[nodiscard]] std::string_view ProviderOf(std::string_view a_path);
+	// Main thread: a provider's texture for an actor's part; nullptr, the error saying why, when there is none
+	[[nodiscard]] RE::NiPointer<RE::NiSourceTexture> ProvidedTexture(std::string_view a_name, RE::Actor* a_actor, std::string_view a_part, std::string_view a_uv, RE::BSGeometry* a_geometry, std::string& a_error);
+	// How often a provider's textures were invalidated for an actor; a texture taken at another count is stale
+	[[nodiscard]] std::uint64_t TextureGeneration(std::string_view a_name, RE::FormID a_actor);
+	// Main thread: a provider told an actor started or stopped drawing its textures, and updated for one drawing them
+	void ProviderUsing(std::string_view a_name, RE::FormID a_actor, bool a_bUsing);
+	void ProviderUpdate(std::string_view a_name, RE::Actor* a_actor, float a_seconds);
+
 	// Main thread, every frame: the thread gathering may run on
 	void SetMainThread();
 

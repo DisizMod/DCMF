@@ -3,6 +3,7 @@
 #include "ActorState.h"
 #include "BodyTypes.h"
 #include "Overlay.h"
+#include "Resources.h"
 #include "SkinSets.h"
 
 namespace Apply
@@ -180,10 +181,32 @@ namespace Apply
 			return loaded;
 		}
 
+		// A "provider:<name>" map asked of that plugin, for the part in the actor's layout
+		RE::NiPointer<RE::NiSourceTexture> Provide(SkinData& a_data, std::string_view a_provider, RE::Actor* a_actor, Scan::SkinPart a_part, Skins::Map a_map)
+		{
+			auto* base = a_actor->GetActorBase();
+			const bool bFemale = base && base->GetSex() == RE::SEX::kFemale;
+			const bool bHead = a_part == Scan::SkinPart::kHead || a_part == Scan::SkinPart::kMouth;
+			const auto uv = BodyTypes::UvOf(bHead ? Scan::SkinPart::kHead : Scan::SkinPart::kBody, bHead ? BodyTypes::HeadPathOf(a_actor) : BodyTypes::BodyPathOf(a_actor), bFemale);
+			a_data.providers.emplace_back(a_provider, Resources::TextureGeneration(a_provider, a_actor->GetFormID()));
+			std::string error;
+			auto texture = Resources::ProvidedTexture(a_provider, a_actor, Scan::SkinPartName(a_part), uv, nullptr, error);
+			if (!texture) {
+				a_data.bWaiting = true;
+				if (error != a_data.lastWait) {
+					a_data.lastWait = error;
+					logger::info("skin: {:08X} {} {}: {}; asked again each frame", a_actor->GetFormID(), Scan::SkinPartName(a_part), Skins::MapName(a_map), error);
+				}
+			}
+			return texture;
+		}
+
 		// The sets' stated maps loaded and put on every target of the part, a later set's over an earlier's; a map none
 		// states gets the original back
-		void Wear(SkinData& a_data, const std::vector<const Skins::Set*>& a_sets, RE::FormID a_actor)
+		void Wear(SkinData& a_data, const std::vector<const Skins::Set*>& a_sets, RE::Actor* a_actor)
 		{
+			a_data.providers.clear();
+			a_data.bWaiting = false;
 			std::array<std::array<RE::NiPointer<RE::NiSourceTexture>, kMaps>, static_cast<std::size_t>(Scan::SkinPart::kTotal)> loaded;
 			for (std::uint8_t p = 0; p < static_cast<std::uint8_t>(Scan::SkinPart::kTotal); ++p) {
 				for (std::size_t m = 0; m < kMaps; ++m) {
@@ -192,9 +215,13 @@ namespace Apply
 						if (!bEnabled || path.empty()) {
 							continue;
 						}
+						if (const auto provider = Resources::ProviderOf(path); !provider.empty()) {
+							loaded[p][m] = Provide(a_data, provider, a_actor, static_cast<Scan::SkinPart>(p), static_cast<Skins::Map>(m));
+							break;
+						}
 						loaded[p][m] = Load(path);
 						if (!loaded[p][m]) {
-							logger::warn("skin: {:08X} '{}': {} {} '{}' would not load; the slot is left as it is", a_actor, (*set)->GetName(), Scan::SkinPartName(static_cast<Scan::SkinPart>(p)), Skins::MapName(static_cast<Skins::Map>(m)), path);
+							logger::warn("skin: {:08X} '{}': {} {} '{}' would not load; the slot is left as it is", a_actor->GetFormID(), (*set)->GetName(), Scan::SkinPartName(static_cast<Scan::SkinPart>(p)), Skins::MapName(static_cast<Skins::Map>(m)), path);
 						}
 						break;
 					}
@@ -300,6 +327,11 @@ namespace Apply
 				a_data.applied.clear();
 			}
 
+			// A provider still making its texture, or whose texture changed: the set is worn again
+			if (a_data.bWaiting || std::ranges::any_of(a_data.providers, [&](const auto& a_provider) { return Resources::TextureGeneration(a_provider.first, actor->GetFormID()) != a_provider.second; })) {
+				a_data.applied.clear();
+			}
+
 			if (a_data.applied != pick) {
 				// Each set by its name, the first mod's that defines it, merged lowest first
 				const auto sets = Skins::ListSets();
@@ -322,9 +354,11 @@ namespace Apply
 				if (worn.empty()) {
 					return;
 				}
-				Wear(a_data, worn, actor->GetFormID());
+				Wear(a_data, worn, actor);
 				a_data.bWritten = true;
-				logger::info("skin: {:08X} wears {}", actor->GetFormID(), said);
+				if (!a_data.bWaiting) {
+					logger::info("skin: {:08X} wears {}", actor->GetFormID(), said);
+				}
 				return;
 			}
 

@@ -2,6 +2,7 @@
 #include "ActorState.h"
 #include "apply/Entries.h"
 #include "RegisteredMods.h"
+#include "Resources.h"
 
 #include <filesystem>
 
@@ -212,6 +213,7 @@ extern "C" __declspec(dllexport) DCMF_API::Query::IQueryInterface* RequestPlugin
 	}
 	logger::info("query: RequestPluginAPI_Query called by {} {}, interface version {}", a_pluginName, a_pluginVersion, static_cast<std::uint8_t>(a_interfaceVersion) + 1);
 	if (a_interfaceVersion == DCMF_API::Query::InterfaceVersion::V1) {
+		Resources::NotePlugin(a_pluginName, a_pluginVersion, "Query");
 		return QueryInterface::GetSingleton();
 	}
 	logger::warn("query: RequestPluginAPI_Query asked for an interface version this build does not have");
