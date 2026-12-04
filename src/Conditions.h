@@ -15,6 +15,8 @@ namespace Conditions
 	// What a condition asks about, legacy's groups; a plugin's under the plugin's name; and its rank in the picker
 	[[nodiscard]] std::string_view CategoryOf(std::string_view a_conditionName);
 	[[nodiscard]] int CategoryRank(std::string_view a_category);
+	// The conditions a plugin declared, by name, with their descriptions
+	[[nodiscard]] std::vector<std::pair<std::string, std::string>> PluginConditions(std::string_view a_plugin);
 	[[nodiscard]] std::unique_ptr<ICondition> DuplicateCondition(const std::unique_ptr<ICondition>& a_conditionToDuplicate);
 	[[nodiscard]] std::unique_ptr<ConditionSet> DuplicateConditionSet(ConditionSet* a_conditionSetToDuplicate);
 

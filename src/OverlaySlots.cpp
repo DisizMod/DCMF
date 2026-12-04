@@ -96,9 +96,9 @@ namespace Overlays
 		const auto object = a_value.GetObj();
 		if (const auto it = object.FindMember("part"); it != object.MemberEnd() && it->value.IsString()) {
 			const std::string_view name = it->value.GetString();
-			// The parts RaceMenu draws overlays on: the penis has no layer
+			// The parts an overlay sits on: RaceMenu's, and the penis
 			bool bFound = false;
-			for (std::uint8_t p = 0; p < static_cast<std::uint8_t>(Scan::SkinPart::kPenis); ++p) {
+			for (std::uint8_t p = 0; p <= static_cast<std::uint8_t>(Scan::SkinPart::kPenis); ++p) {
 				if (Scan::SkinPartName(static_cast<Scan::SkinPart>(p)) == name) {
 					_part = static_cast<Scan::SkinPart>(p);
 					bFound = true;

@@ -103,7 +103,7 @@ namespace Resources
 	{
 		std::string plugin;
 		std::string key;
-		std::string group;
+		std::string section;
 		std::string label;
 		std::string description;
 		std::string format;
@@ -112,10 +112,25 @@ namespace Resources
 		float defaultValue = 0.f;
 		float min = 0.f;
 		float max = 1.f;
+		float step = 0.f;
 		bool bLogarithmic = false;
-		bool bAdvanced = false;
+		bool bSameLine = false;
+		std::vector<std::pair<std::string, std::vector<float>>> visibleIf;  // shown only while each setting has one of its values; empty for always
 		std::vector<std::string> choices;
 	};
+	// A plugin's section as registered
+	struct Section
+	{
+		std::string plugin;
+		std::string path;
+		std::string label;
+		std::string description;
+		bool bClosed = false;
+	};
+	// Any thread: a plugin's section kept; refused for an empty or taken path
+	Result RegisterSection(std::string_view a_plugin, const DCMF_API::Resources::SectionInfo& a_info);
+	// A plugin's sections, in the order registered
+	[[nodiscard]] std::vector<Section> PluginSections(std::string_view a_plugin);
 	// Any thread: a plugin's setting kept, its saved value read, and the listener told it; refused for a bad or taken key
 	Result RegisterSetting(std::string_view a_plugin, const DCMF_API::Resources::SettingInfo& a_info, DCMF_API::Resources::ISettingsListener* a_listener);
 	// Any thread: a setting's value kept, saved and told its plugin, from the plugin or the menu

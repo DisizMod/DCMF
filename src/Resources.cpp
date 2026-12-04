@@ -520,6 +520,7 @@ namespace Resources
 		};
 		std::mutex g_settingLock;
 		std::vector<KeptSetting> g_settings;
+		std::vector<Section> g_sections;
 
 		// Each plugin's values in DCMF/Plugins/<name>.ini
 		constexpr auto kSection = "Settings";
@@ -594,9 +595,9 @@ namespace Resources
 			case T::Bool:
 				return a_value != 0.f ? 1.f : 0.f;
 			case T::Number:
-				return std::clamp(a_value, a_setting.min, a_setting.max);
+				return std::clamp(a_setting.step > 0.f ? a_setting.min + std::round((a_value - a_setting.min) / a_setting.step) * a_setting.step : a_value, a_setting.min, a_setting.max);
 			case T::Integer:
-				return std::clamp(std::round(a_value), a_setting.min, a_setting.max);
+				return std::clamp(std::round(a_setting.step >= 1.f ? a_setting.min + std::round((a_value - a_setting.min) / a_setting.step) * a_setting.step : a_value), a_setting.min, a_setting.max);
 			case T::Choice:
 				return std::clamp(std::round(a_value), 0.f, static_cast<float>((std::max)(a_setting.choices.size(), std::size_t{ 1 }) - 1));
 			default:
@@ -608,9 +609,34 @@ namespace Resources
 	Result RegisterSetting(std::string_view a_plugin, const DCMF_API::Resources::SettingInfo& a_info, DCMF_API::Resources::ISettingsListener* a_listener)
 	{
 		const auto text = [](const char* a_text) { return a_text ? std::string(a_text) : std::string{}; };
-		Setting setting{ .plugin = std::string(a_plugin), .key = text(a_info.key), .group = text(a_info.group), .label = text(a_info.label), .description = text(a_info.description),
+		Setting setting{ .plugin = std::string(a_plugin), .key = text(a_info.key), .section = text(a_info.section), .label = text(a_info.label), .description = text(a_info.description),
 			.format = a_info.format ? a_info.format : "%.2f", .type = a_info.type, .defaultValue = a_info.defaultValue, .min = a_info.min, .max = a_info.max,
-			.bLogarithmic = a_info.bLogarithmic, .bAdvanced = a_info.bAdvanced };
+			.step = (std::max)(a_info.step, 0.f), .bLogarithmic = a_info.bLogarithmic, .bSameLine = a_info.bSameLine };
+		// "key=1,2;other=1": each condition its key, then its values
+		const std::string_view conditions = a_info.visibleIf ? a_info.visibleIf : "";
+		for (std::string_view left = conditions; !left.empty();) {
+			const auto semicolon = left.find(';');
+			const auto condition = left.substr(0, semicolon);
+			left = semicolon == std::string_view::npos ? std::string_view{} : left.substr(semicolon + 1);
+			const auto equals = condition.find('=');
+			auto& [key, values] = setting.visibleIf.emplace_back(std::string(condition.substr(0, equals)), std::vector<float>{});
+			for (std::string_view rest = equals == std::string_view::npos ? std::string_view{} : condition.substr(equals + 1); !rest.empty();) {
+				const auto comma = rest.find(',');
+				const auto value = rest.substr(0, comma);
+				float number = 0.f;
+				if (std::from_chars(value.data(), value.data() + value.size(), number).ec != std::errc{}) {
+					values.clear();
+					break;
+				}
+				values.push_back(number);
+				rest = comma == std::string_view::npos ? std::string_view{} : rest.substr(comma + 1);
+			}
+			if (key.empty() || values.empty()) {
+				logger::warn("settings: {}'s '{}' has a malformed visibleIf '{}'; it is always shown", a_plugin, setting.key, conditions);
+				setting.visibleIf.clear();
+				break;
+			}
+		}
 		for (std::uint32_t i = 0; a_info.choices && i < a_info.choiceCount; ++i) {
 			setting.choices.push_back(text(a_info.choices[i]));
 		}
@@ -725,6 +751,33 @@ namespace Resources
 				SetSetting(a_plugin, setting.key, setting.defaultValue);
 			}
 		}
+	}
+
+	Result RegisterSection(std::string_view a_plugin, const DCMF_API::Resources::SectionInfo& a_info)
+	{
+		Section section{ .plugin = std::string(a_plugin), .path = a_info.path ? a_info.path : "", .label = a_info.label ? a_info.label : "", .description = a_info.description ? a_info.description : "",
+			.bClosed = a_info.bClosed };
+		if (section.label.empty()) {
+			section.label = section.path.substr(section.path.rfind('/') + 1);
+		}
+		std::scoped_lock lock(g_settingLock);
+		if (section.path.empty() || std::ranges::any_of(g_sections, [&](const Section& a_kept) { return a_kept.plugin == a_plugin && a_kept.path == section.path; })) {
+			return Result::InvalidKey;
+		}
+		g_sections.push_back(std::move(section));
+		return Result::OK;
+	}
+
+	std::vector<Section> PluginSections(std::string_view a_plugin)
+	{
+		std::scoped_lock lock(g_settingLock);
+		std::vector<Section> out;
+		for (const auto& section : g_sections) {
+			if (section.plugin == a_plugin) {
+				out.push_back(section);
+			}
+		}
+		return out;
 	}
 
 	std::vector<Setting> PluginSettings(std::string_view a_plugin)
@@ -902,6 +955,15 @@ namespace
 		DCMF_API::Resources::APIResult InvalidateTexture(const char* a_name, RE::TESObjectREFR* a_actor) noexcept override
 		{
 			return a_name ? Resources::InvalidateTexture(a_name, a_actor) : DCMF_API::Resources::APIResult::NotFound;
+		}
+
+		DCMF_API::Resources::APIResult RegisterSection(const DCMF_API::Resources::SectionInfo& a_info) noexcept override
+		{
+			const auto result = Resources::RegisterSection(_plugin, a_info);
+			if (result != DCMF_API::Resources::APIResult::OK) {
+				logger::warn("resources: {} could not register section '{}': no path, or one it has already", _plugin, a_info.path ? a_info.path : "");
+			}
+			return result;
 		}
 
 		DCMF_API::Resources::APIResult RegisterSetting(const DCMF_API::Resources::SettingInfo& a_info, DCMF_API::Resources::ISettingsListener* a_listener) noexcept override

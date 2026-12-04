@@ -154,6 +154,8 @@ namespace Apply
 				return RE::BIPED_OBJECT::kHands;
 			case Scan::SkinPart::kFeet:
 				return RE::BIPED_OBJECT::kFeet;
+			case Scan::SkinPart::kPenis:
+				return RE::BIPED_OBJECT::kModPelvisSecondary;
 			default:
 				return RE::BIPED_OBJECT::kBody;
 			}
@@ -239,8 +241,9 @@ namespace Apply
 			return out;
 		}
 
-		// Skinned FaceGenRGBTint pieces beside the part's skin, in any slot, with its diffuse (so its UVs) or any when a_bAnyDiffuse
-		std::vector<RE::BSGeometry*> ExtraSkins(RE::Actor* a_actor, RE::BSGeometry* a_skin, bool a_bAnyDiffuse)
+		// Skinned FaceGenRGBTint pieces beside the part's skin, in any slot, with its diffuse (so its UVs): a skin piece in an armor belongs
+		// to the part whose texture it wears; another part's own skin, a_others, stays that part's
+		std::vector<RE::BSGeometry*> ExtraSkins(RE::Actor* a_actor, RE::BSGeometry* a_skin, const std::vector<RE::BSGeometry*>& a_others)
 		{
 			std::vector<RE::BSGeometry*> found;
 			const auto diffuse = DiffusePathOf(a_skin);
@@ -257,7 +260,7 @@ namespace Apply
 				if (auto* geometry = a_object->AsGeometry()) {
 					auto* material = MaterialOf(geometry);
 					if (geometry != a_skin && !IsOverlayName(NameOf(a_object)) && material && geometry->GetGeometryRuntimeData().skinInstance &&
-						material->GetFeature() == RE::BSShaderMaterial::Feature::kFaceGenRGBTint && (a_bAnyDiffuse || DiffusePathOf(geometry) == diffuse) &&!std::ranges::contains(found, geometry)) {
+						material->GetFeature() == RE::BSShaderMaterial::Feature::kFaceGenRGBTint && DiffusePathOf(geometry) == diffuse && !std::ranges::contains(a_others, geometry) && !std::ranges::contains(found, geometry)) {
 						found.push_back(geometry);
 					}
 					return;
@@ -802,9 +805,13 @@ namespace Apply
 					continue;
 				}
 				// The pieces an armor adds get a layer each; a new piece comes with a re-read of the parts, which builds them all again
-				// A provider paints each piece for its own texture, so a provided body overlay goes on every skin piece
-				const bool bAnyDiffuse = slot->GetPart() == Scan::SkinPart::kBody && !layer.diffuseProvider.empty();
-				const auto extras = slot->GetPart() == Scan::SkinPart::kHead ? std::vector<RE::BSGeometry*>{} : ExtraSkins(actor, skin, bAnyDiffuse);
+				std::vector<RE::BSGeometry*> others;
+				for (const auto part : { Scan::SkinPart::kBody, Scan::SkinPart::kHands, Scan::SkinPart::kFeet, Scan::SkinPart::kPenis }) {
+					if (auto* own = part != slot->GetPart() ? FindSkin(actor, part) : nullptr) {
+						others.push_back(own);
+					}
+				}
+				const auto extras = slot->GetPart() == Scan::SkinPart::kHead ? std::vector<RE::BSGeometry*>{} : ExtraSkins(actor, skin, others);
 				const auto base = layer;
 				a_data.layers.push_back(std::move(layer));
 				std::erase_if(a_data.waiting, [&](const OverlayLayer& a_piece) { return a_piece.slot == pick.index; });

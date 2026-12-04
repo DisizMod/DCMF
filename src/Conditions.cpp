@@ -584,6 +584,26 @@ namespace Conditions
 		return kCategories.back();
 	}
 
+	std::vector<std::pair<std::string, std::string>> PluginConditions(std::string_view a_plugin)
+	{
+		std::vector<std::string> names;
+		{
+			std::scoped_lock lock(g_pluginCategoryLock);
+			for (const auto& [name, plugin] : g_pluginCategories) {
+				if (plugin == a_plugin) {
+					names.push_back(name);
+				}
+			}
+		}
+		std::ranges::sort(names);
+		std::vector<std::pair<std::string, std::string>> conditions;
+		for (auto& name : names) {
+			const auto condition = CreateCondition(name);
+			conditions.emplace_back(std::move(name), condition ? condition->GetDescription().c_str() : "");
+		}
+		return conditions;
+	}
+
 	int CategoryRank(std::string_view a_category)
 	{
 		// The built-in categories in their order, then each plugin's, then Other

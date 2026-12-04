@@ -157,7 +157,7 @@ namespace DCMF_API::Resources
 		/// The texture for an actor's skin part, painted for the UV layout named, asked on the main thread as what uses
 		/// it is built and after InvalidateTexture. DCMF holds its own reference to it.
 		/// </summary>
-		/// <param name="a_part">"Head", "Body", "Hands" or "Feet"</param>
+		/// <param name="a_part">"Head", "Body", "Hands", "Feet" or "Penis"</param>
 		/// <param name="a_uv">The layout, as body types name it; hands and feet are painted for the body's</param>
 		/// <param name="a_geometry">The skin shape it draws over, an overlay's; nullptr where it goes on every skin shape of the part</param>
 		/// <returns>The texture; nullptr while there is none, and DCMF asks again on later frames</returns>
@@ -205,22 +205,34 @@ namespace DCMF_API::Resources
 		bool bDisabled = false;  // its button drawn greyed out, as one already done
 	};
 
-	// A setting a plugin shows in DCMF's Plugins tab: DCMF draws it, keeps its value in DCMF.ini and hands it back
+	// A foldable section of a plugin's block in DCMF's Plugins tab; sections are drawn in the order registered, each
+	// with its settings first and its child sections after
+	struct SectionInfo
+	{
+		const char* path = nullptr;         // "Tan/Generation": '/' nests it under the section "Tan"
+		const char* label = nullptr;        // the heading; the path's last part when none
+		const char* description = nullptr;  // optional, shown by the heading's help marker
+		bool bClosed = false;               // folded until opened
+	};
+
+	// A setting a plugin shows in DCMF's Plugins tab: DCMF draws it, keeps its value in DCMF/Plugins/<plugin>.ini and hands it back
 	struct SettingInfo
 	{
 		const char* key = nullptr;          // unique within the plugin, "blur"; letters, digits, '.', '_' and '-'
-		const char* group = nullptr;        // the heading it is drawn under, "Tan"; settings of a group keep the order they were registered in
+		const char* section = nullptr;      // the section's path, "Tan/Generation"; none for the top. A path not registered is drawn open, labelled by its last part
 		const char* label = nullptr;        // "Blur width"
 		const char* description = nullptr;  // optional, one sentence, shown by its help marker
 		SettingType type = SettingType::Number;
 		float defaultValue = 0.f;           // Bool 0 or 1, Choice the index
 		float min = 0.f;                    // Number and Integer
 		float max = 1.f;
+		float step = 0.f;                   // Number and Integer: values snap to min plus a multiple of it; 0 for none
 		const char* format = nullptr;       // Number: as printf, "%.2f units"; "%.2f" when none
 		bool bLogarithmic = false;          // Number: the slider moves by ratio
 		const char* const* choices = nullptr;  // Choice: the names, copied
 		std::uint32_t choiceCount = 0;
-		bool bAdvanced = false;             // drawn in the plugin's Advanced section, closed until opened
+		bool bSameLine = false;             // drawn beside the setting before it, as a row of buttons
+		const char* visibleIf = nullptr;    // "softening=3,4;scale=1": shown only while each named setting of the plugin has one of its values; none for always
 	};
 
 	// Told a plugin's setting values. Called on the thread that registers a setting, then from DCMF's menu as the user
@@ -322,6 +334,13 @@ namespace DCMF_API::Resources
 		/// <param name="a_actor">The actor; nullptr for every actor</param>
 		/// <returns>OK, NotFound when no provider has the name</returns>
 		[[nodiscard]] virtual APIResult InvalidateTexture(const char* a_name, RE::TESObjectREFR* a_actor) noexcept = 0;
+
+		/// <summary>
+		/// Adds a section to the plugin's block in DCMF's Plugins tab, to give it a label, a description or start it folded.
+		/// DCMF copies the info. Any thread.
+		/// </summary>
+		/// <returns>OK, InvalidKey when the path is empty or the plugin has it already</returns>
+		[[nodiscard]] virtual APIResult RegisterSection(const SectionInfo& a_info) noexcept = 0;
 
 		/// <summary>
 		/// Adds a setting to the plugin's block in DCMF's Plugins tab; the listener is told its saved or default value

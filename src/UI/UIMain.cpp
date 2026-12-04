@@ -3223,12 +3223,22 @@ namespace UI
 					}
 					bool bAny = false;
 
-					// Its settings as it declared them, by group, the advanced ones in their own section
+					// Its settings as it declared them, in its sections
 					const auto settings = Resources::PluginSettings(plugin.name);
+					const auto bVisible = [&](const Resources::Setting& a_setting) {
+						return std::ranges::all_of(a_setting.visibleIf, [&](const auto& a_condition) {
+							const auto other = std::ranges::find(settings, a_condition.first, &Resources::Setting::key);
+							return other == settings.end() || std::ranges::any_of(a_condition.second, [&](float a_value) { return std::abs(other->value - a_value) < 0.001f; });
+						});
+					};
 					const auto drawSetting = [&](const Resources::Setting& a_setting) {
 						using T = DCMF_API::Resources::SettingType;
 						ImGui::PushID(a_setting.key.c_str());
-						ImGui::Separator();
+						if (a_setting.bSameLine) {
+							ImGui::SameLine();
+						} else {
+							ImGui::Separator();
+						}
 						if (a_setting.type == T::List) {
 							// The selected actor's rows, each with its button on the right
 							ImGui::TextUnformatted(a_setting.label.c_str());
@@ -3277,6 +3287,21 @@ namespace UI
 								bChanged = ImGui::SliderInt("##value", &index, bChoice ? 0 : static_cast<int>(a_setting.min), last, name, ImGuiSliderFlags_AlwaysClamp);
 								value = static_cast<float>(index);
 							}
+							// Right click: an exact value typed
+							if (a_setting.type != T::Bool && a_setting.type != T::Choice && ImGui::BeginPopupContextItem("##setValue")) {
+								static float typed = 0.f;
+								if (ImGui::IsWindowAppearing()) {
+									typed = a_setting.value;
+									ImGui::SetKeyboardFocusHere();
+								}
+								ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8.f);
+								if (ImGui::InputFloat("Set value", &typed, 0.f, 0.f, a_setting.type == T::Number ? a_setting.format.c_str() : "%.0f", ImGuiInputTextFlags_EnterReturnsTrue)) {
+									value = a_setting.type == T::Number ? typed : std::round(typed);
+									bChanged = true;
+									ImGui::CloseCurrentPopup();
+								}
+								ImGui::EndPopup();
+							}
 							if (bChanged) {
 								Resources::SetSetting(plugin.name, a_setting.key, value);
 							}
@@ -3289,33 +3314,47 @@ namespace UI
 						}
 						ImGui::PopID();
 					};
-					const auto drawGroups = [&](bool a_bAdvanced) {
-						std::string group = "\x01";
+					// The sections registered, in their order, then any path a setting names that none registered, open
+					auto sections = Resources::PluginSections(plugin.name);
+					for (const auto& setting : settings) {
+						for (std::size_t end = 0; end != std::string::npos && !setting.section.empty();) {
+							end = setting.section.find('/', end + 1);
+							const auto path = setting.section.substr(0, end);
+							if (!std::ranges::contains(sections, path, &Resources::Section::path)) {
+								sections.push_back({ .plugin = plugin.name, .path = path, .label = path.substr(path.rfind('/') + 1) });
+							}
+						}
+					}
+					const auto parentOf = [](const std::string& a_path) { const auto slash = a_path.rfind('/'); return slash == std::string::npos ? std::string{} : a_path.substr(0, slash); };
+					// A section: its settings, then its child sections, each foldable with its description by the heading
+					std::function<void(const std::string&)> drawSection = [&](const std::string& a_path) {
 						for (const auto& setting : settings) {
-							if (setting.bAdvanced != a_bAdvanced) {
+							if (setting.section == a_path && bVisible(setting)) {
+								drawSetting(setting);
+							}
+						}
+						for (const auto& section : sections) {
+							if (parentOf(section.path) != a_path) {
 								continue;
 							}
-							if (setting.group != group) {
-								group = setting.group;
-								if (!group.empty()) {
-									ImGui::Spacing();
-									ImGui::TextUnformatted(group.c_str());
-								}
+							ImGui::Separator();
+							ImGui::PushID(section.path.c_str());
+							const bool bOpen = ImGui::TreeNodeEx("section", ImGuiTreeNodeFlags_AllowOverlap | ImGuiTreeNodeFlags_SpanAvailWidth | (section.bClosed ? 0 : ImGuiTreeNodeFlags_DefaultOpen), "%s", section.label.c_str());
+							if (!section.description.empty()) {
+								ImGui::SameLine();
+								UICommon::HelpMarker(section.description.c_str());
 							}
-							drawSetting(setting);
+							if (bOpen) {
+								drawSection(section.path);
+								ImGui::TreePop();
+							}
+							ImGui::PopID();
 						}
-						ImGui::Separator();
 					};
 					if (!settings.empty()) {
 						ImGui::Spacing();
-						ImGui::TextUnformatted("Settings");
-						drawGroups(false);
-						if (std::ranges::any_of(settings, &Resources::Setting::bAdvanced)) {
-							if (ImGui::TreeNode("Advanced")) {
-								drawGroups(true);
-								ImGui::TreePop();
-							}
-						}
+						drawSection({});
+						ImGui::Separator();
 						if (ImGui::Button("Reset to defaults")) {
 							Resources::ResetSettings(plugin.name);
 						}
@@ -3331,6 +3370,18 @@ namespace UI
 						ImGui::Spacing();
 						ImGui::TextUnformatted("Resources");
 						DrawResourceTable(others);
+						bAny = true;
+					}
+					if (const auto conditions = Conditions::PluginConditions(plugin.name); !conditions.empty()) {
+						ImGui::Spacing();
+						ImGui::TextUnformatted("Conditions");
+						for (const auto& [name, description] : conditions) {
+							ImGui::BulletText("%s", name.c_str());
+							if (!description.empty()) {
+								ImGui::SameLine();
+								UICommon::HelpMarker(description.c_str());
+							}
+						}
 						bAny = true;
 					}
 					bool bProviders = false;
@@ -6534,12 +6585,12 @@ namespace UI
 				// the part: a component row, the combo in the first column
 				ImGui::Separator();
 				UICommon::TextDescriptionRightAligned("Part");
-				UICommon::AddTooltip("Where the layer sits: the head under the face node, or the skin in the body, hands or feet slot. Decides which layouts an overlay can be painted for.");
+				UICommon::AddTooltip("Where the layer sits: the head under the face node, or the skin in the body, hands, feet or penis slot. Decides which layouts an overlay can be painted for.");
 				if (bEditable) {
 					ImGui::SetNextItemWidth(UICommon::FirstColumnWidth(_firstColumnWidthPercent));
 					ImGui::PushID(a_slot);
 					if (ImGui::BeginCombo("##part", Scan::SkinPartName(part).data())) {
-						for (std::uint8_t p = 0; p < static_cast<std::uint8_t>(Scan::SkinPart::kPenis); ++p) {
+						for (std::uint8_t p = 0; p <= static_cast<std::uint8_t>(Scan::SkinPart::kPenis); ++p) {
 							const auto candidate = static_cast<Scan::SkinPart>(p);
 							const bool bIsCurrent = candidate == part;
 							if (ImGui::Selectable(Scan::SkinPartName(candidate).data(), bIsCurrent) && !bIsCurrent) {
