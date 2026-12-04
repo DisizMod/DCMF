@@ -21,6 +21,7 @@ namespace Apply
 		kSpine,          // a segment's pose, one channel per part, expanded into bone and mfg numbers; no applier of its own
 		kHead,
 		kGaze,
+		kPlugin,  // channels plugins add through the API; their values are read by the plugin, not written to the engine
 
 		kTotal
 	};
@@ -90,6 +91,8 @@ namespace Apply
 			return "head";
 		case Kind::kGaze:
 			return "gaze";
+		case Kind::kPlugin:
+			return "plugin";
 		default:
 			return "";
 		}

@@ -10,6 +10,7 @@
 #include "OverlaySlots.h"
 #include "UI/UIManager.h"
 #include "apply/HeadPart.h"
+#include "apply/PluginChannel.h"
 #include "scan/Nif.h"
 #include "scan/Scan.h"
 
@@ -410,6 +411,16 @@ namespace Channels
 							for (auto& name : Apply::ActorProperty::TngAddons(bFemale)) {
 								items.push_back({ .label = std::move(name), .group = bFemale ? "Female" : "Male" });
 							}
+						}
+						return items;
+					};
+				}
+				// A plugin's choice: its fixed names and its listener's
+				if (a_id.GetKind() == Apply::Kind::kPlugin) {
+					return [name = a_entry.name] {
+						std::vector<UI::UICommon::PickerItem> items;
+						for (auto& [choice, group] : Apply::PluginChannel::Choices(name)) {
+							items.push_back({ .label = std::move(choice), .group = std::move(group) });
 						}
 						return items;
 					};

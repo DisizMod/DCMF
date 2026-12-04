@@ -17,7 +17,9 @@
 #include "../Utils.h"
 #include "../apply/HeadPart.h"
 #include "../apply/Overlay.h"
+#include "../apply/PluginChannel.h"
 #include "../apply/RaceMenuMorphs.h"
+#include "../apply/Skin.h"
 #include "MeshThumbs.h"
 #include "../scan/Scan.h"
 #include "../ClipPlayer.h"
@@ -37,6 +39,89 @@
 
 namespace UI
 {
+	namespace
+	{
+		// A texture field's Pick: the providers, RaceMenu's overlay folders for an overlay's field, every .dds by folder
+		bool TexturePicker(const char* a_id, std::string& a_path, bool a_bOverlays)
+		{
+			constexpr std::uint64_t kProviders = 1ull << 32;
+			constexpr std::uint64_t kProviderBit = 1ull << 63;
+			constexpr std::string_view kOverlayFolder = "actors\\character\\overlays\\";
+			static std::vector<std::string> providers;
+			static std::shared_ptr<const std::vector<std::string>> textures;
+			static std::vector<std::pair<std::string, std::vector<std::uint32_t>>> folders;  // each folder's textures, by index
+
+			std::uint64_t picked = 0;
+			const bool bPicked = UICommon::AsyncPicker(a_id, [a_bOverlays] {
+				providers.clear();
+				for (const auto& [name, plugin] : Resources::TextureProviders()) {
+					providers.push_back(name);
+				}
+				// The folders, built once the list is there
+				if (const auto listed = Scan::Files::Textures(); listed && listed != textures) {
+					textures = listed;
+					folders.clear();
+					for (std::uint32_t i = 0; i < textures->size(); ++i) {
+						const auto& path = (*textures)[i];
+						const auto folder = path.substr(0, path.rfind('\\'));
+						if (folders.empty() || folders.back().first != folder) {
+							folders.emplace_back(folder, std::vector<std::uint32_t>{});
+						}
+						folders.back().second.push_back(i);
+					}
+				}
+				std::vector<UICommon::AsyncPickerGroup> groups;
+				groups.push_back({ "Texture providers", kProviders, "Providers", "No plugin registers a texture provider." });
+				if (!textures) {
+					groups.push_back({ "Listing the textures...", 0, "Files", "Open the picker again in a moment." });
+					return groups;
+				}
+				for (std::uint32_t f = 0; f < folders.size(); ++f) {
+					if (a_bOverlays && folders[f].first.starts_with(kOverlayFolder.substr(0, kOverlayFolder.size() - 1))) {
+						groups.push_back({ folders[f].first, f + 1, "RaceMenu overlays" });
+					}
+				}
+				for (std::uint32_t f = 0; f < folders.size(); ++f) {
+					groups.push_back({ folders[f].first, (2ull << 32) | f, "Files" });
+				}
+				return groups;
+			}, [](std::uint64_t a_group) {
+				std::vector<UICommon::PickerItem> items;
+				if (a_group == kProviders) {
+					for (std::uint64_t i = 0; i < providers.size(); ++i) {
+						items.push_back({ .label = std::format("provider:{}", providers[i]), .value = kProviderBit | i });
+					}
+					return items;
+				}
+				const auto f = static_cast<std::uint32_t>(a_group >> 32 == 2 ? a_group & 0xFFFFFFFF : a_group - 1);
+				if (!textures || f >= folders.size()) {
+					return items;
+				}
+				for (const auto index : folders[f].second) {
+					const auto& path = (*textures)[index];
+					items.push_back({ .label = path.substr(path.rfind('\\') + 1), .value = index });
+				}
+				return items;
+			}, 0, picked, "Filter folders...");
+			if (!bPicked) {
+				return false;
+			}
+			if (picked & kProviderBit) {
+				const auto i = picked & ~kProviderBit;
+				if (i >= providers.size()) {
+					return false;
+				}
+				a_path = std::format("provider:{}", providers[i]);
+				return true;
+			}
+			if (!textures || picked >= textures->size()) {
+				return false;
+			}
+			a_path = (*textures)[picked];
+			return true;
+		}
+	}
+
 	bool UIMain::ShouldDrawImpl() const
 	{
 		return UIManager::GetSingleton().bShowMain;
@@ -1319,6 +1404,7 @@ namespace UI
 							a_registeredMod->ForEachSkinSet([&](Skins::Set* a_set) {
 								if (DrawSkinSet(a_registeredMod, a_set, bShouldSort)) {
 									a_registeredMod->SetDirty(true);
+									Skins::MarkEdited();
 								}
 								return RE::BSVisit::BSVisitControl::kContinue;
 							});
@@ -3384,10 +3470,24 @@ namespace UI
 						}
 						bAny = true;
 					}
+					if (const auto channels = Apply::PluginChannel::OfPlugin(plugin.name); !channels.empty()) {
+						ImGui::Spacing();
+						ImGui::TextUnformatted("Channels");
+						for (const auto& channel : channels) {
+							ImGui::BulletText("plugin:%s.%s", plugin.name.c_str(), channel.key.c_str());
+							const auto description = channel.description.empty() ? channel.label : std::format("{}: {}", channel.label, channel.description);
+							ImGui::SameLine();
+							UICommon::HelpMarker(description.c_str());
+						}
+						bAny = true;
+					}
 					bool bProviders = false;
 					auto* refr = UIManager::GetSingleton().GetRefrToEvaluate();
 					const auto state = refr ? ActorState::Get(refr->GetHandle()) : nullptr;
-					const auto provided = state ? Apply::Overlay::ProvidedTextures(*state) : std::vector<Apply::Overlay::Provided>{};
+					auto provided = state ? Apply::Overlay::ProvidedTextures(*state) : std::vector<Apply::Overlay::Provided>{};
+					if (state) {
+						std::ranges::move(Apply::Skin::ProvidedTextures(*state), std::back_inserter(provided));
+					}
 					for (const auto& [name, owner] : providers) {
 						if (owner != plugin.name) {
 							continue;
@@ -6291,8 +6391,13 @@ namespace UI
 								                   map == Skins::Map::kNormal   ? "Normal map (_msn)..." :
 								                   map == Skins::Map::kSpecular ? "Specular (_s)..." :
 								                                                  "Subsurface (_sk)...";
-								ImGui::SetNextItemWidth(UICommon::FirstColumnWidth(_firstColumnWidthPercent));
+								const auto& style = ImGui::GetStyle();
+								ImGui::SetNextItemWidth(UICommon::FirstColumnWidth(_firstColumnWidthPercent) - UICommon::PickerButtonWidth() - style.ItemInnerSpacing.x);
 								if (ImGui::InputTextWithHint("##path", hint, &texture.path)) {
+									bSetDirty = true;
+								}
+								ImGui::SameLine(0.f, style.ItemInnerSpacing.x);
+								if (TexturePicker("##pickPath", texture.path, false)) {
 									bSetDirty = true;
 								}
 							} else {
@@ -6300,7 +6405,14 @@ namespace UI
 							}
 							if (!texture.path.empty()) {
 								UICommon::SecondColumn(_firstColumnWidthPercent);
-								ImGui::TextUnformatted(found(texture.path) ? std::filesystem::path(texture.path).filename().string().data() : "(Not found)");
+								// A provider's map is answered by the plugin that registered it
+								if (const auto provider = Resources::ProviderOf(texture.path); !provider.empty()) {
+									const auto providers = Resources::TextureProviders();
+									const auto it = std::ranges::find(providers, provider, &std::pair<std::string, std::string>::first);
+									ImGui::TextUnformatted(it != providers.end() ? std::format("Provided by {}", it->second).data() : "(No such provider)");
+								} else {
+									ImGui::TextUnformatted(found(texture.path) ? std::filesystem::path(texture.path).filename().string().data() : "(Not found)");
+								}
 							}
 						}
 						ImGui::PopID();
@@ -6449,12 +6561,22 @@ namespace UI
 						if (a_texture.bEnabled) {
 							const float firstColumnWidth = UICommon::FirstColumnWidth(_firstColumnWidthPercent);
 							if (a_bEditable) {
-								ImGui::SetNextItemWidth(firstColumnWidth);
+								const auto& style = ImGui::GetStyle();
+								const float fieldWidth = firstColumnWidth - UICommon::PickerButtonWidth() - style.ItemInnerSpacing.x;
+								ImGui::SetNextItemWidth(fieldWidth);
 								if (ImGui::InputTextWithHint("##diffuse", "Texture, relative to Data/Textures...", &a_texture.diffuse)) {
 									bSetDirty = true;
 								}
-								ImGui::SetNextItemWidth(firstColumnWidth);
+								ImGui::SameLine(0.f, style.ItemInnerSpacing.x);
+								if (TexturePicker("##pickDiffuse", a_texture.diffuse, true)) {
+									bSetDirty = true;
+								}
+								ImGui::SetNextItemWidth(fieldWidth);
 								if (ImGui::InputTextWithHint("##normal", "Normal map, optional...", &a_texture.normal)) {
+									bSetDirty = true;
+								}
+								ImGui::SameLine(0.f, style.ItemInnerSpacing.x);
+								if (TexturePicker("##pickNormal", a_texture.normal, true)) {
 									bSetDirty = true;
 								}
 							} else {

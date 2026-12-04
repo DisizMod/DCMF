@@ -67,6 +67,9 @@ namespace Apply
 		void AddOverlaySlot(std::string_view a_name);
 		void RetireOverlaySlot(std::string_view a_name);
 
+		// A channel a plugin registers; invalid when its name is taken
+		ChannelId AddPluginChannel(Entry a_entry);
+
 		// Bumped by every add and retire, for a list that caches the tables
 		[[nodiscard]] std::uint32_t Generation() const;
 

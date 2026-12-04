@@ -150,7 +150,7 @@ namespace Resources
 	// The provider a texture path names, "provider:<name>"; empty for a file
 	[[nodiscard]] std::string_view ProviderOf(std::string_view a_path);
 	// Main thread: a provider's texture for an actor's part; nullptr, the error saying why, when there is none
-	[[nodiscard]] RE::NiPointer<RE::NiSourceTexture> ProvidedTexture(std::string_view a_name, RE::Actor* a_actor, std::string_view a_part, std::string_view a_uv, RE::BSGeometry* a_geometry, std::string& a_error);
+	[[nodiscard]] RE::NiPointer<RE::NiSourceTexture> ProvidedTexture(std::string_view a_name, RE::Actor* a_actor, std::string_view a_part, std::string_view a_uv, RE::BSGeometry* a_geometry, RE::NiSourceTexture* a_under, std::uint64_t a_underVersion, std::string& a_error);
 	// How often a provider's textures were invalidated for an actor; a texture taken at another count is stale
 	[[nodiscard]] std::uint64_t TextureGeneration(std::string_view a_name, RE::FormID a_actor);
 	// Main thread: a provider told an actor started or stopped drawing its textures, and updated for one drawing them

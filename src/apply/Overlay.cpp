@@ -381,14 +381,14 @@ namespace Apply
 			RE::NiPointer<RE::NiSourceTexture> providedDiffuse, providedNormal;
 			if (!diffuseProvider.empty()) {
 				a_layer.diffuseGeneration = Resources::TextureGeneration(diffuseProvider, a_actor->GetFormID());
-				providedDiffuse = Resources::ProvidedTexture(diffuseProvider, a_actor, part, uv, skin, a_error);
+				providedDiffuse = Resources::ProvidedTexture(diffuseProvider, a_actor, part, uv, skin, nullptr, 0, a_error);
 				if (!providedDiffuse) {
 					return false;
 				}
 			}
 			if (!normalProvider.empty()) {
 				a_layer.normalGeneration = Resources::TextureGeneration(normalProvider, a_actor->GetFormID());
-				providedNormal = Resources::ProvidedTexture(normalProvider, a_actor, part, uv, skin, a_error);
+				providedNormal = Resources::ProvidedTexture(normalProvider, a_actor, part, uv, skin, nullptr, 0, a_error);
 				if (!providedNormal) {
 					return false;
 				}
@@ -552,7 +552,7 @@ namespace Apply
 				}
 				a_generation = generation;
 				std::string error;
-				auto texture = Resources::ProvidedTexture(a_provider, a_actor, Scan::SkinPartName(a_part), UvFor(a_actor, a_part), a_layer.skin.get(), error);
+				auto texture = Resources::ProvidedTexture(a_provider, a_actor, Scan::SkinPartName(a_part), UvFor(a_actor, a_part), a_layer.skin.get(), nullptr, 0, error);
 				if (!texture) {
 					logger::info("overlay: {:08X} '{}': {}; built again once it has one", a_actor->GetFormID(), a_layer.item, error);
 					return false;
@@ -888,13 +888,14 @@ namespace Apply
 				order.push_back(std::move(name));
 			}
 		}
-		if (!std::ranges::contains(order, kRaceMenu)) {
-			order.insert(order.begin(), std::string(kRaceMenu));
-		}
 		for (auto& name : live) {
 			if (!std::ranges::contains(order, name)) {
 				order.push_back(std::move(name));
 			}
+		}
+		// RaceMenu's overlays draw over every slot unless placed
+		if (!std::ranges::contains(order, kRaceMenu)) {
+			order.emplace_back(kRaceMenu);
 		}
 		return order;
 	}

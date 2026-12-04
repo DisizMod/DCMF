@@ -314,6 +314,47 @@ namespace Apply
 			++g_morphGenerations[a_actor];
 		}
 
+		// A shape of a mesh file, read as loaded: its positions and the object its TRI stamp is looked for from
+		bool ReadModelShape(const std::string& a_path, std::string_view a_shape, std::vector<RE::NiPoint3>& a_out, RE::NiPointer<RE::NiNode>& a_root, RE::BSGeometry*& a_geometry)
+		{
+			// Relative to Meshes, with the engine's separators
+			auto path = a_path;
+			std::ranges::replace(path, '/', '\\');
+			if (RE::BSModelDB::Demand(path.c_str(), a_root, RE::BSModelDB::DBTraits::ArgsType{}) != RE::BSResource::ErrorCode::kNone || !a_root) {
+				return false;
+			}
+			RE::BSVisit::TraverseScenegraphGeometries(a_root.get(), [&](RE::BSGeometry* a_candidate) {
+				if (!a_candidate->name.c_str() || !SameName(a_candidate->name.c_str(), a_shape)) {
+					return RE::BSVisit::BSVisitControl::kContinue;
+				}
+				auto& runtime = a_candidate->GetGeometryRuntimeData();
+				const std::uint8_t* bytes = nullptr;
+				std::uint32_t count = 0;
+				RE::BSGraphics::VertexDesc desc{};
+				if (auto* partition = runtime.skinInstance ? runtime.skinInstance->skinPartition.get() : nullptr; partition && partition->numPartitions > 0 && partition->partitions[0].buffData) {
+					bytes = partition->partitions[0].buffData->rawVertexData;
+					desc = partition->partitions[0].buffData->vertexDesc;
+					count = partition->vertexCount;
+				} else if (auto* tri = a_candidate->AsTriShape(); tri && runtime.rendererData) {
+					bytes = runtime.rendererData->rawVertexData;
+					desc = runtime.rendererData->vertexDesc;
+					count = tri->GetTrishapeRuntimeData().vertexCount;
+				}
+				if (!bytes) {
+					return RE::BSVisit::BSVisitControl::kContinue;
+				}
+				const auto stride = desc.GetSize();
+				const bool bHalves = PositionsAreHalves(desc);
+				a_out.resize(count);
+				for (std::uint32_t v = 0; v < count; ++v) {
+					ReadPosition(bytes + static_cast<std::size_t>(v) * stride, bHalves, a_out[v].x, a_out[v].y, a_out[v].z);
+				}
+				a_geometry = a_candidate;
+				return RE::BSVisit::BSVisitControl::kStop;
+			});
+			return a_geometry != nullptr;
+		}
+
 		// A vertex's frame turned by a rotation, read from the base and morphs and written over them: the normal's bytes
 		// xyz with the bitangent's y as its w, the tangent's xyz with the bitangent's z, the bitangent's x after the position.
 		// A byte maps 0-255 onto -1..1
@@ -1248,6 +1289,95 @@ namespace Apply
 			it = shown.offsets.empty() ? g_shown.erase(it) : std::next(it);
 		}
 	}
+
+	// A mesh file's shape as the actor's morphs would put it: both weights blended at the actor's, then its TRI's morphs at the
+	// weights last applied the actor, as WriteShape sums them
+	bool ModelPositions(RE::Actor* a_actor, std::string_view a_model, std::string_view a_shape, float* a_out, std::uint32_t a_count)
+	{
+		auto path = Scan::Files::Normalize(a_model);
+		if (!path.starts_with("meshes/")) {
+			path = "meshes/" + path;
+		}
+		// The two weights' paths, "_0" and "_1" before the extension; a mesh without them has one
+		std::string light = path, heavy = path;
+		if (const auto dot = path.rfind('.'); dot != std::string::npos && dot >= 2 && path[dot - 2] == '_' && (path[dot - 1] == '0' || path[dot - 1] == '1')) {
+			light[dot - 1] = '0';
+			heavy[dot - 1] = '1';
+		}
+		std::vector<RE::NiPoint3> lightPositions, heavyPositions;
+		RE::NiPointer<RE::NiNode> lightRoot, heavyRoot;
+		RE::BSGeometry* lightShape = nullptr;
+		RE::BSGeometry* heavyShape = nullptr;
+		const bool bLight = ReadModelShape(light.substr(7), a_shape, lightPositions, lightRoot, lightShape);
+		const bool bHeavy = light == heavy ? false : ReadModelShape(heavy.substr(7), a_shape, heavyPositions, heavyRoot, heavyShape);
+		// A mesh with one weight is drawn at that one, as the engine does
+		if (!bLight && !bHeavy) {
+			return false;
+		}
+		auto* base = a_actor->GetActorBase();
+		const float weight = base ? std::clamp(base->weight / 100.f, 0.f, 1.f) : 1.f;
+		const auto& first = bLight ? lightPositions : heavyPositions;
+		if (first.size() != a_count || (bLight && bHeavy && heavyPositions.size() != a_count)) {
+			return false;
+		}
+		std::vector<RE::NiPoint3> positions(a_count);
+		for (std::uint32_t v = 0; v < a_count; ++v) {
+			positions[v] = bLight && bHeavy ? lightPositions[v] * (1.f - weight) + heavyPositions[v] * weight : first[v];
+		}
+
+		// The shape's morphs, as the bind finds a worn shape's: its own stamp's TRI first, then every TRI stamped anywhere in its
+		// mesh, since BodySlide stamps one object and its file names every shape; at the weights the actor's body has
+		auto* found = bHeavy ? heavyShape : lightShape;
+		std::vector<std::string> candidates;
+		if (auto own = BodyTriPathOf(found); !own.empty()) {
+			candidates.push_back(std::move(own));
+		}
+		RE::BSVisit::TraverseScenegraphObjects((bHeavy ? heavyRoot : lightRoot).get(), [&](RE::NiAVObject* a_object) {
+			if (const auto* stamp = a_object->GetExtraData<RE::NiStringExtraData>("BODYTRI"); stamp && stamp->value && *stamp->value) {
+				if (auto path = BodyTriPathOf(a_object); std::ranges::find(candidates, path) == candidates.end()) {
+					candidates.push_back(std::move(path));
+				}
+			}
+			return RE::BSVisit::BSVisitControl::kContinue;
+		});
+		const Scan::Tri::BodyTriShapeDeltas* triShape = nullptr;
+		std::shared_ptr<const std::vector<Scan::Tri::BodyTriShapeDeltas>> loaded;
+		for (const auto& candidate : candidates) {
+			loaded = LoadTri(candidate);
+			if (const auto it = std::ranges::find_if(*loaded, [&](const Scan::Tri::BodyTriShapeDeltas& a_tri) { return SameName(a_tri.name, a_shape); }); it != loaded->end()) {
+				triShape = &*it;
+				break;
+			}
+		}
+		const auto state = triShape ? ActorState::Get(a_actor->GetHandle()) : nullptr;
+		const auto weights = state ? state->bodyMorph.With([](const BodyMorphData& a_data) { return a_data.applied; }) : std::vector<NumberSample>{};
+		if (!weights.empty()) {
+			const auto* shape = triShape;
+			{
+				auto& entries = Entries::GetSingleton();
+				for (const auto& morph : shape->morphs) {
+					const auto id = entries.Find(Kind::kBodyMorph, morph.name);
+					const auto it = id.IsValid() ? std::ranges::find(weights, id.GetIndex(), &NumberSample::index) : weights.end();
+					if (it == weights.end() || it->value == 0.f) {
+						continue;
+					}
+					for (const auto& delta : morph.deltas) {
+						if (delta.index < a_count) {
+							positions[delta.index].x += delta.x * it->value;
+							positions[delta.index].y += delta.y * it->value;
+							positions[delta.index].z += delta.z * it->value;
+						}
+					}
+				}
+			}
+		}
+		for (std::uint32_t v = 0; v < a_count; ++v) {
+			a_out[v * 3] = positions[v].x;
+			a_out[v * 3 + 1] = positions[v].y;
+			a_out[v * 3 + 2] = positions[v].z;
+		}
+		return true;
+	}
 }
 
 namespace
@@ -1382,6 +1512,14 @@ namespace
 			const auto it = Apply::g_morphGenerations.find(a_actor->GetFormID());
 			return it != Apply::g_morphGenerations.end() ? it->second : 0;
 		}
+
+		bool CopyModelPositions(RE::Actor* a_actor, const char* a_model, const char* a_shape, float* a_outXyz, std::uint32_t a_count) noexcept override
+		{
+			if (!a_actor || !a_model || !a_shape || (a_count > 0 && !a_outXyz)) {
+				return false;
+			}
+			return Apply::ModelPositions(a_actor, a_model, a_shape, a_outXyz, a_count);
+		}
 	};
 }
 
@@ -1392,7 +1530,7 @@ extern "C" __declspec(dllexport) DCMF_API::VertexOffset::IVertexOffsetInterface*
 		return nullptr;
 	}
 	logger::info("vertexoffset: RequestPluginAPI_VertexOffset called by {} {}, interface version {}", a_pluginName, a_pluginVersion, static_cast<std::uint8_t>(a_interfaceVersion) + 1);
-	if (a_interfaceVersion == DCMF_API::VertexOffset::InterfaceVersion::V1) {
+	if (a_interfaceVersion <= DCMF_API::VertexOffset::InterfaceVersion::Latest) {
 		Resources::NotePlugin(a_pluginName, a_pluginVersion, "Vertex offset");
 		return VertexOffsetInterface::GetSingleton();
 	}

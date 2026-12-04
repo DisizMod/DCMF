@@ -2574,30 +2574,34 @@ namespace Conditions
 		};
 	}
 
-	void SetDrivenActorPicker(FormConditionComponent* a_component)
+	void SetDrivenActorPicker(FormConditionComponent* a_component, bool a_bBase)
 	{
-		// The plugins' groups as any form picker has them, the actors DCMF drives now on top
-		a_component->form.pickOverride = [](RE::FormID a_current, std::uint64_t& a_picked) {
-			static const std::vector<RE::FormType> types{ RE::FormType::ActorCharacter };
+		// The plugins' groups as any form picker has them, the actors DCMF drives now, or their bases, on top
+		a_component->form.pickOverride = [a_bBase](RE::FormID a_current, std::uint64_t& a_picked) {
+			static const std::vector<RE::FormType> actorTypes{ RE::FormType::ActorCharacter };
+			static const std::vector<RE::FormType> baseTypes{ RE::FormType::NPC };
+			const auto* types = a_bBase ? &baseTypes : &actorTypes;
 			constexpr std::uint64_t kDriven = UINT64_MAX;
-			return UI::UICommon::AsyncPicker("DrivenActor", [] {
-				auto groups = Components::FormPickerGroups(types, nullptr);
+			return UI::UICommon::AsyncPicker(a_bBase ? "DrivenActorBase" : "DrivenActor", [types] {
+				auto groups = Components::FormPickerGroups(*types, nullptr);
 				groups.insert(groups.begin(), UI::UICommon::AsyncPickerGroup{ "Driven by DCMF", kDriven, {} });
 				return groups;
-			}, [](std::uint64_t a_group) {
+			}, [types, a_bBase](std::uint64_t a_group) {
 				if (a_group != kDriven) {
-					return Components::FormPickerGroupItems(types, nullptr, a_group);
+					return Components::FormPickerGroupItems(*types, nullptr, a_group);
 				}
 				std::vector<UI::UICommon::PickerItem> items;
 				ActorState::ForEach([&](ActorState::State& a_state) {
 					const auto refr = a_state.handle.get();
-					if (!refr || !refr->As<RE::Actor>()) {
+					auto* actor = refr ? refr->As<RE::Actor>() : nullptr;
+					RE::TESForm* form = a_bBase && actor ? static_cast<RE::TESForm*>(Utils::GetActorBase(actor)) : actor;
+					if (!form || std::ranges::contains(items, static_cast<std::uint64_t>(form->GetFormID()), &UI::UICommon::PickerItem::value)) {
 						return;
 					}
-					const auto* file = refr->GetFile(0);
-					const auto formID = refr->GetFormID();
+					const auto* file = form->GetFile(0);
+					const auto formID = form->GetFormID();
 					const auto localID = !file || (formID >> 24) == 0xFF ? formID : file->IsLight() ? (formID & 0xFFF) : (formID & 0xFFFFFF);
-					items.push_back({ std::format("{} ({:X})", refr->GetName(), localID), {}, formID });
+					items.push_back({ std::format("{} ({:X})", form->GetName(), localID), {}, formID });
 				});
 				std::ranges::sort(items, {}, &UI::UICommon::PickerItem::label);
 				return items;

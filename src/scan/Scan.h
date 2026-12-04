@@ -345,6 +345,10 @@ namespace Scan
 		// Loose files only: listing the archives is not possible here
 		[[nodiscard]] std::vector<std::filesystem::path> List(std::string_view a_dataRelativeFolder, std::string_view a_extension, bool a_bRecursive);
 
+		// Every .dds under Data/Textures, loose and in the archives in Data, relative to Textures with backslashes, lowercased
+		// and sorted; listed on a thread the first time it is asked, nullptr until then
+		[[nodiscard]] std::shared_ptr<const std::vector<std::string>> Textures();
+
 		// The loose files in Data/SKSE/Plugins/DCMF ending in a suffix, whatever the case: DCMF's own first, the rest by name
 		[[nodiscard]] std::vector<std::filesystem::path> DcmfFiles(std::string_view a_suffix);
 	}

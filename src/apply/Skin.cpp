@@ -108,8 +108,10 @@ namespace Apply
 					return;
 				}
 				if (auto* geometry = a_object->AsGeometry()) {
+					// The slot's skin: shapes whose shader takes the actor's skin tone; 3BA's genitals, with their own texture, do not
 					auto* material = MaterialOf(geometry);
-					if (!material || IsOverlayName(a_object) || !geometry->GetGeometryRuntimeData().skinInstance || material->GetFeature() != RE::BSShaderMaterial::Feature::kFaceGenRGBTint) {
+					auto* shader = netimmerse_cast<RE::BSLightingShaderProperty*>(geometry->GetGeometryRuntimeData().shaderProperty.get());
+					if (!material || !shader || IsOverlayName(a_object) || !shader->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kFaceGenRGBTint)) {
 						return;
 					}
 					SkinTarget target;
@@ -182,7 +184,7 @@ namespace Apply
 		}
 
 		// A "provider:<name>" map asked of that plugin, for the part in the actor's layout
-		RE::NiPointer<RE::NiSourceTexture> Provide(SkinData& a_data, std::string_view a_provider, RE::Actor* a_actor, Scan::SkinPart a_part, Skins::Map a_map)
+		RE::NiPointer<RE::NiSourceTexture> Provide(SkinData& a_data, std::string_view a_provider, RE::Actor* a_actor, Scan::SkinPart a_part, Skins::Map a_map, RE::NiSourceTexture* a_under, std::uint64_t a_underVersion)
 		{
 			auto* base = a_actor->GetActorBase();
 			const bool bFemale = base && base->GetSex() == RE::SEX::kFemale;
@@ -190,7 +192,10 @@ namespace Apply
 			const auto uv = BodyTypes::UvOf(bHead ? Scan::SkinPart::kHead : Scan::SkinPart::kBody, bHead ? BodyTypes::HeadPathOf(a_actor) : BodyTypes::BodyPathOf(a_actor), bFemale);
 			a_data.providers.emplace_back(a_provider, Resources::TextureGeneration(a_provider, a_actor->GetFormID()));
 			std::string error;
-			auto texture = Resources::ProvidedTexture(a_provider, a_actor, Scan::SkinPartName(a_part), uv, nullptr, error);
+			auto texture = Resources::ProvidedTexture(a_provider, a_actor, Scan::SkinPartName(a_part), uv, nullptr, a_under, a_underVersion, error);
+			if (texture) {
+				a_data.given.push_back({ std::string(a_provider), std::format("{} {}", Scan::SkinPartName(a_part), Skins::MapName(a_map)), a_part, std::string(uv), texture });
+			}
 			if (!texture) {
 				a_data.bWaiting = true;
 				if (error != a_data.lastWait) {
@@ -201,29 +206,54 @@ namespace Apply
 			return texture;
 		}
 
+		// The part's map from the first a_count sets, the highest stating one, a provider handed what the sets below it give; the part's own where none states one
+		RE::NiPointer<RE::NiSourceTexture> Resolve(SkinData& a_data, const std::vector<const Skins::Set*>& a_sets, std::size_t a_count, RE::Actor* a_actor, Scan::SkinPart a_part, std::size_t a_map, std::uint64_t& a_outVersion)
+		{
+			a_outVersion = 0;
+			for (std::size_t i = a_count; i-- > 0;) {
+				const auto& [bEnabled, path] = a_sets[i]->GetTextures(a_part).maps[a_map];
+				if (!bEnabled || path.empty()) {
+					continue;
+				}
+				if (const auto provider = Resources::ProviderOf(path); !provider.empty()) {
+					// The version below folded with this provider's count, so a change anywhere down the stack moves it
+					std::uint64_t underVersion = 0;
+					const auto under = Resolve(a_data, a_sets, i, a_actor, a_part, a_map, underVersion);
+					a_outVersion = underVersion * 1000003 + Resources::TextureGeneration(provider, a_actor->GetFormID()) + 1;
+					return Provide(a_data, provider, a_actor, a_part, static_cast<Skins::Map>(a_map), under.get(), underVersion);
+				}
+				auto loaded = Load(path);
+				if (!loaded) {
+					logger::warn("skin: {:08X} '{}': {} {} '{}' would not load; the slot is left as it is", a_actor->GetFormID(), a_sets[i]->GetName(), Scan::SkinPartName(a_part), Skins::MapName(static_cast<Skins::Map>(a_map)), path);
+				}
+				return loaded;
+			}
+			const auto own = std::ranges::find_if(a_data.targets, [&](const auto& a_target) { return a_target.part == a_part && a_target.own[a_map]; });
+			return own != a_data.targets.end() ? own->own[a_map] : nullptr;
+		}
+
 		// The sets' stated maps loaded and put on every target of the part, a later set's over an earlier's; a map none
 		// states gets the original back
 		void Wear(SkinData& a_data, const std::vector<const Skins::Set*>& a_sets, RE::Actor* a_actor)
 		{
 			a_data.providers.clear();
+			a_data.given.clear();
 			a_data.bWaiting = false;
 			std::array<std::array<RE::NiPointer<RE::NiSourceTexture>, kMaps>, static_cast<std::size_t>(Scan::SkinPart::kTotal)> loaded;
 			for (std::uint8_t p = 0; p < static_cast<std::uint8_t>(Scan::SkinPart::kTotal); ++p) {
+				// A part the actor has no shape of is not asked for
+				if (std::ranges::none_of(a_data.targets, [&](const auto& a_target) { return static_cast<std::uint8_t>(a_target.part) == p; })) {
+					continue;
+				}
 				for (std::size_t m = 0; m < kMaps; ++m) {
-					for (auto set = a_sets.rbegin(); set != a_sets.rend(); ++set) {
-						const auto& [bEnabled, path] = (*set)->GetTextures(static_cast<Scan::SkinPart>(p)).maps[m];
-						if (!bEnabled || path.empty()) {
-							continue;
-						}
-						if (const auto provider = Resources::ProviderOf(path); !provider.empty()) {
-							loaded[p][m] = Provide(a_data, provider, a_actor, static_cast<Scan::SkinPart>(p), static_cast<Skins::Map>(m));
-							break;
-						}
-						loaded[p][m] = Load(path);
-						if (!loaded[p][m]) {
-							logger::warn("skin: {:08X} '{}': {} {} '{}' would not load; the slot is left as it is", a_actor->GetFormID(), (*set)->GetName(), Scan::SkinPartName(static_cast<Scan::SkinPart>(p)), Skins::MapName(static_cast<Skins::Map>(m)), path);
-						}
-						break;
+					// The part's own is only the slot's original; a map no set states is left to it
+					const bool bStated = std::ranges::any_of(a_sets, [&](const Skins::Set* a_set) {
+						const auto& [bEnabled, path] = a_set->GetTextures(static_cast<Scan::SkinPart>(p)).maps[m];
+						return bEnabled && !path.empty();
+					});
+					if (bStated) {
+						std::uint64_t version = 0;
+						loaded[p][m] = Resolve(a_data, a_sets, a_sets.size(), a_actor, static_cast<Scan::SkinPart>(p), m, version);
 					}
 				}
 			}
@@ -294,6 +324,52 @@ namespace Apply
 		}
 	}
 
+	namespace
+	{
+		// The providers the worn set draws from told who started or stopped wearing them, and updated for an actor wearing them
+		void TellProviders(SkinData& a_data, RE::Actor* a_actor)
+		{
+			std::vector<std::string> using_;
+			if (a_actor) {
+				for (const auto& [provider, generation] : a_data.providers) {
+					if (!std::ranges::contains(using_, provider)) {
+						using_.push_back(provider);
+					}
+				}
+			}
+			const auto id = a_actor ? a_actor->GetFormID() : a_data.toldActor;
+			for (const auto& provider : a_data.told) {
+				if (!std::ranges::contains(using_, provider) || id != a_data.toldActor) {
+					Resources::ProviderUsing(provider, a_data.toldActor, false);
+				}
+			}
+			const auto now = std::chrono::steady_clock::now();
+			for (const auto& provider : using_) {
+				const bool bNew = !std::ranges::contains(a_data.told, provider) || id != a_data.toldActor;
+				if (bNew) {
+					Resources::ProviderUsing(provider, id, true);
+				}
+				Resources::ProviderUpdate(provider, a_actor, bNew ? 0.f : std::chrono::duration<float>(now - a_data.lastUpdate).count());
+			}
+			a_data.told = std::move(using_);
+			a_data.toldActor = id;
+			a_data.lastUpdate = now;
+		}
+	}
+
+	std::vector<Overlay::Provided> Skin::ProvidedTextures(ActorState::State& a_state)
+	{
+		std::vector<Overlay::Provided> out;
+		a_state.skin.With([&](SkinData& a_data) {
+			for (const auto& given : a_data.given) {
+				if (!std::ranges::any_of(out, [&](const Overlay::Provided& a_seen) { return a_seen.texture == given.texture; })) {
+					out.push_back({ given.provider, std::format("{} (skin set)", given.label), given.texture, given.part, given.uv });
+				}
+			}
+		});
+		return out;
+	}
+
 	void Skin::Apply(Pass, ActorState::State& a_state)
 	{
 		const auto refr = a_state.handle.get();
@@ -312,9 +388,17 @@ namespace Apply
 				if (a_data.bWritten) {
 					Restore(a_data, root);
 				}
+				TellProviders(a_data, nullptr);
 				a_data = {};
 				return;
 			}
+			// Told at the end of the frame, whatever it did
+			struct Tell
+			{
+				SkinData& data;
+				RE::Actor* actor;
+				~Tell() { TellProviders(data, actor); }
+			} tell{ a_data, actor };
 
 			// A rebuilt 3D: what was worn is put back on the shapes that remain, and the new ones are found
 			const bool bRebind = a_data.boundGeneration != parts->generation;
@@ -324,6 +408,12 @@ namespace Apply
 				}
 				Bind(a_data, actor);
 				a_data.boundGeneration = parts->generation;
+				a_data.applied.clear();
+			}
+
+			// A set edited since: worn again
+			if (const auto edits = Skins::Edits(); edits != a_data.edits) {
+				a_data.edits = edits;
 				a_data.applied.clear();
 			}
 
@@ -352,6 +442,8 @@ namespace Apply
 				}
 				a_data.applied = pick;
 				if (worn.empty()) {
+					a_data.providers.clear();
+					a_data.given.clear();
 					return;
 				}
 				Wear(a_data, worn, actor);

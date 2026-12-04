@@ -5,6 +5,21 @@
 
 namespace Skins
 {
+	namespace
+	{
+		std::atomic<std::uint32_t> g_edits{ 0 };
+	}
+
+	void MarkEdited()
+	{
+		++g_edits;
+	}
+
+	std::uint32_t Edits()
+	{
+		return g_edits.load();
+	}
+
 	std::string_view MapName(Map a_map)
 	{
 		switch (a_map) {
@@ -60,6 +75,7 @@ namespace Skins
 
 	void Set::Parse(const rapidjson::Value& a_value)
 	{
+		MarkEdited();
 		if (!a_value.IsObject()) {
 			return;
 		}

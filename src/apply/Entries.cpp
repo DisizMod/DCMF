@@ -433,6 +433,14 @@ namespace Apply
 		}
 	}
 
+	ChannelId Entries::AddPluginChannel(Entry a_entry)
+	{
+		if (Find(Kind::kPlugin, a_entry.name).IsValid()) {
+			return {};
+		}
+		return Add(Kind::kPlugin, std::move(a_entry));
+	}
+
 	std::uint32_t Entries::Generation() const
 	{
 		std::shared_lock lock(_lock);

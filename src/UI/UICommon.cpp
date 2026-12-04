@@ -359,7 +359,11 @@ namespace UI::UICommon
 						continue;
 					}
 					ImGui::PushID(static_cast<int>(group.key));
-					if (ImGui::TreeNode(group.label.data())) {
+					// A label wider than the list cut short, read whole on hover
+					const bool bGroupOpen = ImGui::TreeNodeEx("##group", ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_AllowOverlap);
+					ImGui::SameLine();
+					TextUnformattedEllipsis(group.label.data(), nullptr, ImGui::GetContentRegionAvail().x);
+					if (bGroupOpen) {
 						std::optional<std::vector<PickerItem>> items;
 						bool bAsk = false;
 						{
@@ -398,17 +402,23 @@ namespace UI::UICommon
 								if (!item.greyed.empty()) {
 									ImGui::PushStyleColor(ImGuiCol_Text, GREYED_COLOR);
 								}
-								if (ImGui::Selectable(item.label.data(), item.value == a_current)) {
+								// The line cut short to the list's width, drawn over the row
+								const auto at = ImGui::GetCursorPos();
+								if (ImGui::Selectable("##item", item.value == a_current)) {
 									a_outValue = item.value;
 									bPicked = true;
 									ImGui::CloseCurrentPopup();
 								}
+								const bool bHovered = ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort);
+								const auto after = ImGui::GetCursorPos();
+								ImGui::SetCursorPos(at);
+								const bool bWide = TextUnformattedEllipsisNoTooltip(item.label.data(), nullptr, ImGui::GetContentRegionAvail().x);
+								ImGui::SetCursorPos(after);
 								if (!item.greyed.empty()) {
 									ImGui::PopStyleColor();
 								}
 								// A line wider than the list is read whole on hover, with why it is greyed
-								const bool bWide = ImGui::CalcTextSize(item.label.data()).x > ImGui::GetContentRegionAvail().x;
-								if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort) && (bWide || !item.greyed.empty())) {
+								if (bHovered && (bWide || !item.greyed.empty())) {
 									ImGui::BeginTooltip();
 									ImGui::PushTextWrapPos(ImGui::GetFontSize() * 35.f);
 									if (bWide) {

@@ -7,7 +7,10 @@ namespace DCMF_API::VertexOffset
 	{
 		V1,
 
-		Latest = V1
+		// Adds a mesh file's shape as the actor's morphs would put it
+		V2,
+
+		Latest = V2
 	};
 
 	// Per-vertex offsets added to a body shape's positions at upload, DCMF staying the only writer of its vertex buffer:
@@ -48,7 +51,20 @@ namespace DCMF_API::VertexOffset
 		virtual bool SetRotations(RE::Actor* a_actor, RE::BSGeometry* a_shape, const char* a_owner, const std::uint32_t* a_vertices, const float* a_xyzw, std::uint32_t a_count) noexcept = 0;
 	};
 
-	using IVertexOffsetInterface = IVertexOffsetInterface1;
+	class IVertexOffsetInterface2 : public IVertexOffsetInterface1
+	{
+	public:
+		/// <summary>A shape of a mesh file as DCMF's morphs would put it on the actor, as CopyPositions gives a worn one: the mesh's
+		/// _0 and _1 blended at the actor's weight, then the shape's BodySlide morphs from its TRI at the values DCMF applies the
+		/// actor now; x, y and z per vertex, in the shape's skin space. Main thread.</summary>
+		/// <param name="a_model">The mesh path as an armor addon names it, either weight's</param>
+		/// <param name="a_shape">The shape's name in the mesh</param>
+		/// <param name="a_count">How many vertices a_outXyz holds: the shape's count</param>
+		/// <returns>False when the mesh or the shape is not there, or a_count is not the shape's</returns>
+		virtual bool CopyModelPositions(RE::Actor* a_actor, const char* a_model, const char* a_shape, float* a_outXyz, std::uint32_t a_count) noexcept = 0;
+	};
+
+	using IVertexOffsetInterface = IVertexOffsetInterface2;
 
 	using _RequestPluginAPI_VertexOffset = IVertexOffsetInterface* (*)(InterfaceVersion a_interfaceVersion, const char* a_pluginName, REL::Version a_pluginVersion);
 

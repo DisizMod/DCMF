@@ -88,4 +88,8 @@ namespace Skins
 
 	// Every enabled set of every registered mod, in the order the pickers list them; a pick counts that order
 	[[nodiscard]] std::vector<Listed> ListSets();
+
+	// Bumped when a set is read or edited, so what wears one puts it on again
+	void MarkEdited();
+	[[nodiscard]] std::uint32_t Edits();
 }

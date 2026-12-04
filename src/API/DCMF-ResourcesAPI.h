@@ -9,7 +9,7 @@ namespace DCMF_API::Resources
 	{
 		V1,
 
-		// Adds texture providers and settings
+		// Adds texture providers, settings and channels
 		V2,
 
 		Latest = V2
@@ -75,7 +75,10 @@ namespace DCMF_API::Resources
 		NoGatherer,
 
 		// A condition with no name, or with a name a condition already has
-		InvalidName
+		InvalidName,
+
+		// A channel nothing drives for the actor: no modifier or clip sets it, or DCMF does not track the actor
+		NotDriven
 	};
 
 	// What a condition a plugin adds asks of one of its resources
@@ -160,8 +163,13 @@ namespace DCMF_API::Resources
 		/// <param name="a_part">"Head", "Body", "Hands", "Feet" or "Penis"</param>
 		/// <param name="a_uv">The layout, as body types name it; hands and feet are painted for the body's</param>
 		/// <param name="a_geometry">The skin shape it draws over, an overlay's; nullptr where it goes on every skin shape of the part</param>
+		/// <param name="a_under">A skin set's: the texture the slot holds without it, the part's own under an Overwrite row, what the
+		/// rows below resolved under a Merge one. nullptr for an overlay's</param>
+		/// <param name="a_underVersion">Moves whenever what a_under holds may have changed though it is the same texture, as when a
+		/// provider below rewrote it and invalidated it; 0 for a file or the part's own. A texture made from a_under is made again
+		/// when it moves</param>
 		/// <returns>The texture; nullptr while there is none, and DCMF asks again on later frames</returns>
-		virtual RE::NiSourceTexture* GetTexture(RE::Actor* a_actor, const char* a_part, const char* a_uv, RE::BSGeometry* a_geometry) noexcept = 0;
+		virtual RE::NiSourceTexture* GetTexture(RE::Actor* a_actor, const char* a_part, const char* a_uv, RE::BSGeometry* a_geometry, RE::NiSourceTexture* a_under, std::uint64_t a_underVersion) noexcept = 0;
 
 		/// <summary>
 		/// An actor started drawing one of the provider's textures, or stopped drawing the last of them: its overlays
@@ -256,6 +264,55 @@ namespace DCMF_API::Resources
 		virtual void OnRowAction([[maybe_unused]] const char* a_key, [[maybe_unused]] std::uint64_t a_id) noexcept {}
 	};
 
+	// What a channel a plugin adds holds
+	enum class ChannelType : std::uint8_t
+	{
+		// A number between min and max, eased and blended as DCMF's own
+		Number,
+
+		// A colour, red, green and blue from 0 to 1
+		Colour,
+
+		// One name from a list: the fixed choices, then any the listener adds
+		Choice
+	};
+
+	// A channel a plugin adds: modifiers and clips drive it as they drive DCMF's own, and the plugin reads what it came to
+	// for each actor. Files write it "plugin:<plugin>.<key>"
+	struct ChannelInfo
+	{
+		const char* key = nullptr;          // unique within the plugin, "tanTint"; letters, digits, '.', '_' and '-'
+		const char* label = nullptr;        // as the picker lists it; the key when none
+		const char* group = nullptr;        // optional, listed under the plugin's name and this
+		const char* description = nullptr;  // optional, one sentence
+		ChannelType type = ChannelType::Number;
+		float min = 0.f;                    // Number
+		float max = 1.f;
+		float defaultValue = 0.f;           // Number: where a new row's slider starts
+		const char* const* choices = nullptr;  // Choice: the names, copied
+		std::uint32_t choiceCount = 0;
+	};
+
+	// Where a Choice channel's listener writes the names it offers, one call each
+	class IChoiceSink
+	{
+	public:
+		virtual void AddChoice(const char* a_name, const char* a_group) noexcept = 0;
+	};
+
+	// Told about a plugin's channels. DCMF keeps it, so it has to live as long as the game does
+	class IChannelListener
+	{
+	public:
+		virtual ~IChannelListener() = default;
+
+		/// <summary>What one of the plugin's channels came to for an actor changed, or nothing drives it any more. Main thread, during DCMF's tick.</summary>
+		virtual void OnChannelChanged([[maybe_unused]] RE::FormID a_actor, [[maybe_unused]] const char* a_key) noexcept {}
+
+		/// <summary>A Choice channel's names beyond its fixed choices, as its picker opens; a_group may be nullptr. DCMF's menu.</summary>
+		virtual void ListChoices([[maybe_unused]] const char* a_key, [[maybe_unused]] IChoiceSink& a_out) noexcept {}
+	};
+
 	struct ResourceInfo
 	{
 		const char* key = nullptr;          // what conditions and channels name it by, "mymod.wetness"
@@ -329,7 +386,8 @@ namespace DCMF_API::Resources
 		[[nodiscard]] virtual APIResult RegisterTextureProvider(const char* a_name, ITextureProvider* a_provider) noexcept = 0;
 
 		/// <summary>
-		/// Tells DCMF a provider's textures changed, so what uses them asks again. Any thread.
+		/// Tells DCMF a provider's textures changed, so what uses them asks again. Any thread. A provider that rewrites a texture
+		/// in place has to call it: nothing else can tell, and what a skin set stacks over the texture would stay as it was.
 		/// </summary>
 		/// <param name="a_actor">The actor; nullptr for every actor</param>
 		/// <returns>OK, NotFound when no provider has the name</returns>
@@ -355,6 +413,26 @@ namespace DCMF_API::Resources
 		/// </summary>
 		/// <returns>OK, NotFound</returns>
 		[[nodiscard]] virtual APIResult SetSetting(const char* a_key, float a_value) noexcept = 0;
+
+		/// <summary>
+		/// Adds a channel modifiers and clips can drive; call it once the game's data is loaded, before any DCMF mod is read.
+		/// DCMF copies the info and keeps the listener, which has to live as long as the game does.
+		/// </summary>
+		/// <param name="a_listener">Told what changes, and a Choice channel's further names; nullptr for none</param>
+		/// <returns>OK, InvalidKey when the key is empty, malformed or the plugin has it already</returns>
+		[[nodiscard]] virtual APIResult RegisterChannel(const ChannelInfo& a_info, IChannelListener* a_listener) noexcept = 0;
+
+		/// <summary>What a Number channel of the plugin came to for an actor. Main thread.</summary>
+		/// <returns>OK, NotFound, WrongType, NotDriven</returns>
+		[[nodiscard]] virtual APIResult GetChannelNumber(RE::Actor* a_actor, const char* a_key, float& a_out) noexcept = 0;
+
+		/// <summary>What a Colour channel of the plugin came to for an actor, red, green and blue into a_rgb. Main thread.</summary>
+		/// <returns>OK, NotFound, WrongType, NotDriven</returns>
+		[[nodiscard]] virtual APIResult GetChannelColour(RE::Actor* a_actor, const char* a_key, float* a_rgb) noexcept = 0;
+
+		/// <summary>The name a Choice channel of the plugin came to for an actor, cut to fit a_size with its terminator. Main thread.</summary>
+		/// <returns>OK, NotFound, WrongType, NotDriven</returns>
+		[[nodiscard]] virtual APIResult GetChannelChoice(RE::Actor* a_actor, const char* a_key, char* a_out, std::uint32_t a_size) noexcept = 0;
 	};
 
 	using IResourcesInterface = IResourcesInterface2;

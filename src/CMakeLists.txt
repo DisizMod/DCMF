@@ -39,6 +39,7 @@ add_commonlibsse_plugin(DCMF
     apply/RaceMenuMorphs.cpp
     apply/Material.cpp
     apply/Overlay.cpp
+    apply/PluginChannel.cpp
     apply/DynamicData.cpp
     apply/Skin.cpp
     apply/HeadTrack.cpp

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Applier.h"
+#include "Overlay.h"
 
 namespace Apply
 {
@@ -12,5 +13,8 @@ namespace Apply
 	public:
 		[[nodiscard]] Kind GetKind() const override { return Kind::kSkin; }
 		void Apply(Pass a_pass, ActorState::State& a_state) override;
+
+		// What the worn set's providers gave the actor, as an overlay's are listed
+		[[nodiscard]] static std::vector<Overlay::Provided> ProvidedTextures(ActorState::State& a_state);
 	};
 }

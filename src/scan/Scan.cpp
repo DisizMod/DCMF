@@ -140,6 +140,88 @@ namespace Scan
 			return out;
 		}
 
+		namespace
+		{
+			// An archive's .dds names under textures: its folder and file name tables read, the files themselves never
+			void ArchiveTextures(const std::filesystem::path& a_archive, std::vector<std::string>& a_out)
+			{
+				std::ifstream file(a_archive, std::ios::binary);
+				struct Header
+				{
+					char magic[4];
+					std::uint32_t version, offset, flags, folderCount, fileCount, folderNamesLength, fileNamesLength;
+					std::uint16_t fileFlags, padding;
+				} header{};
+				if (!file.read(reinterpret_cast<char*>(&header), sizeof(header)) || std::memcmp(header.magic, "BSA\0", 4) != 0 || (header.version != 104 && header.version != 105)) {
+					logger::warn("files: {} is not an archive this reads; its textures are not listed", a_archive.filename().string());
+					return;
+				}
+				// Without both name tables there is nothing to list
+				if ((header.flags & 0x3) != 0x3) {
+					return;
+				}
+				std::vector<std::uint32_t> counts(header.folderCount);
+				const std::streamoff record = header.version == 105 ? 24 : 16;
+				for (auto& count : counts) {
+					std::uint64_t hash = 0;
+					file.read(reinterpret_cast<char*>(&hash), 8).read(reinterpret_cast<char*>(&count), 4);
+					file.seekg(record - 12, std::ios::cur);
+				}
+				std::vector<std::pair<std::string, std::uint32_t>> folders;
+				for (const auto count : counts) {
+					std::uint8_t length = 0;
+					file.read(reinterpret_cast<char*>(&length), 1);
+					std::string name(length, '\0');
+					file.read(name.data(), length);
+					name.resize(std::strlen(name.c_str()));
+					folders.emplace_back(std::move(name), count);
+					file.seekg(static_cast<std::streamoff>(count) * 16, std::ios::cur);
+				}
+				std::string names(header.fileNamesLength, '\0');
+				if (!file.read(names.data(), header.fileNamesLength)) {
+					logger::warn("files: {} ends before its file names; its textures are not listed", a_archive.filename().string());
+					return;
+				}
+				std::size_t at = 0;
+				for (const auto& [folder, count] : folders) {
+					for (std::uint32_t i = 0; i < count && at < names.size(); ++i) {
+						const std::string_view name(names.c_str() + at);
+						at += name.size() + 1;
+						if (folder.starts_with("textures\\") && name.ends_with(".dds")) {
+							a_out.push_back(std::format("{}\\{}", folder.substr(9), name));
+						}
+					}
+				}
+			}
+		}
+
+		std::shared_ptr<const std::vector<std::string>> Textures()
+		{
+			static std::mutex lock;
+			static std::shared_ptr<const std::vector<std::string>> listed;
+			static std::once_flag started;
+			std::call_once(started, [] {
+				std::thread([] {
+					std::vector<std::string> out;
+					for (const auto& path : List("textures", ".dds", true)) {
+						auto relative = std::filesystem::relative(path, std::filesystem::path("Data") / "textures").string();
+						std::ranges::transform(relative, relative.begin(), [](unsigned char a_c) { return static_cast<char>(a_c == '/' ? '\\' : std::tolower(a_c)); });
+						out.push_back(std::move(relative));
+					}
+					for (const auto& archive : List("", ".bsa", false)) {
+						ArchiveTextures(archive, out);
+					}
+					std::ranges::sort(out);
+					out.erase(std::unique(out.begin(), out.end()), out.end());
+					logger::info("files: {} textures listed, loose and in the archives", out.size());
+					std::scoped_lock guard(lock);
+					listed = std::make_shared<const std::vector<std::string>>(std::move(out));
+				}).detach();
+			});
+			std::scoped_lock guard(lock);
+			return listed;
+		}
+
 		std::vector<std::filesystem::path> DcmfFiles(std::string_view a_suffix)
 		{
 			const auto lower = [](std::string a_text) {

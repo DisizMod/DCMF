@@ -2,6 +2,7 @@
 
 #include "Conditions.h"
 #include "Settings.h"
+#include "apply/PluginChannel.h"
 
 #include <SimpleIni.h>
 
@@ -809,7 +810,7 @@ namespace Resources
 		return a_path.size() > kPrefix.size() && _strnicmp(a_path.data(), kPrefix.data(), kPrefix.size()) == 0 ? a_path.substr(kPrefix.size()) : std::string_view{};
 	}
 
-	RE::NiPointer<RE::NiSourceTexture> ProvidedTexture(std::string_view a_name, RE::Actor* a_actor, std::string_view a_part, std::string_view a_uv, RE::BSGeometry* a_geometry, std::string& a_error)
+	RE::NiPointer<RE::NiSourceTexture> ProvidedTexture(std::string_view a_name, RE::Actor* a_actor, std::string_view a_part, std::string_view a_uv, RE::BSGeometry* a_geometry, RE::NiSourceTexture* a_under, std::uint64_t a_underVersion, std::string& a_error)
 	{
 		DCMF_API::Resources::ITextureProvider* provider = nullptr;
 		{
@@ -821,7 +822,7 @@ namespace Resources
 			a_error = std::format("no texture provider '{}' is registered", a_name);
 			return nullptr;
 		}
-		RE::NiPointer<RE::NiSourceTexture> texture{ provider->GetTexture(a_actor, std::string(a_part).c_str(), std::string(a_uv).c_str(), a_geometry) };
+		RE::NiPointer<RE::NiSourceTexture> texture{ provider->GetTexture(a_actor, std::string(a_part).c_str(), std::string(a_uv).c_str(), a_geometry, a_under, a_underVersion) };
 		if (!texture) {
 			a_error = std::format("texture provider '{}' has no texture for it yet", a_name);
 		}
@@ -978,6 +979,30 @@ namespace
 		DCMF_API::Resources::APIResult SetSetting(const char* a_key, float a_value) noexcept override
 		{
 			return a_key ? Resources::SetSetting(_plugin, a_key, a_value) : DCMF_API::Resources::APIResult::NotFound;
+		}
+
+		DCMF_API::Resources::APIResult RegisterChannel(const DCMF_API::Resources::ChannelInfo& a_info, DCMF_API::Resources::IChannelListener* a_listener) noexcept override
+		{
+			const auto result = Apply::PluginChannel::Register(_plugin, a_info, a_listener);
+			if (result != DCMF_API::Resources::APIResult::OK) {
+				logger::warn("resources: {} could not register channel '{}': no key, a malformed one, or one it has already", _plugin, a_info.key ? a_info.key : "");
+			}
+			return result;
+		}
+
+		DCMF_API::Resources::APIResult GetChannelNumber(RE::Actor* a_actor, const char* a_key, float& a_out) noexcept override
+		{
+			return Apply::PluginChannel::Number(_plugin, a_actor, a_key, a_out);
+		}
+
+		DCMF_API::Resources::APIResult GetChannelColour(RE::Actor* a_actor, const char* a_key, float* a_rgb) noexcept override
+		{
+			return Apply::PluginChannel::Colour(_plugin, a_actor, a_key, a_rgb);
+		}
+
+		DCMF_API::Resources::APIResult GetChannelChoice(RE::Actor* a_actor, const char* a_key, char* a_out, std::uint32_t a_size) noexcept override
+		{
+			return Apply::PluginChannel::Choice(_plugin, a_actor, a_key, a_out, a_size);
 		}
 
 	private:

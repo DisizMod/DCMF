@@ -11,6 +11,7 @@
 #include "Material.h"
 #include "Mfg.h"
 #include "Overlay.h"
+#include "PluginChannel.h"
 #include "Skin.h"
 
 namespace Apply
@@ -35,6 +36,7 @@ namespace Apply
 		g_appliers.push_back(std::make_unique<Overlay>());
 		g_appliers.push_back(std::make_unique<Skin>());
 		g_appliers.push_back(std::make_unique<HeadTrack>());
+		g_appliers.push_back(std::make_unique<PluginChannel>());
 
 		FaceMorph::Install();
 		Bone::Install();

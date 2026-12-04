@@ -120,8 +120,8 @@ namespace Conditions
 		[[nodiscard]] Program::Expr Compile(Program::Builder& a_builder) const override;
 	};
 
-	// The actor pickers' group on top: the actors DCMF drives now
-	void SetDrivenActorPicker(FormConditionComponent* a_component);
+	// The actor pickers' group on top: the actors DCMF drives now, or with a_bBase their actor bases
+	void SetDrivenActorPicker(FormConditionComponent* a_component, bool a_bBase = false);
 
 	class IsFormCondition : public ConditionBase
 	{
@@ -668,6 +668,7 @@ namespace Conditions
 		IsActorBaseCondition()
 		{
 			formComponent = AddComponent<FormConditionComponent>("Actor base", "The actor base form that should be matched by the evaluated actor.", RE::FormType::NPC);
+			SetDrivenActorPicker(formComponent, true);
 		}
 
 		void InitializeLegacy(const char* a_argument) override { formComponent->form.ParseLegacy(a_argument); }

@@ -346,6 +346,19 @@ namespace Apply
 		std::vector<std::pair<std::string, std::uint64_t>> providers;  // the texture providers worn, and their counts then
 		bool bWaiting = false;  // a provider had no texture yet: worn again next frame
 		std::string lastWait;   // what was said of it, said once
+		std::uint32_t edits = 0;  // the sets' edit count when last worn
+		struct Given
+		{
+			std::string provider;
+			std::string label;  // the part and map, "Body diffuse"
+			Scan::SkinPart part = Scan::SkinPart::kBody;
+			std::string uv;
+			RE::NiPointer<RE::NiSourceTexture> texture;
+		};
+		std::vector<Given> given;  // what each provider of the worn set gave, for the menu
+		std::vector<std::string> told;  // the providers told the actor wears their textures
+		RE::FormID toldActor = 0;
+		std::chrono::steady_clock::time_point lastUpdate;  // the providers' last update
 	};
 
 	// The look-at's gates on the actor's graph, as they were before we closed them
