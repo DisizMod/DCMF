@@ -710,24 +710,24 @@ namespace Apply
 			const bool bLetGo = bRetired || !root || !parts || !parts->bLoaded || picks.empty();
 			const bool bRebind = !bLetGo && a_data.boundGeneration != parts->generation;
 
-			// Everything off: the actor is going, its 3D was rebuilt, or nothing is picked
-			if (bLetGo || bRebind) {
+			// Everything off: the actor is going, or nothing is picked
+			if (bLetGo) {
 				// TODO: temporary, for the tan that goes missing in game
 				if (!a_data.layers.empty()) {
-					logger::info("overlay: {:08X} all {} layer(s) off: retired {}, root {}, parts {}, loaded {}, picks {}, rebind {} (generation {} -> {})", actor ? actor->GetFormID() : 0, a_data.layers.size(), bRetired, root != nullptr, parts != nullptr, parts && parts->bLoaded, picks.size(), bRebind, a_data.boundGeneration, parts ? parts->generation : 0);
+					logger::info("overlay: {:08X} all {} layer(s) off: retired {}, root {}, parts {}, loaded {}, picks {}", actor ? actor->GetFormID() : 0, a_data.layers.size(), bRetired, root != nullptr, parts != nullptr, parts && parts->bLoaded, picks.size());
 				}
 				for (auto& layer : a_data.layers) {
 					if (layer.clone && Under(layer.clone.get(), root)) {
 						TearDown(layer);
 					}
 				}
-				a_data.layers.clear();
+				TellProviders(a_data, nullptr);
+				a_data = {};
+				return;
+			}
+			// A rebuilt 3D: a layer whose skin stayed stays, one whose skin left comes off below, and the skins it added are built
+			if (bRebind) {
 				a_data.waiting.clear();
-				if (bLetGo) {
-					TellProviders(a_data, nullptr);
-					a_data = {};
-					return;
-				}
 				a_data.boundGeneration = parts->generation;
 			}
 
@@ -765,9 +765,11 @@ namespace Apply
 				return true;
 			});
 
-			// A pick with no layer yet is built, when its slot has a texture for this actor and the skin is there
+			// A pick with no layer yet is built, when its slot has a texture for this actor and the skin is there; a laid one after a rebuilt 3D on the skins it lacks
 			for (const auto& pick : picks) {
-				if (std::ranges::any_of(a_data.layers, [&](const OverlayLayer& a_layer) { return a_layer.slot == pick.index; })) {
+				const auto laid = std::ranges::find(a_data.layers, pick.index, &OverlayLayer::slot);
+				const bool bLaid = laid != a_data.layers.end();
+				if (bLaid && !bRebind) {
 					continue;
 				}
 				const auto entry = entries.Get({ Kind::kOverlay, pick.index });
@@ -780,41 +782,57 @@ namespace Apply
 				if (!texture) {
 					continue;
 				}
-				OverlayLayer layer;
-				layer.slot = pick.index;
-				layer.item = pick.value;
-				const auto alpha = entries.Require(Kind::kOverlay, std::format("{}.alpha", entry.name));
-				const auto tint = entries.Require(Kind::kOverlay, std::format("{}.tint", entry.name));
-				const auto glow = entries.Require(Kind::kOverlay, std::format("{}.glow", entry.name));
-				const auto glowStrength = entries.Require(Kind::kOverlay, std::format("{}.glowstrength", entry.name));
-				if (!alpha.IsValid() || !tint.IsValid() || !glow.IsValid() || !glowStrength.IsValid()) {
-					continue;
-				}
-				layer.alpha = alpha.GetIndex();
-				layer.tint = tint.GetIndex();
-				layer.glow = glow.GetIndex();
-				layer.glowStrength = glowStrength.GetIndex();
 				std::string error;
 				auto* skin = FindSkin(actor, slot->GetPart());
-				if (!Build(layer, actor, slot->GetPart(), *texture, skin, error)) {
-					if (error != a_data.lastError) {
-						// Said once per reason; the build is tried again each frame, a body being re-equipped is back within a few
-						a_data.lastError = error;
-						logger::warn("overlay: {:08X} '{}' '{}': {}", actor->GetFormID(), entry.name, item->name, error);
+				OverlayLayer base;
+				if (bLaid) {
+					base = *laid;
+					base.clone.reset();
+					base.skin.reset();
+				} else {
+					OverlayLayer layer;
+					layer.slot = pick.index;
+					layer.item = pick.value;
+					const auto alpha = entries.Require(Kind::kOverlay, std::format("{}.alpha", entry.name));
+					const auto tint = entries.Require(Kind::kOverlay, std::format("{}.tint", entry.name));
+					const auto glow = entries.Require(Kind::kOverlay, std::format("{}.glow", entry.name));
+					const auto glowStrength = entries.Require(Kind::kOverlay, std::format("{}.glowstrength", entry.name));
+					if (!alpha.IsValid() || !tint.IsValid() || !glow.IsValid() || !glowStrength.IsValid()) {
+						continue;
 					}
-					continue;
+					layer.alpha = alpha.GetIndex();
+					layer.tint = tint.GetIndex();
+					layer.glow = glow.GetIndex();
+					layer.glowStrength = glowStrength.GetIndex();
+					if (!Build(layer, actor, slot->GetPart(), *texture, skin, error)) {
+						if (error != a_data.lastError) {
+							// Said once per reason; the build is tried again each frame, a body being re-equipped is back within a few
+							a_data.lastError = error;
+							logger::warn("overlay: {:08X} '{}' '{}': {}", actor->GetFormID(), entry.name, item->name, error);
+						}
+						continue;
+					}
+					base = layer;
+					a_data.layers.push_back(std::move(layer));
+					std::erase_if(a_data.waiting, [&](const OverlayLayer& a_piece) { return a_piece.slot == pick.index; });
 				}
-				// The pieces an armor adds get a layer each; a new piece comes with a re-read of the parts, which builds them all again
+				// The pieces an armor adds get a layer each; a new piece comes with a re-read of the parts, which builds those the pick lacks
 				std::vector<RE::BSGeometry*> others;
 				for (const auto part : { Scan::SkinPart::kBody, Scan::SkinPart::kHands, Scan::SkinPart::kFeet, Scan::SkinPart::kPenis }) {
 					if (auto* own = part != slot->GetPart() ? FindSkin(actor, part) : nullptr) {
 						others.push_back(own);
 					}
 				}
-				const auto extras = slot->GetPart() == Scan::SkinPart::kHead ? std::vector<RE::BSGeometry*>{} : ExtraSkins(actor, skin, others);
-				const auto base = layer;
-				a_data.layers.push_back(std::move(layer));
-				std::erase_if(a_data.waiting, [&](const OverlayLayer& a_piece) { return a_piece.slot == pick.index; });
+				auto extras = slot->GetPart() == Scan::SkinPart::kHead || !skin ? std::vector<RE::BSGeometry*>{} : ExtraSkins(actor, skin, others);
+				if (bLaid && skin) {
+					extras.insert(extras.begin(), skin);
+				}
+				std::erase_if(extras, [&](RE::BSGeometry* a_skin) {
+					return std::ranges::any_of(a_data.layers, [&](const OverlayLayer& a_layer) { return a_layer.slot == pick.index && a_layer.skin.get() == a_skin; });
+				});
+				if (bLaid && extras.empty()) {
+					continue;
+				}
 				for (auto* extra : extras) {
 					auto piece = base;
 					piece.clone.reset();
@@ -827,7 +845,7 @@ namespace Apply
 						a_data.waiting.push_back(std::move(piece));
 					}
 				}
-				logger::info("overlay: {:08X} '{}' shows '{}' from '{}' on {} skin shapes", actor->GetFormID(), entry.name, item->name, texture->diffuse, 1 + extras.size());
+				logger::info("overlay: {:08X} '{}' shows '{}' from '{}' on {} {}skin shapes", actor->GetFormID(), entry.name, item->name, texture->diffuse, (bLaid ? 0 : 1) + extras.size(), bLaid ? "more " : "");
 			}
 
 			// A piece whose provider had no texture for it yet is asked again while its slot's layer stands

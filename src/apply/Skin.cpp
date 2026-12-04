@@ -355,6 +355,47 @@ namespace Apply
 			a_data.toldActor = id;
 			a_data.lastUpdate = now;
 		}
+
+		// The 3D rebuilt after the frame's update, as on an equip: the maps worn put on the new shapes before they are drawn
+		void Late(ActorState::State& a_state)
+		{
+			ActorState::RefreshParts(a_state);
+			const auto refr = a_state.handle.get();
+			auto* actor = refr ? refr->As<RE::Actor>() : nullptr;
+			auto* root = actor ? actor->Get3D(false) : nullptr;
+			const auto parts = a_state.parts.With([](const auto& a_parts) { return a_parts; });
+			if (!root || !parts || !parts->bLoaded || a_state.bRetired.load()) {
+				return;
+			}
+			a_state.skin.With([&](SkinData& a_data) {
+				if (!a_data.bWritten || a_data.boundGeneration == parts->generation) {
+					return;
+				}
+				// No provider asked off the main thread: each part keeps what it wore, and the next update wears the set again in full
+				std::array<std::array<RE::NiPointer<RE::NiSourceTexture>, kMaps>, static_cast<std::size_t>(Scan::SkinPart::kTotal)> worn;
+				for (const auto& target : a_data.targets) {
+					for (std::size_t m = 0; m < kMaps; ++m) {
+						if (auto& held = worn[static_cast<std::size_t>(target.part)][m]; !held) {
+							held = target.ours[m];
+						}
+					}
+				}
+				Restore(a_data, root);
+				Bind(a_data, actor);
+				a_data.boundGeneration = parts->generation;
+				a_data.applied.clear();
+				for (auto& target : a_data.targets) {
+					auto* material = MaterialOf(target.geometry.get());
+					for (std::size_t m = 0; material && m < kMaps; ++m) {
+						auto* slot = SlotOf(material, target.bFace, static_cast<Skins::Map>(m));
+						if (const auto& held = worn[static_cast<std::size_t>(target.part)][m]; slot && held) {
+							target.ours[m] = held;
+							*slot = held;
+						}
+					}
+				}
+			});
+		}
 	}
 
 	std::vector<Overlay::Provided> Skin::ProvidedTextures(ActorState::State& a_state)
@@ -370,8 +411,12 @@ namespace Apply
 		return out;
 	}
 
-	void Skin::Apply(Pass, ActorState::State& a_state)
+	void Skin::Apply(Pass a_pass, ActorState::State& a_state)
 	{
+		if (a_pass == Pass::kFadeNode) {
+			Late(a_state);
+			return;
+		}
 		const auto refr = a_state.handle.get();
 		auto* actor = refr ? refr->As<RE::Actor>() : nullptr;
 		auto* root = actor ? actor->Get3D(false) : nullptr;

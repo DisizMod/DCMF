@@ -51,6 +51,8 @@ namespace Apply
 			return bit(Pass::kUpdate) | bit(Pass::kFadeNode);  // again after animation when the actor's 3D changed since the frame began, as on an equip
 		case Kind::kMaterial:
 			return bit(Pass::kUpdate) | bit(Pass::kFadeNode);  // again after animation when the 3D was rebuilt, so the new skin never shows a frame of its own tint
+		case Kind::kSkin:
+			return bit(Pass::kUpdate) | bit(Pass::kFadeNode);  // again after animation when the 3D was rebuilt, so new skin shapes never show a frame of their own maps
 		default:
 			return bit(Pass::kUpdate);
 		}
