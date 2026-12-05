@@ -411,10 +411,8 @@ namespace UI::UICommon
 									ImGui::CloseCurrentPopup();
 								}
 								const bool bHovered = ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort);
-								const auto after = ImGui::GetCursorPos();
 								ImGui::SetCursorPos(at);
 								const bool bWide = TextUnformattedEllipsisNoTooltip(item.label.data(), nullptr, ImGui::GetContentRegionAvail().x);
-								ImGui::SetCursorPos(after);
 								if (!item.greyed.empty()) {
 									ImGui::PopStyleColor();
 								}

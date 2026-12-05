@@ -2601,7 +2601,8 @@ namespace Conditions
 					const auto* file = form->GetFile(0);
 					const auto formID = form->GetFormID();
 					const auto localID = !file || (formID >> 24) == 0xFF ? formID : file->IsLight() ? (formID & 0xFFF) : (formID & 0xFFFFFF);
-					items.push_back({ std::format("{} ({:X})", form->GetName(), localID), {}, formID });
+					// A reference's name is its base's; through TESForm it is empty
+					items.push_back({ std::format("{} ({:X})", a_bBase ? form->GetName() : actor->GetName(), localID), {}, formID });
 				});
 				std::ranges::sort(items, {}, &UI::UICommon::PickerItem::label);
 				return items;
