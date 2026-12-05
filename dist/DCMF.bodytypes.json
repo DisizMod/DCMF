@@ -157,9 +157,19 @@
       "uv": "Vanilla Male",
       "matches": [
         "HIMBO Body - SOS",
+        "HIMBO Body - SOS Phys CBPC",
+        "HIMBO Body - SOS Phys SMP",
+        "HIMBO Body - SOS Phys SMP Col",
         "HIMBO Body - SOS High Poly",
+        "HIMBO Body - SOS High Poly Phys CBPC",
+        "HIMBO Body - SOS High Poly Phys SMP",
+        "HIMBO Body - SOS High Poly Phys SMP Col",
         "HIMBO Body - Vanilla Nevernude",
-        "HIMBO Body - Vanilla High Poly Nevernude"
+        "HIMBO Body - Vanilla Nevernude Phys CBPC",
+        "HIMBO Body - Vanilla Nevernude Phys SMP",
+        "HIMBO Body - Vanilla High Poly Nevernude",
+        "HIMBO Body - Vanilla High Poly Nevernude Phys CBPC",
+        "HIMBO Body - Vanilla High Poly Nevernude Phys SMP"
       ]
     }
   ],
