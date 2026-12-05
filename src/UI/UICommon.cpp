@@ -358,7 +358,8 @@ namespace UI::UICommon
 					if (!bSectionOpen) {
 						continue;
 					}
-					ImGui::PushID(static_cast<int>(group.key));
+					// The whole 64-bit key: cut to an int, keys such as UINT64_MAX and 0xFFFFFFFF collide
+					ImGui::PushID(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(group.key)));
 					// A label wider than the list cut short, read whole on hover
 					const bool bGroupOpen = ImGui::TreeNodeEx("##group", ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_AllowOverlap);
 					ImGui::SameLine();
@@ -398,7 +399,7 @@ namespace UI::UICommon
 								if (!search.empty() && !Utils::ContainsStringIgnoreCase(item.label, search)) {
 									continue;
 								}
-								ImGui::PushID(static_cast<int>(item.value));
+								ImGui::PushID(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(item.value)));
 								if (!item.greyed.empty()) {
 									ImGui::PushStyleColor(ImGuiCol_Text, GREYED_COLOR);
 								}

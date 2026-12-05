@@ -204,7 +204,8 @@ namespace Scan
 				std::thread([] {
 					std::vector<std::string> out;
 					for (const auto& path : List("textures", ".dds", true)) {
-						auto relative = std::filesystem::relative(path, std::filesystem::path("Data") / "textures").string();
+						// As text: relative() resolves both on disk, and under MO2 a file resolves to its mod's real folder
+						auto relative = path.lexically_relative(std::filesystem::path("Data") / "textures").string();
 						std::ranges::transform(relative, relative.begin(), [](unsigned char a_c) { return static_cast<char>(a_c == '/' ? '\\' : std::tolower(a_c)); });
 						out.push_back(std::move(relative));
 					}

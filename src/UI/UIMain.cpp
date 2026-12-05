@@ -41,18 +41,17 @@ namespace UI
 {
 	namespace
 	{
-		// A texture field's Pick: the providers, RaceMenu's overlay folders for an overlay's field, every .dds by folder
-		bool TexturePicker(const char* a_id, std::string& a_path, bool a_bOverlays)
+		// A texture field's Pick: the providers, then every .dds by folder
+		bool TexturePicker(const char* a_id, std::string& a_path)
 		{
 			constexpr std::uint64_t kProviders = 1ull << 32;
 			constexpr std::uint64_t kProviderBit = 1ull << 63;
-			constexpr std::string_view kOverlayFolder = "actors\\character\\overlays\\";
 			static std::vector<std::string> providers;
 			static std::shared_ptr<const std::vector<std::string>> textures;
 			static std::vector<std::pair<std::string, std::vector<std::uint32_t>>> folders;  // each folder's textures, by index
 
 			std::uint64_t picked = 0;
-			const bool bPicked = UICommon::AsyncPicker(a_id, [a_bOverlays] {
+			const bool bPicked = UICommon::AsyncPicker(a_id, [] {
 				providers.clear();
 				for (const auto& [name, plugin] : Resources::TextureProviders()) {
 					providers.push_back(name);
@@ -77,11 +76,6 @@ namespace UI
 					return groups;
 				}
 				for (std::uint32_t f = 0; f < folders.size(); ++f) {
-					if (a_bOverlays && folders[f].first.starts_with(kOverlayFolder.substr(0, kOverlayFolder.size() - 1))) {
-						groups.push_back({ folders[f].first, f + 1, "RaceMenu overlays" });
-					}
-				}
-				for (std::uint32_t f = 0; f < folders.size(); ++f) {
 					groups.push_back({ folders[f].first, (2ull << 32) | f, "Files" });
 				}
 				return groups;
@@ -93,8 +87,8 @@ namespace UI
 					}
 					return items;
 				}
-				const auto f = static_cast<std::uint32_t>(a_group >> 32 == 2 ? a_group & 0xFFFFFFFF : a_group - 1);
-				if (!textures || f >= folders.size()) {
+				const auto f = static_cast<std::uint32_t>(a_group & 0xFFFFFFFF);
+				if (!textures || a_group >> 32 != 2 || f >= folders.size()) {
 					return items;
 				}
 				for (const auto index : folders[f].second) {
@@ -6397,7 +6391,7 @@ namespace UI
 									bSetDirty = true;
 								}
 								ImGui::SameLine(0.f, style.ItemInnerSpacing.x);
-								if (TexturePicker("##pickPath", texture.path, false)) {
+								if (TexturePicker("##pickPath", texture.path)) {
 									bSetDirty = true;
 								}
 							} else {
@@ -6568,7 +6562,7 @@ namespace UI
 									bSetDirty = true;
 								}
 								ImGui::SameLine(0.f, style.ItemInnerSpacing.x);
-								if (TexturePicker("##pickDiffuse", a_texture.diffuse, true)) {
+								if (TexturePicker("##pickDiffuse", a_texture.diffuse)) {
 									bSetDirty = true;
 								}
 								ImGui::SetNextItemWidth(fieldWidth);
@@ -6576,7 +6570,7 @@ namespace UI
 									bSetDirty = true;
 								}
 								ImGui::SameLine(0.f, style.ItemInnerSpacing.x);
-								if (TexturePicker("##pickNormal", a_texture.normal, true)) {
+								if (TexturePicker("##pickNormal", a_texture.normal)) {
 									bSetDirty = true;
 								}
 							} else {
