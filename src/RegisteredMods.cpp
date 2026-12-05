@@ -1616,6 +1616,28 @@ void RegisteredMod::LoadAll()
 		}
 	}
 
+	// Every mod's overlay slots first, so a row naming a slot of a mod read later still finds it
+	std::error_code slotsEc;
+	for (std::filesystem::directory_iterator it(std::filesystem::path(kModsFolder), slotsEc), end; !slotsEc && it != end; it.increment(slotsEc)) {
+		if (!it->is_directory(slotsEc)) {
+			continue;
+		}
+		const auto folder = it->path().filename().string();
+		rapidjson::Document doc;
+		Parsing::ConfigSource source = Parsing::ConfigSource::kAuthor;
+		std::optional<std::unordered_set<std::string>> edited;
+		if (!ReadMod(it->path(), folder, doc, source, edited)) {
+			continue;
+		}
+		if (auto* slots = ArrayOf(doc, "overlaySlots")) {
+			for (const auto& one : slots->GetArray()) {
+				if (const auto name = StringOf(one, "name"); !name.empty()) {
+					Apply::Entries::GetSingleton().AddOverlaySlot(name);
+				}
+			}
+		}
+	}
+
 	std::size_t loaded = 0;
 	for (std::filesystem::directory_iterator it(std::filesystem::path(kModsFolder), ec), end; !ec && it != end; it.increment(ec)) {
 		if (!it->is_directory(ec)) {

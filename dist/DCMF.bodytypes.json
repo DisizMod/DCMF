@@ -213,7 +213,16 @@
       ],
       "mouth": [
         "00DZB_FemaleMouth",
-        "00DZB_FemaleMouthVamp",
+        "00DZB_FemaleMouthVamp"
+      ]
+    },
+    {
+      "name": "COtR Male",
+      "uv": "COtR Male",
+      "matches": [
+        "!cor_male/head/"
+      ],
+      "mouth": [
         "00DZB_MaleMouthHumanoid"
       ]
     },
