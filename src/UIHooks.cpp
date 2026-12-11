@@ -1,5 +1,6 @@
 #include "UIHooks.h"
 
+#include "Camera.h"
 #include "ModRegistry.h"
 #include "apply/Applier.h"
 #include "Settings.h"
@@ -73,6 +74,9 @@ namespace UIHooks
 					continue;
 				}
 				through.push_back(it);
+				if (button && bMouse && (button->GetIDCode() == 8 || button->GetIDCode() == 9) && button->IsDown()) {
+					Camera::Zoom(button->GetIDCode() == 8 ? -1 : 1);
+				}
 				// The wheel has no zoom name while the menu is open: the game's own given for the call
 				if (auto* events = RE::UserEvents::GetSingleton(); events && button && bMouse && (button->GetIDCode() == 8 || button->GetIDCode() == 9)) {
 					auto* name = &static_cast<RE::IDEvent*>(it)->userEvent;

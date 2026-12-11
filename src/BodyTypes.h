@@ -18,7 +18,7 @@ namespace BodyTypes
 	{
 		std::string name;
 		std::string uv;                    // the UV layout its textures are painted for: cbbe, unp, ube, vanillamale; vanilla, cotr, khajiit...
-		std::vector<std::string> matches;  // body: project names; head: what the face model's path contains
+		std::vector<std::string> matches;  // body: project names; head and tail: what the model's path contains
 		std::vector<std::string> mouth;    // head: the editor IDs of the mouth head parts that go with it
 		std::vector<std::string> files;    // the files that gave it, in the order read
 	};
@@ -27,6 +27,7 @@ namespace BodyTypes
 	{
 		std::vector<Row> bodies;
 		std::vector<Row> heads;
+		std::vector<Row> tails;
 	};
 
 	// One scanned naked model and what it came to
@@ -59,9 +60,10 @@ namespace BodyTypes
 	// Every scanned body and head, resolved against the newest catalogue and config
 	[[nodiscard]] std::vector<Resolution> GetResolutions();
 
-	// The actor's naked body and its face, from its records; empty when it has none
+	// The actor's naked body, its face and its tail, from its records; empty when it has none
 	[[nodiscard]] std::string BodyPathOf(RE::Actor* a_actor);
 	[[nodiscard]] std::string HeadPathOf(RE::Actor* a_actor);
+	[[nodiscard]] std::string TailPathOf(RE::Actor* a_actor);
 
 	// The type of a path, vanilla when nothing names it
 	[[nodiscard]] std::string TypeOf(Scan::SkinPart a_part, std::string_view a_path);

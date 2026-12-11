@@ -92,7 +92,7 @@ namespace Scan
 								continue;
 							}
 							const auto model = MeshPath(addon->bipedModels[sex].GetModel());
-							for (const auto [slot, part] : { std::pair{ Slot::kBody, SkinPart::kBody }, std::pair{ Slot::kHands, SkinPart::kHands }, std::pair{ Slot::kFeet, SkinPart::kFeet } }) {
+							for (const auto [slot, part] : { std::pair{ Slot::kBody, SkinPart::kBody }, std::pair{ Slot::kHands, SkinPart::kHands }, std::pair{ Slot::kFeet, SkinPart::kFeet }, std::pair{ Slot::kTail, SkinPart::kTail } }) {
 								if (addon->HasPartOf(slot)) {
 									add(model, part, race, sex);
 								}
@@ -162,6 +162,8 @@ namespace Scan
 			return "Penis"sv;
 		case SkinPart::kMouth:
 			return "Mouth"sv;
+		case SkinPart::kTail:
+			return "Tail"sv;
 		default:
 			return "?"sv;
 		}

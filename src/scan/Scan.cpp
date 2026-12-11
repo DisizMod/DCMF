@@ -712,6 +712,13 @@ namespace Scan
 		_thread = std::jthread([this, records] { RunWorkers(records); });
 	}
 
+	void Scanner::Wait()
+	{
+		if (_thread.joinable()) {
+			_thread.join();
+		}
+	}
+
 	void Scanner::RunWorkers(std::shared_ptr<Catalogue> a_records)
 	{
 		const auto start = std::chrono::steady_clock::now();

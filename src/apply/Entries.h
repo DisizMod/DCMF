@@ -63,7 +63,7 @@ namespace Apply
 		// Main thread, once a tick: takes the scan's newest catalogue into the scanned kinds
 		void Sync();
 
-		// An overlay slot's five channels, as legacy had them: the pick, alpha, tint, glow and glow strength
+		// An overlay slot's channels: legacy's pick, alpha, tint, glow and glow strength, and its rotation and two offsets
 		void AddOverlaySlot(std::string_view a_name);
 		void RetireOverlaySlot(std::string_view a_name);
 

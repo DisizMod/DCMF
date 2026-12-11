@@ -30,3 +30,6 @@ if(DCMF_BUILD_PLUGIN)
     endif()
 
 endif()
+
+# The skin pack tool, a standalone exe run outside the game
+add_subdirectory(tools/SkinPack)

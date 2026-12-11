@@ -9,6 +9,11 @@
 #include <string>
 #include <vector>
 
+namespace Apply::OverlayTransform
+{
+	struct State;
+}
+
 // What each applier keeps per actor; one ActorState subobject each, touched only through it
 namespace Apply
 {
@@ -81,7 +86,8 @@ namespace Apply
 			kEngine,  // whoever the AI would have the actor look at
 			kCamera,
 			kPlayer,
-			kForm
+			kForm,
+			kDetectedBy  // the nearest actor detecting it
 		};
 
 		std::uint32_t index = 0;
@@ -306,6 +312,14 @@ namespace Apply
 		std::uint32_t tint = 0;
 		std::uint32_t glow = 0;
 		std::uint32_t glowStrength = 0;
+		std::uint32_t rotation = 0;
+		std::uint32_t offsetX = 0;
+		std::uint32_t offsetY = 0;
+		std::uint32_t scale = 0;
+		std::uint32_t target = 0;
+		std::uint32_t revealType = 0;
+		std::uint32_t revealProgress = 0;
+		std::shared_ptr<OverlayTransform::State> transform;  // the moved overlay's surface search and textures; kept while unmoved
 		RE::NiPointer<RE::BSGeometry> clone;
 		RE::NiPointer<RE::BSGeometry> skin;
 		bool bShares = false;   // a face clone drawing from the skin's own block, one owner of it

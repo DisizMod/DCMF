@@ -281,12 +281,19 @@ namespace Apply
 			}
 			a_data.bEyesHeld = bLook || eyes.has_value();
 
-			// The blink is ours, on the engine's own stage and timer, unless a channel holds a lid; stopped, the lids
-			// stay open and the stage waits where it was, so letting go resumes mid-cycle
-			if (!bRetired && animation->modifier3.values && animation->modifier3.count > 1 && (held[1] & 0x3) == 0) {
-				const float lid = bStopBlink ? 0.f : AdvanceBlink(animation, t_timeDelta, animation->unk21A != 0);
-				animation->modifier3.values[0] = lid;
-				animation->modifier3.values[1] = lid;
+			// Each lid by priority: our blink, under a non-zero script/console or dialogue value, under a channel's held
+			// one; stopped, the blink keeps the lids open and the stage waits where it was, so letting go resumes mid-cycle
+			if (!bRetired && animation->modifier3.values && animation->modifier3.count > 1 && (held[1] & 0x3) != 0x3) {
+				const float blink = bStopBlink ? 0.f : AdvanceBlink(animation, t_timeDelta, animation->unk21A != 0);
+				const auto outside = [](const RE::BSFaceGenKeyframeMultiple& a_set, std::uint32_t a_lid) { return a_set.values && a_lid < a_set.count ? a_set.values[a_lid] : 0.f; };
+				for (std::uint32_t lid = 0; lid < 2; ++lid) {
+					if ((held[1] & (1u << lid)) != 0) {
+						continue;
+					}
+					const float script = outside(animation->modifierKeyFrame, lid);
+					const float dialogue = outside(animation->modifier1, lid);
+					animation->modifier3.values[lid] = script != 0.f ? script : dialogue != 0.f ? dialogue : blink;
+				}
 				bTouched = true;
 			}
 

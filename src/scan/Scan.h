@@ -35,6 +35,7 @@ namespace Scan
 		kFeet,
 		kPenis,  // biped slot 52, where SOS and TNG put it; a skin part only, RaceMenu has no overlay layer for it
 		kMouth,  // the mouth head part in the face: teeth and tongue; a skin part only
+		kTail,   // biped slot 40, a beast race's tail; a skin part only
 
 		kTotal
 	};
@@ -296,6 +297,9 @@ namespace Scan
 
 		// Main thread: runs the record sources, then hands the rest to a thread of its own
 		void Start();
+
+		// Until the scan under way finishes
+		void Wait();
 
 		[[nodiscard]] bool IsRunning() const { return _bRunning.load(); }
 		[[nodiscard]] bool IsFinished() const { return static_cast<bool>(std::atomic_load(&_catalogue)); }

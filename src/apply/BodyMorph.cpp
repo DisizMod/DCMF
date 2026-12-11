@@ -1071,6 +1071,11 @@ namespace Apply
 		ReadPosition(a_vertex, a_bHalves, a_x, a_y, a_z);
 	}
 
+	bool BodyMorph::VertexPositionsAreHalves(RE::BSGraphics::VertexDesc a_desc)
+	{
+		return PositionsAreHalves(a_desc);
+	}
+
 	void BodyMorph::FaceWritten(RE::FormID a_actor)
 	{
 		NextMorphGeneration(a_actor);

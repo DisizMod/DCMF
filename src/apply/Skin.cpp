@@ -129,7 +129,7 @@ namespace Apply
 			};
 			if (const auto& biped = a_actor->GetCurrentBiped()) {
 				for (const auto [slot, part] : { std::pair{ RE::BIPED_OBJECT::kBody, Scan::SkinPart::kBody }, std::pair{ RE::BIPED_OBJECT::kHands, Scan::SkinPart::kHands }, std::pair{ RE::BIPED_OBJECT::kFeet, Scan::SkinPart::kFeet },
-					     std::pair{ RE::BIPED_OBJECT::kModPelvisSecondary, Scan::SkinPart::kPenis } }) {
+					     std::pair{ RE::BIPED_OBJECT::kModPelvisSecondary, Scan::SkinPart::kPenis }, std::pair{ RE::BIPED_OBJECT::kTail, Scan::SkinPart::kTail } }) {
 					visit(visit, biped->objects[slot].partClone.get(), part);
 				}
 			}
@@ -189,7 +189,8 @@ namespace Apply
 			auto* base = a_actor->GetActorBase();
 			const bool bFemale = base && base->GetSex() == RE::SEX::kFemale;
 			const bool bHead = a_part == Scan::SkinPart::kHead || a_part == Scan::SkinPart::kMouth;
-			const auto uv = BodyTypes::UvOf(bHead ? Scan::SkinPart::kHead : Scan::SkinPart::kBody, bHead ? BodyTypes::HeadPathOf(a_actor) : BodyTypes::BodyPathOf(a_actor), bFemale);
+			const auto uv = a_part == Scan::SkinPart::kTail ? BodyTypes::UvOf(Scan::SkinPart::kTail, BodyTypes::TailPathOf(a_actor), bFemale) :
+			                                                  BodyTypes::UvOf(bHead ? Scan::SkinPart::kHead : Scan::SkinPart::kBody, bHead ? BodyTypes::HeadPathOf(a_actor) : BodyTypes::BodyPathOf(a_actor), bFemale);
 			a_data.providers.emplace_back(a_provider, Resources::TextureGeneration(a_provider, a_actor->GetFormID()));
 			std::string error;
 			auto texture = Resources::ProvidedTexture(a_provider, a_actor, Scan::SkinPartName(a_part), uv, nullptr, a_under, a_underVersion, error);
@@ -251,9 +252,19 @@ namespace Apply
 						const auto& [bEnabled, path] = a_set->GetTextures(static_cast<Scan::SkinPart>(p)).maps[m];
 						return bEnabled && !path.empty();
 					});
+					// Feet no set states a map of wear the Body's, as their mesh shares the body's texture
+					const auto statedBody = [&]() {
+						return std::ranges::any_of(a_sets, [&](const Skins::Set* a_set) {
+							const auto& [bEnabled, path] = a_set->GetTextures(Scan::SkinPart::kBody).maps[m];
+							return bEnabled && !path.empty();
+						});
+					};
 					if (bStated) {
 						std::uint64_t version = 0;
 						loaded[p][m] = Resolve(a_data, a_sets, a_sets.size(), a_actor, static_cast<Scan::SkinPart>(p), m, version);
+					} else if (static_cast<Scan::SkinPart>(p) == Scan::SkinPart::kFeet && statedBody()) {
+						std::uint64_t version = 0;
+						loaded[p][m] = Resolve(a_data, a_sets, a_sets.size(), a_actor, Scan::SkinPart::kBody, m, version);
 					}
 				}
 			}

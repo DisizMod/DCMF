@@ -111,10 +111,17 @@ namespace BodyTypes
 			return key;
 		}
 
-		const Row* HeadRow(const Config& a_config, std::string_view a_path)
+		// The rows a part's types come from: heads and tails their own, hands and feet the body's
+		const std::vector<Row>& RowsOf(const Config& a_config, Scan::SkinPart a_part)
+		{
+			return a_part == Scan::SkinPart::kHead ? a_config.heads : a_part == Scan::SkinPart::kTail ? a_config.tails : a_config.bodies;
+		}
+
+		// A head or tail row: one whose match the model's path contains
+		const Row* PathRow(const std::vector<Row>& a_rows, std::string_view a_path)
 		{
 			const auto path = Lower(a_path);
-			for (const auto& row : a_config.heads) {
+			for (const auto& row : a_rows) {
 				for (const auto& match : row.matches) {
 					if (path.find(Scan::Files::Normalize(match)) != std::string::npos) {
 						return &row;
@@ -124,16 +131,21 @@ namespace BodyTypes
 			return nullptr;
 		}
 
+		const Row* HeadRow(const Config& a_config, std::string_view a_path)
+		{
+			return PathRow(a_config.heads, a_path);
+		}
+
 		std::string HeadType(const Config& a_config, std::string_view a_path)
 		{
 			const auto* row = HeadRow(a_config, a_path);
 			return row ? row->name : std::string{};
 		}
 
-		// What vanilla's textures are painted for: the head's one layout, the body's by sex
+		// What vanilla's textures are painted for: the head's one layout, a tail no row names its own, the body's by sex
 		std::string VanillaUv(Scan::SkinPart a_part, bool a_bFemale)
 		{
-			return a_part == Scan::SkinPart::kHead ? "Vanilla" : a_bFemale ? "Vanilla Female" : "Vanilla Male";
+			return a_part == Scan::SkinPart::kHead ? "Vanilla" : a_part == Scan::SkinPart::kTail ? "Vanilla Tail" : a_bFemale ? "Vanilla Female" : "Vanilla Male";
 		}
 
 		// A body row's match with a slash is a mesh path, found anywhere in the body's own path, as a head row's are
@@ -245,15 +257,15 @@ namespace BodyTypes
 					}
 					logger::info("bodytypes: '{}' is {}{}", out.path, out.type, out.reason.empty() ? std::string{} : " -- " + out.reason);
 					g_resolutions.push_back(std::move(out));
-				} else if (model.part == Scan::SkinPart::kHead) {
-					Resolution out{ .part = Scan::SkinPart::kHead, .path = model.model };
-					if (const auto* row = HeadRow(g_config, model.model)) {
+				} else if (model.part == Scan::SkinPart::kHead || model.part == Scan::SkinPart::kTail) {
+					Resolution out{ .part = model.part, .path = model.model };
+					if (const auto* row = PathRow(RowsOf(g_config, model.part), model.model)) {
 						out.type = row->name;
 						out.uv = row->uv;
 					} else {
 						out.type = kVanilla;
-						out.uv = VanillaUv(Scan::SkinPart::kHead, model.bFemale);
-						out.reason = "no head row names this model";
+						out.uv = VanillaUv(model.part, model.bFemale);
+						out.reason = std::format("no {} row names this model", model.part == Scan::SkinPart::kHead ? "head" : "tail");
 					}
 					g_resolutions.push_back(std::move(out));
 				}
@@ -315,9 +327,13 @@ namespace BodyTypes
 			if (const auto heads = document.FindMember("heads"); heads != document.MemberEnd()) {
 				ReadRows(heads->value, read.heads);
 			}
-			logger::info("bodytypes: {} body row(s), {} head row(s) from {}", read.bodies.size(), read.heads.size(), name);
+			if (const auto tails = document.FindMember("tails"); tails != document.MemberEnd()) {
+				ReadRows(tails->value, read.tails);
+			}
+			logger::info("bodytypes: {} body row(s), {} head row(s), {} tail row(s) from {}", read.bodies.size(), read.heads.size(), read.tails.size(), name);
 			merge(config.bodies, std::move(read.bodies), name);
 			merge(config.heads, std::move(read.heads), name);
+			merge(config.tails, std::move(read.tails), name);
 		}
 		std::scoped_lock lock(g_lock);
 		g_config = std::move(config);
@@ -331,6 +347,7 @@ namespace BodyTypes
 		auto& allocator = document.GetAllocator();
 		document.AddMember("bodies", WriteRows(config.bodies, allocator), allocator);
 		document.AddMember("heads", WriteRows(config.heads, allocator), allocator);
+		document.AddMember("tails", WriteRows(config.tails, allocator), allocator);
 		rapidjson::StringBuffer buffer;
 		rapidjson::PrettyWriter writer(buffer);
 		document.Accept(writer);
@@ -359,7 +376,7 @@ namespace BodyTypes
 	{
 		std::scoped_lock lock(g_lock);
 		std::vector<std::string> out{ std::string(kVanilla) };
-		for (const auto& row : a_part == Scan::SkinPart::kHead ? g_config.heads : g_config.bodies) {
+		for (const auto& row : RowsOf(g_config, a_part)) {
 			// The vanilla row holds vanilla's mouths; vanilla is offered once
 			if (!SameName(row.name, kVanilla)) {
 				out.push_back(row.name);
@@ -372,13 +389,13 @@ namespace BodyTypes
 	{
 		std::scoped_lock lock(g_lock);
 		std::vector<std::string> out;
-		if (a_part == Scan::SkinPart::kHead) {
+		if (a_part == Scan::SkinPart::kHead || a_part == Scan::SkinPart::kTail) {
 			out.push_back(VanillaUv(a_part, true));
 		} else {
 			out.push_back(VanillaUv(a_part, true));
 			out.push_back(VanillaUv(a_part, false));
 		}
-		for (const auto& row : a_part == Scan::SkinPart::kHead ? g_config.heads : g_config.bodies) {
+		for (const auto& row : RowsOf(g_config, a_part)) {
 			if (!row.uv.empty() && std::ranges::none_of(out, [&](const std::string& a_uv) { return SameName(a_uv, row.uv); })) {
 				out.push_back(row.uv);
 			}
@@ -393,7 +410,7 @@ namespace BodyTypes
 		return g_resolutions;
 	}
 
-	std::string BodyPathOf(RE::Actor* a_actor)
+	std::string SkinPathOf(RE::Actor* a_actor, RE::BGSBipedObjectForm::BipedObjectSlot a_slot)
 	{
 		auto* base = a_actor ? a_actor->GetActorBase() : nullptr;
 		auto* race = a_actor ? a_actor->GetRace() : nullptr;
@@ -403,13 +420,23 @@ namespace BodyTypes
 		}
 		const auto sex = base->GetSex() == RE::SEX::kFemale ? 1 : 0;
 		for (const auto* addon : skin->armorAddons) {
-			if (addon && addon->HasPartOf(RE::BGSBipedObjectForm::BipedObjectSlot::kBody) && addon->IsValidRace(race)) {
+			if (addon && addon->HasPartOf(a_slot) && addon->IsValidRace(race)) {
 				if (auto model = MeshPath(addon->bipedModels[sex].GetModel()); !model.empty()) {
 					return model;
 				}
 			}
 		}
 		return {};
+	}
+
+	std::string BodyPathOf(RE::Actor* a_actor)
+	{
+		return SkinPathOf(a_actor, RE::BGSBipedObjectForm::BipedObjectSlot::kBody);
+	}
+
+	std::string TailPathOf(RE::Actor* a_actor)
+	{
+		return SkinPathOf(a_actor, RE::BGSBipedObjectForm::BipedObjectSlot::kTail);
 	}
 
 	std::string HeadPathOf(RE::Actor* a_actor)
@@ -440,10 +467,10 @@ namespace BodyTypes
 	std::string TypeOf(Scan::SkinPart a_part, std::string_view a_path)
 	{
 		std::scoped_lock lock(g_lock);
-		if (a_part == Scan::SkinPart::kHead) {
-			// Straight from the rows: an NPC's own face part need not be one the scan listed
-			const auto type = HeadType(g_config, a_path);
-			return type.empty() ? std::string(kVanilla) : type;
+		if (a_part == Scan::SkinPart::kHead || a_part == Scan::SkinPart::kTail) {
+			// Straight from the rows: an NPC's own face part or tail need not be one the scan listed
+			const auto* row = PathRow(RowsOf(g_config, a_part), a_path);
+			return row ? row->name : std::string(kVanilla);
 		}
 		EnsureResolvedLocked();
 		const auto it = std::ranges::find_if(g_resolutions, [&](const Resolution& a_resolution) { return a_resolution.part == a_part && a_resolution.path == a_path; });
@@ -493,7 +520,7 @@ namespace BodyTypes
 			return {};
 		};
 
-		if (a_part == Scan::SkinPart::kHead || a_part == Scan::SkinPart::kBody) {
+		if (a_part == Scan::SkinPart::kHead || a_part == Scan::SkinPart::kBody || a_part == Scan::SkinPart::kTail) {
 			if (auto model = resolvedTo(a_part); !model.empty()) {
 				return model;
 			}
@@ -540,8 +567,8 @@ namespace BodyTypes
 	std::string UvOf(Scan::SkinPart a_part, std::string_view a_path, bool a_bFemale)
 	{
 		std::scoped_lock lock(g_lock);
-		if (a_part == Scan::SkinPart::kHead) {
-			const auto* row = HeadRow(g_config, a_path);
+		if (a_part == Scan::SkinPart::kHead || a_part == Scan::SkinPart::kTail) {
+			const auto* row = PathRow(RowsOf(g_config, a_part), a_path);
 			return row && !row->uv.empty() ? row->uv : VanillaUv(a_part, a_bFemale);
 		}
 		EnsureResolvedLocked();

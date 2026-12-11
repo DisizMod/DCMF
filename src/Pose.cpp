@@ -1,5 +1,6 @@
 #include "Pose.h"
 
+#include "Actors.h"
 #include "Settings.h"
 #include "apply/Bone.h"
 #include "apply/Entries.h"
@@ -64,6 +65,7 @@ namespace Pose
 		std::optional<RE::NiPoint3> TargetPoint(RE::Actor* a_actor, const Apply::PoseSample& a_sample)
 		{
 			RE::TESObjectREFR* ref = nullptr;
+			RE::ActorPtr detector;  // the nearest one detecting it, held past its list
 			switch (a_sample.target) {
 			case Apply::PoseSample::Target::kCamera:
 				if (auto* camera = RE::Main::WorldRootCamera()) {
@@ -75,6 +77,19 @@ namespace Pose
 				break;
 			case Apply::PoseSample::Target::kForm:
 				ref = a_sample.form ? RE::TESForm::LookupByID<RE::TESObjectREFR>(a_sample.form) : nullptr;
+				break;
+			case Apply::PoseSample::Target::kDetectedBy:
+				{
+					float nearest = (std::numeric_limits<float>::max)();
+					for (const auto& one : Actors::Detection(a_actor, true)) {
+						const float distance = one->GetPosition().GetDistance(a_actor->GetPosition());
+						if (one->Is3DLoaded() && distance < nearest) {
+							nearest = distance;
+							detector = one;
+						}
+					}
+					ref = detector.get();
+				}
 				break;
 			case Apply::PoseSample::Target::kEngine:
 			default:
@@ -268,7 +283,7 @@ namespace Pose
 
 	std::vector<std::string> Targets()
 	{
-		return { "Engine", "Camera", "Player", "Form" };
+		return { "Engine", "Camera", "Player", "Form", "Detected by" };
 	}
 
 	std::string_view TargetName(Apply::PoseSample::Target a_target)
@@ -280,6 +295,8 @@ namespace Pose
 			return "Player"sv;
 		case Apply::PoseSample::Target::kForm:
 			return "Form"sv;
+		case Apply::PoseSample::Target::kDetectedBy:
+			return "Detected by"sv;
 		case Apply::PoseSample::Target::kEngine:
 		default:
 			return "Engine"sv;
@@ -288,7 +305,7 @@ namespace Pose
 
 	Apply::PoseSample::Target TargetOf(std::string_view a_name)
 	{
-		for (const auto target : { Apply::PoseSample::Target::kEngine, Apply::PoseSample::Target::kCamera, Apply::PoseSample::Target::kPlayer, Apply::PoseSample::Target::kForm }) {
+		for (const auto target : { Apply::PoseSample::Target::kEngine, Apply::PoseSample::Target::kCamera, Apply::PoseSample::Target::kPlayer, Apply::PoseSample::Target::kForm, Apply::PoseSample::Target::kDetectedBy }) {
 			if (TargetName(target) == a_name) {
 				return target;
 			}

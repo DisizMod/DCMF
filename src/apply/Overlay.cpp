@@ -5,6 +5,7 @@
 #include "BodyTypes.h"
 #include "Entries.h"
 #include "ModRegistry.h"
+#include "OverlayTransform.h"
 #include "RegisteredMods.h"
 #include "Resources.h"
 #include "Settings.h"
@@ -599,7 +600,14 @@ namespace Apply
 				*shader->emissiveColor = glow ? RE::NiColor{ glow->red, glow->green, glow->blue } : RE::NiColor{ 0.f, 0.f, 0.f };
 			}
 			shader->emissiveMult = glowStrength ? glowStrength->value : 1.f;
-
+			const auto valueOf = [&](std::uint32_t a_index) {
+				const auto* sample = NumberAt(a_numbers, a_index);
+				return sample ? sample->value : 0.f;
+			};
+			const auto* progress = NumberAt(a_numbers, a_layer.revealProgress);
+			const auto* scale = NumberAt(a_numbers, a_layer.scale);
+			OverlayTransform::Write(a_layer, static_cast<std::uint32_t>((std::max)(valueOf(a_layer.target), 0.f)), valueOf(a_layer.rotation), valueOf(a_layer.offsetX), valueOf(a_layer.offsetY), scale ? scale->value : 1.f,
+				static_cast<std::uint32_t>((std::max)(valueOf(a_layer.revealType), 0.f)), progress ? progress->value : 1.f);
 		}
 
 		// The providers the layers draw from told who started or stopped drawing them, and updated for an actor drawing them
@@ -654,6 +662,19 @@ namespace Apply
 					if (!provider->empty() && texture && !std::ranges::any_of(out, [&](const Provided& a_seen) { return a_seen.texture == texture; })) {
 						out.push_back({ *provider, label, texture, part, UvFor(actor, part) });
 					}
+				}
+			}
+		});
+		return out;
+	}
+
+	std::vector<Overlay::Moved> Overlay::MovedSurfaces(ActorState::State& a_state)
+	{
+		std::vector<Moved> out;
+		a_state.overlay.With([&](OverlayData& a_data) {
+			for (const auto& layer : a_data.layers) {
+				if (auto* view = OverlayTransform::SurfaceOf(layer)) {
+					out.push_back({ std::format("{} on {}", layer.item, NameOf(layer.skin.get())), view, OverlayTransform::DebugOf(layer) });
 				}
 			}
 		});
@@ -797,13 +818,28 @@ namespace Apply
 					const auto tint = entries.Require(Kind::kOverlay, std::format("{}.tint", entry.name));
 					const auto glow = entries.Require(Kind::kOverlay, std::format("{}.glow", entry.name));
 					const auto glowStrength = entries.Require(Kind::kOverlay, std::format("{}.glowstrength", entry.name));
-					if (!alpha.IsValid() || !tint.IsValid() || !glow.IsValid() || !glowStrength.IsValid()) {
+					const auto rotation = entries.Require(Kind::kOverlay, std::format("{}.rotation", entry.name));
+					const auto offsetX = entries.Require(Kind::kOverlay, std::format("{}.offsetx", entry.name));
+					const auto offsetY = entries.Require(Kind::kOverlay, std::format("{}.offsety", entry.name));
+					const auto scale = entries.Require(Kind::kOverlay, std::format("{}.scale", entry.name));
+					const auto target = entries.Require(Kind::kOverlay, std::format("{}.target", entry.name));
+					const auto revealType = entries.Require(Kind::kOverlay, std::format("{}.revealtype", entry.name));
+					const auto revealProgress = entries.Require(Kind::kOverlay, std::format("{}.revealprogress", entry.name));
+					if (!alpha.IsValid() || !tint.IsValid() || !glow.IsValid() || !glowStrength.IsValid() || !rotation.IsValid() || !offsetX.IsValid() || !offsetY.IsValid() || !scale.IsValid() || !target.IsValid() ||
+						!revealType.IsValid() || !revealProgress.IsValid()) {
 						continue;
 					}
 					layer.alpha = alpha.GetIndex();
 					layer.tint = tint.GetIndex();
 					layer.glow = glow.GetIndex();
 					layer.glowStrength = glowStrength.GetIndex();
+					layer.rotation = rotation.GetIndex();
+					layer.offsetX = offsetX.GetIndex();
+					layer.offsetY = offsetY.GetIndex();
+					layer.scale = scale.GetIndex();
+					layer.target = target.GetIndex();
+					layer.revealType = revealType.GetIndex();
+					layer.revealProgress = revealProgress.GetIndex();
 					if (!Build(layer, actor, slot->GetPart(), *texture, skin, error)) {
 						if (error != a_data.lastError) {
 							// Said once per reason; the build is tried again each frame, a body being re-equipped is back within a few

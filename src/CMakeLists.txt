@@ -39,6 +39,7 @@ add_commonlibsse_plugin(DCMF
     apply/RaceMenuMorphs.cpp
     apply/Material.cpp
     apply/Overlay.cpp
+    apply/OverlayTransform.cpp
     apply/PluginChannel.cpp
     apply/DynamicData.cpp
     apply/Skin.cpp
@@ -46,6 +47,7 @@ add_commonlibsse_plugin(DCMF
     BaseChannels.cpp
     BaseTriggers.cpp
     Hook.cpp
+    Camera.cpp
     Program.cpp
     Scheduler.cpp
     Resolve.cpp

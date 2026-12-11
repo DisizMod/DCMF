@@ -3,8 +3,10 @@
 
 #include "ActorState.h"
 #include "apply/Applier.h"
+#include "Camera.h"
 #include "Scheduler.h"
 #include "Timing.h"
+#include "UI/UIManager.h"
 
 #include <format>
 #include <optional>
@@ -25,6 +27,7 @@ namespace Hook
 		{
 			g_original();
 			Resources::SetMainThread();
+			Camera::Update(UI::UIManager::GetSingleton().GetShowMain(), UI::UIManager::GetSingleton().GetRefrToEvaluate());
 
 			// The wall clock rather than the game's delta: conditions ask about AI state,
 			// which does not slow with the world, and a paused menu still has to blend.

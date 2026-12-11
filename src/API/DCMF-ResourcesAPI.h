@@ -160,7 +160,7 @@ namespace DCMF_API::Resources
 		/// The texture for an actor's skin part, painted for the UV layout named, asked on the main thread as what uses
 		/// it is built and after InvalidateTexture. DCMF holds its own reference to it.
 		/// </summary>
-		/// <param name="a_part">"Head", "Body", "Hands", "Feet" or "Penis"</param>
+		/// <param name="a_part">"Head", "Body", "Hands", "Feet", "Penis" or "Tail"</param>
 		/// <param name="a_uv">The layout, as body types name it; hands and feet are painted for the body's</param>
 		/// <param name="a_geometry">The skin shape it draws over, an overlay's; nullptr where it goes on every skin shape of the part</param>
 		/// <param name="a_under">A skin set's: the texture the slot holds without it, the part's own under an Overwrite row, what the

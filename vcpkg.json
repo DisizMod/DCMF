@@ -22,6 +22,8 @@
     "toml11",
     "xbyak",
     "minhook",
+    "zlib",
+    "lz4",
     {
       "name": "imgui",
       "features": [

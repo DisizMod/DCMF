@@ -3,6 +3,7 @@
 #include "ActorProperty.h"
 #include "HeadPart.h"
 #include "Mfg.h"
+#include "OverlayTransform.h"
 #include "Material.h"
 #include "scan/Scan.h"
 
@@ -244,7 +245,7 @@ namespace Apply
 			const std::string part = segment == "gaze"sv ? "eyes" : std::string(segment);
 			add("mode", "Mode", segment == "gaze"sv ? "Engine leaves the eyes to the game, Fixed holds the angles, Track looks at the target, Offset adds the angles to where the game looks." : "Offset adds the angles to the animation, Fixed holds them, Track turns toward the target, Released leaves the bones to the animation and other mods.",
 				ValueType::kMode, 0.f, 1.f, 0.f, std::move(modes));
-			add("target", "Target", "What Track looks at: the engine's own target, the camera, the player or a chosen reference.", ValueType::kMode, 0.f, 1.f, 0.f, { "Engine", "Camera", "Player", "Form" });
+			add("target", "Target", "What Track looks at: the engine's own target, the camera, the player, a chosen reference or the nearest actor that detects this one.", ValueType::kMode, 0.f, 1.f, 0.f, { "Engine", "Camera", "Player", "Form", "Detected by" });
 			add("form", "Form", "The reference Track looks at when the target is Form.", ValueType::kForm);
 			add("targetBone", "Target bone", "The bone on the target to look at; its eyes when empty.", ValueType::kText);
 			add("headTail", "Head/tail value", "Where on the target bone to look, from its head (0) to its tail (1).", ValueType::kNumber, 0.f, 1.f, 0.f);
@@ -386,14 +387,23 @@ namespace Apply
 			const char* suffix;
 			const char* display;
 			ValueType type;
+			float low;
 			float high;
 			float start;
 			const char* description;
+			const std::vector<std::string>& (*modes)() = nullptr;
 		};
 
-		constexpr std::array kSlotSubs{ SlotSub{ "", "Overlay", ValueType::kReference, 1.f, 0.f, "Which overlay of the slot's pool is shown." }, SlotSub{ ".alpha", "Alpha", ValueType::kNumber, 1.f, 1.f, "How opaque the overlay is." },
-			SlotSub{ ".tint", "Tint", ValueType::kColour, 1.f, 0.f, "Tints the overlay." }, SlotSub{ ".glow", "Glow", ValueType::kColour, 1.f, 0.f, "The overlay's glow colour." },
-			SlotSub{ ".glowstrength", "Glow strength", ValueType::kNumber, 20.f, 1.f, "How strongly the overlay glows." } };
+		constexpr std::array kSlotSubs{ SlotSub{ "", "Overlay", ValueType::kReference, 0.f, 1.f, 0.f, "Which overlay of the slot's pool is shown." }, SlotSub{ ".alpha", "Alpha", ValueType::kNumber, 0.f, 1.f, 1.f, "How opaque the overlay is." },
+			SlotSub{ ".tint", "Tint", ValueType::kColour, 0.f, 1.f, 0.f, "Tints the overlay." }, SlotSub{ ".glow", "Glow", ValueType::kColour, 0.f, 1.f, 0.f, "The overlay's glow colour." },
+			SlotSub{ ".glowstrength", "Glow strength", ValueType::kNumber, 0.f, 20.f, 1.f, "How strongly the overlay glows." },
+			SlotSub{ ".target", "Transformation target", ValueType::kMode, 0.f, 0.f, 0.f, "Where the overlay is projected from: a ray out from this part's bones finds its place on the skin. Root keeps it where it was painted at no offset; None leaves it there and the rotation and offsets do nothing.", &OverlayTransform::TargetNames },
+			SlotSub{ ".rotation", "Rotation", ValueType::kNumber, -180.f, 180.f, 0.f, "Turns the overlay round its centre, in degrees." },
+			SlotSub{ ".offsetx", "Offset X", ValueType::kNumber, -180.f, 180.f, 0.f, "Turns the ray round the transformation target, in degrees; 0 is the body's front, on Root where the overlay was painted." },
+			SlotSub{ ".offsety", "Offset Y", ValueType::kNumber, -50.f, 50.f, 0.f, "Moves the ray along the transformation target, in cm from its middle; towards the hand, foot, fingers, toes or head is positive, on Root up from where the overlay was painted." },
+			SlotSub{ ".scale", "Scale", ValueType::kNumber, 0.f, 4.f, 1.f, "Scales the overlay from its centre, along the skin." },
+			SlotSub{ ".revealtype", "Reveal type", ValueType::kMode, 0.f, 0.f, 0.f, "How the overlay appears as the reveal progress rises: swept in from a side, or from its centre out.", &OverlayTransform::RevealNames },
+			SlotSub{ ".revealprogress", "Reveal progress", ValueType::kNumber, 0.f, 1.f, 1.f, "How far the reveal has gone: 0 shows none of the overlay, 1 all of it." } };
 	}
 
 	void Entries::AddOverlaySlot(std::string_view a_name)
@@ -413,10 +423,15 @@ namespace Apply
 			entry.description = sub.description;
 			entry.group = a_name;
 			entry.type = sub.type;
+			entry.low = sub.low;
 			entry.high = sub.high;
 			entry.start = sub.start;
-			if (sub.type == ValueType::kNumber) {
-				entry.neutral = -1.f;  // no value means not driven; every real value is
+			if (sub.type == ValueType::kMode) {
+				entry.modes = sub.modes();
+				entry.high = static_cast<float>(entry.modes.size() - 1);
+			}
+			if (sub.type == ValueType::kNumber || sub.type == ValueType::kMode) {
+				entry.neutral = sub.low - 1.f;  // no value means not driven; every real value is
 			}
 			Add(Kind::kOverlay, std::move(entry));
 		}

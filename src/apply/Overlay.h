@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Applier.h"
+#include "OverlayTransform.h"
 #include "scan/Scan.h"
 
 namespace Apply
@@ -27,6 +28,15 @@ namespace Apply
 			std::string uv;
 		};
 		[[nodiscard]] static std::vector<Provided> ProvidedTextures(ActorState::State& a_state);
+		// TODO: drop once the transform works in game
+		// For the panel: each moved layer's own surface as flattened, with the layer's overlay and the skin shape it covers
+		struct Moved
+		{
+			std::string label;
+			void* view = nullptr;
+			std::optional<OverlayTransform::DebugShape> shape;
+		};
+		[[nodiscard]] static std::vector<Moved> MovedSurfaces(ActorState::State& a_state);
 
 		// What "RaceMenu" stands for in the draw order: every RaceMenu overlay, in RaceMenu's own order
 		static constexpr auto kRaceMenu = "RaceMenu"sv;

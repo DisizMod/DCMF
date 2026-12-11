@@ -219,7 +219,8 @@
       "name": "COtR",
       "uv": "COtR",
       "matches": [
-        "!cor/head/"
+        "!cor/head/",
+        "cotr/head/FemaleHead.nif"
       ],
       "mouth": [
         "00DZB_FemaleMouth",
@@ -230,7 +231,8 @@
       "name": "COtR Male",
       "uv": "COtR Male",
       "matches": [
-        "!cor_male/head/"
+        "!cor_male/head/",
+        "cotr/head/MaleHead.nif"
       ],
       "mouth": [
         "00DZB_MaleMouthHumanoid"
@@ -256,6 +258,22 @@
       "mouth": [
         "FemaleMouthArgonian",
         "MaleMouthArgonian"
+      ]
+    }
+  ],
+  "tails": [
+    {
+      "name": "Argonian",
+      "uv": "Argonian Tail",
+      "matches": [
+        "tailargonian.nif"
+      ]
+    },
+    {
+      "name": "Khajiit",
+      "uv": "Khajiit Tail",
+      "matches": [
+        "tailkhajiit.nif"
       ]
     }
   ]

@@ -1,6 +1,7 @@
 #include "AnimationGraph.h"
 #include "AnimationPlay.h"
 #include "BodyTypes.h"
+#include "Camera.h"
 #include "Hook.h"
 #include "apply/Applier.h"
 #include "apply/Cbpc.h"
@@ -44,8 +45,11 @@ void MessageHandler(SKSE::MessagingInterface::Message* a_msg)
 		ClipPlayer::Install();
 		AnimationGraph::Install();
 		AnimationPlay::Install();
+		Camera::Install();
 		BodyTypes::Load();
+		// The game waits at data loaded until the scan is done, as OAR does for its own
 		Scan::Scanner::GetSingleton().Start();
+		Scan::Scanner::GetSingleton().Wait();
 		break;
 	case SKSE::MessagingInterface::kPreLoadGame:
 		DialoguePlay::ReadSave(std::string_view(static_cast<const char*>(a_msg->data), a_msg->dataLen));
