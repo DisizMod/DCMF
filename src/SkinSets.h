@@ -13,13 +13,14 @@
 // author's to condition on; a part or a map left off is the actor's own
 namespace Skins
 {
-	// The four maps of a skin part, in the order the applier holds them
+	// The maps of a skin part, in the order the applier holds them
 	enum class Map : std::uint8_t
 	{
 		kDiffuse,
 		kNormal,      // _msn
 		kSpecular,    // _s
 		kSubsurface,  // _sk
+		kTint,        // the skin tone by texel; a body part given one is drawn with the face's material
 
 		kTotal
 	};

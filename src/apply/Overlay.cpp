@@ -9,6 +9,7 @@
 #include "RegisteredMods.h"
 #include "Resources.h"
 #include "Settings.h"
+#include "Skin.h"
 
 namespace Apply
 {
@@ -26,6 +27,12 @@ namespace Apply
 		{
 			auto* shader = ShaderOf(a_geometry);
 			return shader ? static_cast<RE::BSLightingShaderMaterialBase*>(shader->material) : nullptr;
+		}
+
+		// A shape that takes the actor's skin tone, by its own material or by a tint map
+		bool IsSkinTone(RE::BSGeometry* a_geometry, RE::BSLightingShaderMaterialBase* a_material)
+		{
+			return a_material->GetFeature() == RE::BSShaderMaterial::Feature::kFaceGenRGBTint || Skin::TintMappedTone(a_geometry);
 		}
 
 		bool Under(const RE::NiAVObject* a_object, const RE::NiAVObject* a_ancestor)
@@ -203,7 +210,7 @@ namespace Apply
 						return;
 					}
 					auto* material = MaterialOf(geometry);
-					if (!material || !geometry->GetGeometryRuntimeData().skinInstance || material->GetFeature() != RE::BSShaderMaterial::Feature::kFaceGenRGBTint) {
+					if (!material || !geometry->GetGeometryRuntimeData().skinInstance || !IsSkinTone(geometry, material)) {
 						return;
 					}
 					auto* triShape = geometry->AsTriShape();
@@ -261,7 +268,7 @@ namespace Apply
 				if (auto* geometry = a_object->AsGeometry()) {
 					auto* material = MaterialOf(geometry);
 					if (geometry != a_skin && !IsOverlayName(NameOf(a_object)) && material && geometry->GetGeometryRuntimeData().skinInstance &&
-						material->GetFeature() == RE::BSShaderMaterial::Feature::kFaceGenRGBTint && DiffusePathOf(geometry) == diffuse && !std::ranges::contains(a_others, geometry) && !std::ranges::contains(found, geometry)) {
+						IsSkinTone(geometry, material) && DiffusePathOf(geometry) == diffuse && !std::ranges::contains(a_others, geometry) && !std::ranges::contains(found, geometry)) {
 						found.push_back(geometry);
 					}
 					return;
@@ -435,6 +442,7 @@ namespace Apply
 			shader->SetFlags(Flag::kDynamicDecal, false);
 			shader->SetFlags(Flag::kOwnEmit, true);
 			shader->SetFlags(Flag::kFaceGenRGBTint, true);
+			shader->SetFlags(Flag::kFace, false);  // a skin a tint map drew as a face carries it
 			shader->SetFlags(Flag::kZBufferWrite, true);
 			shader->SetFlags(Flag::kAssumeShadowmask, true);  // without it a blended pass misses shadow-casting lights
 

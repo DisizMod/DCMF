@@ -16,5 +16,8 @@ namespace Apply
 
 		// What the worn set's providers gave the actor, as an overlay's are listed
 		[[nodiscard]] static std::vector<Overlay::Provided> ProvidedTextures(ActorState::State& a_state);
+
+		// A skin shape whose tone a tint map took over: the face's material stands in for the skin tone's; the tone it had
+		[[nodiscard]] static std::optional<RE::NiColor> TintMappedTone(const RE::NiAVObject* a_geometry);
 	};
 }

@@ -35,9 +35,10 @@ namespace Apply
 			return name.find("[Ovl") != std::string_view::npos || name.find("[SOvl") != std::string_view::npos || name.starts_with(Overlay::kNodePrefix);
 		}
 
-		// The material's slot for a map: the skin's four on the base, the face's subsurface on its own material; its FaceGen bake is the tint, left alone
-		RE::NiPointer<RE::NiSourceTexture>* SlotOf(RE::BSLightingShaderMaterialBase* a_material, bool a_bFace, Skins::Map a_map)
+		// The material's slot for a map: the skin's four on the base, the face material's subsurface and tint on its own; a skin's tone has no slot
+		RE::NiPointer<RE::NiSourceTexture>* SlotOf(RE::BSLightingShaderMaterialBase* a_material, Skins::Map a_map)
 		{
+			const bool bFace = a_material->GetFeature() == RE::BSShaderMaterial::Feature::kFaceGen;
 			switch (a_map) {
 			case Skins::Map::kDiffuse:
 				return &a_material->diffuseTexture;
@@ -46,7 +47,9 @@ namespace Apply
 			case Skins::Map::kSpecular:
 				return &a_material->specularBackLightingTexture;
 			case Skins::Map::kSubsurface:
-				return a_bFace ? &static_cast<RE::BSLightingShaderMaterialFacegen*>(a_material)->subsurfaceTexture : &a_material->rimSoftLightingTexture;
+				return bFace ? &static_cast<RE::BSLightingShaderMaterialFacegen*>(a_material)->subsurfaceTexture : &a_material->rimSoftLightingTexture;
+			case Skins::Map::kTint:
+				return bFace ? &static_cast<RE::BSLightingShaderMaterialFacegen*>(a_material)->tintTexture : nullptr;
 			default:
 				return nullptr;
 			}
@@ -97,7 +100,7 @@ namespace Apply
 			const auto hold = [&](SkinTarget& a_target) {
 				auto* material = MaterialOf(a_target.geometry.get());
 				for (std::size_t m = 0; m < kMaps; ++m) {
-					if (auto* slot = material ? SlotOf(material, a_target.bFace, static_cast<Skins::Map>(m)) : nullptr) {
+					if (auto* slot = material ? SlotOf(material, static_cast<Skins::Map>(m)) : nullptr) {
 						a_target.own[m] = *slot;
 					}
 				}
@@ -111,7 +114,7 @@ namespace Apply
 					// The slot's skin: shapes whose shader takes the actor's skin tone; 3BA's genitals, with their own texture, do not
 					auto* material = MaterialOf(geometry);
 					auto* shader = netimmerse_cast<RE::BSLightingShaderProperty*>(geometry->GetGeometryRuntimeData().shaderProperty.get());
-					if (!material || !shader || IsOverlayName(a_object) || !shader->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kFaceGenRGBTint)) {
+					if (!material || !shader || IsOverlayName(a_object) || !(shader->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kFaceGenRGBTint) || Skin::TintMappedTone(geometry))) {
 						return;
 					}
 					SkinTarget target;
@@ -183,6 +186,85 @@ namespace Apply
 			return loaded;
 		}
 
+		// Marks a skin shape drawn with the face's material for a tint map; its value the tone it had, packed 0xRRGGBB
+		constexpr auto kTintMapped = "DCMF Tint Map"sv;
+		// The detail map vanilla heads wear, which leaves the colour as it is
+		constexpr auto kBlankDetail = "actors\\character\\female\\blankdetailmap.dds"sv;
+
+		RE::BSLightingShaderProperty* ShaderOf(RE::BSGeometry* a_geometry)
+		{
+			auto& runtime = a_geometry->GetGeometryRuntimeData();
+			return runtime.shaderProperty ? netimmerse_cast<RE::BSLightingShaderProperty*>(runtime.shaderProperty.get()) : nullptr;
+		}
+
+		// A material of a_feature with a_from's base members given to the shader, which copies it, and its passes rebuilt; a_from is gone after
+		RE::BSLightingShaderMaterialBase* Give(RE::BSLightingShaderProperty* a_shader, RE::BSShaderMaterial::Feature a_feature, RE::BSLightingShaderMaterialBase* a_from)
+		{
+			auto* material = RE::BSLightingShaderMaterialBase::CreateMaterial(a_feature);
+			if (!material) {
+				return nullptr;
+			}
+			material->CopyBaseMembers(a_from);
+			a_shader->SetMaterial(material, true);
+			// CreateMaterial takes it from the thread's scrap heap, so it goes back there
+			material->~BSLightingShaderMaterialBase();
+			RE::MemoryManager::GetSingleton()->GetThreadScrapHeap()->Deallocate(material);
+			a_shader->lastRenderPassState = (std::numeric_limits<std::int32_t>::max)();
+			return static_cast<RE::BSLightingShaderMaterialBase*>(a_shader->material);
+		}
+
+		// A skin shape handed to a tint map: drawn with the face's material, which reads its tint by texel; the tone kept to go back to
+		void MapTint(RE::BSGeometry* a_geometry)
+		{
+			using Feature = RE::BSShaderMaterial::Feature;
+			auto* shader = ShaderOf(a_geometry);
+			auto* material = shader ? static_cast<RE::BSLightingShaderMaterialBase*>(shader->material) : nullptr;
+			if (!material || material->GetFeature() != Feature::kFaceGenRGBTint) {
+				return;
+			}
+			auto detail = Load(std::string(kBlankDetail));
+			if (!detail) {
+				logger::error("skin: '{}' would not load, so no tint map is worn", kBlankDetail);
+				return;
+			}
+			const auto tone = static_cast<RE::BSLightingShaderMaterialFacegenTint*>(material)->tintColor;
+			const auto subsurface = material->rimSoftLightingTexture;
+			auto* face = static_cast<RE::BSLightingShaderMaterialFacegen*>(Give(shader, Feature::kFaceGen, material));
+			if (!face) {
+				logger::error("skin: no face material could be made for '{}'", a_geometry->name.c_str());
+				return;
+			}
+			face->subsurfaceTexture = subsurface;
+			face->detailTexture = detail;
+			// The technique follows the flags, so they say face as a head's do
+			shader->SetFlags(RE::BSShaderProperty::EShaderPropertyFlag8::kFaceGenRGBTint, false);
+			shader->SetFlags(RE::BSShaderProperty::EShaderPropertyFlag8::kFace, true);
+			const auto byte = [](float a_value) { return static_cast<std::int32_t>(std::lround(std::clamp(a_value, 0.f, 1.f) * 255.f)); };
+			a_geometry->AddExtraData(RE::NiIntegerExtraData::Create(kTintMapped, (byte(tone.red) << 16) | (byte(tone.green) << 8) | byte(tone.blue)));
+		}
+
+		// The skin's own material back, with the tone it had
+		void UnmapTint(RE::BSGeometry* a_geometry)
+		{
+			using Feature = RE::BSShaderMaterial::Feature;
+			const auto tone = Skin::TintMappedTone(a_geometry);
+			auto* shader = ShaderOf(a_geometry);
+			auto* material = shader ? static_cast<RE::BSLightingShaderMaterialBase*>(shader->material) : nullptr;
+			if (!tone || !material || material->GetFeature() != Feature::kFaceGen) {
+				return;
+			}
+			const auto subsurface = static_cast<RE::BSLightingShaderMaterialFacegen*>(material)->subsurfaceTexture;
+			if (auto* skin = static_cast<RE::BSLightingShaderMaterialFacegenTint*>(Give(shader, Feature::kFaceGenRGBTint, material))) {
+				skin->tintColor = *tone;
+				skin->rimSoftLightingTexture = subsurface;
+				shader->SetFlags(RE::BSShaderProperty::EShaderPropertyFlag8::kFace, false);
+				shader->SetFlags(RE::BSShaderProperty::EShaderPropertyFlag8::kFaceGenRGBTint, true);
+			} else {
+				logger::error("skin: no skin material could be made for '{}' to take back its tint map", a_geometry->name.c_str());
+			}
+			a_geometry->RemoveExtraData(kTintMapped);
+		}
+
 		// A "provider:<name>" map asked of that plugin, for the part in the actor's layout
 		RE::NiPointer<RE::NiSourceTexture> Provide(SkinData& a_data, std::string_view a_provider, RE::Actor* a_actor, Scan::SkinPart a_part, Skins::Map a_map, RE::NiSourceTexture* a_under, std::uint64_t a_underVersion)
 		{
@@ -252,34 +334,37 @@ namespace Apply
 						const auto& [bEnabled, path] = a_set->GetTextures(static_cast<Scan::SkinPart>(p)).maps[m];
 						return bEnabled && !path.empty();
 					});
-					// Feet no set states a map of wear the Body's, as their mesh shares the body's texture
-					const auto statedBody = [&]() {
-						return std::ranges::any_of(a_sets, [&](const Skins::Set* a_set) {
-							const auto& [bEnabled, path] = a_set->GetTextures(Scan::SkinPart::kBody).maps[m];
-							return bEnabled && !path.empty();
-						});
-					};
 					if (bStated) {
 						std::uint64_t version = 0;
 						loaded[p][m] = Resolve(a_data, a_sets, a_sets.size(), a_actor, static_cast<Scan::SkinPart>(p), m, version);
-					} else if (static_cast<Scan::SkinPart>(p) == Scan::SkinPart::kFeet && statedBody()) {
-						std::uint64_t version = 0;
-						loaded[p][m] = Resolve(a_data, a_sets, a_sets.size(), a_actor, Scan::SkinPart::kBody, m, version);
 					}
 				}
 			}
 			for (auto& target : a_data.targets) {
+				// A skin shape given a tint map takes the face's material, which has the slot; given none, its own back
+				if (!target.bFace) {
+					if (loaded[static_cast<std::size_t>(target.part)][static_cast<std::size_t>(Skins::Map::kTint)]) {
+						MapTint(target.geometry.get());
+					} else {
+						UnmapTint(target.geometry.get());
+					}
+				}
 				auto* material = MaterialOf(target.geometry.get());
 				if (!material) {
 					continue;
 				}
 				for (std::size_t m = 0; m < kMaps; ++m) {
-					auto* slot = SlotOf(material, target.bFace, static_cast<Skins::Map>(m));
+					auto* slot = SlotOf(material, static_cast<Skins::Map>(m));
 					if (!slot) {
 						continue;
 					}
-					target.ours[m] = loaded[static_cast<std::size_t>(target.part)][m];
-					*slot = target.ours[m] ? target.ours[m] : target.own[m];
+					const auto previous = std::exchange(target.ours[m], loaded[static_cast<std::size_t>(target.part)][m]);
+					// The original back only over ours: a slot the engine filled since, as the player's FaceGen tint, is left to it
+					if (target.ours[m]) {
+						*slot = target.ours[m];
+					} else if (previous && slot->get() == previous.get()) {
+						*slot = target.own[m];
+					}
 				}
 			}
 		}
@@ -311,7 +396,7 @@ namespace Apply
 					continue;
 				}
 				for (std::size_t m = 0; m < kMaps; ++m) {
-					auto* slot = target.ours[m] ? SlotOf(material, target.bFace, static_cast<Skins::Map>(m)) : nullptr;
+					auto* slot = target.ours[m] ? SlotOf(material, static_cast<Skins::Map>(m)) : nullptr;
 					if (slot && slot->get() != target.ours[m].get() && !DerivedFromOurs(*slot, target.ours[m])) {
 						*slot = target.ours[m];
 					}
@@ -326,10 +411,13 @@ namespace Apply
 			for (auto& target : a_data.targets) {
 				auto* material = Under(target.geometry.get(), a_root) ? MaterialOf(target.geometry.get()) : nullptr;
 				for (std::size_t m = 0; m < kMaps; ++m) {
-					if (auto* slot = material && target.ours[m] ? SlotOf(material, target.bFace, static_cast<Skins::Map>(m)) : nullptr) {
+					if (auto* slot = material && target.ours[m] ? SlotOf(material, static_cast<Skins::Map>(m)) : nullptr) {
 						*slot = target.own[m];
 					}
 					target.ours[m].reset();
+				}
+				if (material && !target.bFace) {
+					UnmapTint(target.geometry.get());
 				}
 			}
 		}
@@ -398,7 +486,7 @@ namespace Apply
 				for (auto& target : a_data.targets) {
 					auto* material = MaterialOf(target.geometry.get());
 					for (std::size_t m = 0; material && m < kMaps; ++m) {
-						auto* slot = SlotOf(material, target.bFace, static_cast<Skins::Map>(m));
+						auto* slot = SlotOf(material, static_cast<Skins::Map>(m));
 						if (const auto& held = worn[static_cast<std::size_t>(target.part)][m]; slot && held) {
 							target.ours[m] = held;
 							*slot = held;
@@ -420,6 +508,16 @@ namespace Apply
 			}
 		});
 		return out;
+	}
+
+	std::optional<RE::NiColor> Skin::TintMappedTone(const RE::NiAVObject* a_geometry)
+	{
+		const auto* marker = a_geometry ? a_geometry->GetExtraData<RE::NiIntegerExtraData>(kTintMapped) : nullptr;
+		if (!marker) {
+			return std::nullopt;
+		}
+		const auto channel = [&](int a_shift) { return static_cast<float>((marker->value >> a_shift) & 0xFF) / 255.f; };
+		return RE::NiColor{ channel(16), channel(8), channel(0) };
 	}
 
 	void Skin::Apply(Pass a_pass, ActorState::State& a_state)

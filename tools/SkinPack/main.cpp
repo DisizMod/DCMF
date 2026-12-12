@@ -2869,6 +2869,19 @@ int WINAPI wWinMain(HINSTANCE a_instance, HINSTANCE, PWSTR a_command, int a_show
 		}
 		return 0;
 	}
+	// --generate: the scan with its defaults, every row with a diffuse packed, no window
+	if (std::wstring_view(a_command) == L"--generate") {
+		const auto mods = FromUtf8(GuessModsFolder());
+		auto result = Scan(mods, false, false, true, [](float, const char*) {});
+		MergeIdentical(result.rows, Contents(result.rows, [](float, const char*) {}));
+		std::erase_if(result.rows, [](const Replacer& a_row) { return std::ranges::none_of(a_row.files, [](const auto& a_part) { return !a_part[0].Empty(); }); });
+		for (auto& row : result.rows) {
+			row.bChecked = true;
+		}
+		bool bPacked = false;
+		std::ofstream(fs::temp_directory_path() / "SkinPack.generate.txt") << Generate(mods, result.rows, bPacked) << "\n";
+		return bPacked ? 0 : 1;
+	}
 	SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 	CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 	const INITCOMMONCONTROLSEX controls{ sizeof(controls), ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS };

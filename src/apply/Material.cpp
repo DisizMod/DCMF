@@ -4,6 +4,7 @@
 #include "Entries.h"
 #include "HeadPart.h"
 #include "Originals.h"
+#include "Skin.h"
 
 namespace Apply
 {
@@ -100,6 +101,12 @@ namespace Apply
 					target.tint = static_cast<RE::BSLightingShaderMaterialFacegenTint*>(material)->tintColor;
 					break;
 				case Feature::kFaceGen:
+					// A skin shape a tint map drew with the face's material is still skin, its tone the one it had
+					if (const auto tone = Skin::TintMappedTone(a_geometry)) {
+						target.kind = MaterialTarget::Kind::kSkin;
+						target.tint = *tone;
+						break;
+					}
 					target.kind = MaterialTarget::Kind::kFace;
 					break;
 				case Feature::kHairTint:

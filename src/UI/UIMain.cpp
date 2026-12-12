@@ -6468,6 +6468,7 @@ namespace UI
 								const char* hint = map == Skins::Map::kDiffuse ? "Diffuse, relative to Data/Textures..." :
 								                   map == Skins::Map::kNormal   ? "Normal map (_msn)..." :
 								                   map == Skins::Map::kSpecular ? "Specular (_s)..." :
+								                   map == Skins::Map::kTint     ? "Tint map, the skin tone by texel..." :
 								                                                  "Subsurface (_sk)...";
 								const auto& style = ImGui::GetStyle();
 								ImGui::SetNextItemWidth(UICommon::FirstColumnWidth(_firstColumnWidthPercent) - UICommon::PickerButtonWidth() - style.ItemInnerSpacing.x);

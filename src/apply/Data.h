@@ -347,8 +347,8 @@ namespace Apply
 		RE::NiPointer<RE::BSGeometry> geometry;
 		Scan::SkinPart part = Scan::SkinPart::kBody;
 		bool bFace = false;  // the FaceGen shape: its diffuse is the bake and stays
-		std::array<RE::NiPointer<RE::NiSourceTexture>, 4> own;   // diffuse, normal, specular, subsurface as found
-		std::array<RE::NiPointer<RE::NiSourceTexture>, 4> ours;  // what the set put there; null where it stated nothing
+		std::array<RE::NiPointer<RE::NiSourceTexture>, 5> own;   // diffuse, normal, specular, subsurface, tint as found
+		std::array<RE::NiPointer<RE::NiSourceTexture>, 5> ours;  // what the set put there; null where it stated nothing
 	};
 
 	struct SkinData

@@ -31,6 +31,8 @@ namespace Skins
 			return "specular"sv;
 		case Map::kSubsurface:
 			return "subsurface"sv;
+		case Map::kTint:
+			return "tint"sv;
 		default:
 			return ""sv;
 		}
