@@ -92,7 +92,7 @@ namespace Apply::RaceMenuMorphs
 
 		void Clear(RE::TESObjectREFR* a_refr)
 		{
-			if (!Settings::bPatchClearObodyMorphs || !a_refr || a_refr->IsPlayerRef() || !a_refr->As<RE::Actor>()) {
+			if (!Settings::bPatchClearObodyMorphs || !a_refr || !a_refr->As<RE::Actor>())
 				return;
 			}
 			auto* bodyMorph = Interface();
