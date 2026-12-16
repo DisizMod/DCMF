@@ -826,13 +826,13 @@ namespace Apply
 					const auto tint = entries.Require(Kind::kOverlay, std::format("{}.tint", entry.name));
 					const auto glow = entries.Require(Kind::kOverlay, std::format("{}.glow", entry.name));
 					const auto glowStrength = entries.Require(Kind::kOverlay, std::format("{}.glowstrength", entry.name));
-					const auto rotation = entries.Require(Kind::kOverlay, std::format("{}.rotation", entry.name));
-					const auto offsetX = entries.Require(Kind::kOverlay, std::format("{}.offsetx", entry.name));
-					const auto offsetY = entries.Require(Kind::kOverlay, std::format("{}.offsety", entry.name));
-					const auto scale = entries.Require(Kind::kOverlay, std::format("{}.scale", entry.name));
-					const auto target = entries.Require(Kind::kOverlay, std::format("{}.target", entry.name));
-					const auto revealType = entries.Require(Kind::kOverlay, std::format("{}.revealtype", entry.name));
-					const auto revealProgress = entries.Require(Kind::kOverlay, std::format("{}.revealprogress", entry.name));
+					const auto rotation = entries.Require(Kind::kOverlay, std::format("{}.transformation.rotation", entry.name));
+					const auto offsetX = entries.Require(Kind::kOverlay, std::format("{}.transformation.offsetx", entry.name));
+					const auto offsetY = entries.Require(Kind::kOverlay, std::format("{}.transformation.offsety", entry.name));
+					const auto scale = entries.Require(Kind::kOverlay, std::format("{}.transformation.scale", entry.name));
+					const auto target = entries.Require(Kind::kOverlay, std::format("{}.transformation.target", entry.name));
+					const auto revealType = entries.Require(Kind::kOverlay, std::format("{}.reveal.mode", entry.name));
+					const auto revealProgress = entries.Require(Kind::kOverlay, std::format("{}.reveal.progress", entry.name));
 					if (!alpha.IsValid() || !tint.IsValid() || !glow.IsValid() || !glowStrength.IsValid() || !rotation.IsValid() || !offsetX.IsValid() || !offsetY.IsValid() || !scale.IsValid() || !target.IsValid() ||
 						!revealType.IsValid() || !revealProgress.IsValid()) {
 						continue;

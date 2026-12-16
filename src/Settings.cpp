@@ -108,6 +108,7 @@ void Settings::ReadSettings()
 		}
 		ReadFloatSetting(ini, "Patches", "fPatchCbpcSkinOffset", fPatchCbpcSkinOffset);
 		ReadFloatSetting(ini, "Patches", "fPatchCbpcBreastOffset", fPatchCbpcBreastOffset);
+		ReadFloatSetting(ini, "Patches", "fPatchCbpcButtOffset", fPatchCbpcButtOffset);
 		ReadBoolSetting(ini, "Patches", "bDrawCBPCColliders", bDrawCBPCColliders);
 		ReadBoolSetting(ini, "Patches", "bPatchClearObodyMorphsChosen", bPatchClearObodyMorphsChosen);
 		if (bPatchClearObodyMorphsChosen) {
@@ -224,6 +225,7 @@ void Settings::WriteSettings()
 	ini.SetBoolValue("Patches", "bPatchCbpc", bPatchCbpc);
 	ini.SetDoubleValue("Patches", "fPatchCbpcSkinOffset", fPatchCbpcSkinOffset);
 	ini.SetDoubleValue("Patches", "fPatchCbpcBreastOffset", fPatchCbpcBreastOffset);
+	ini.SetDoubleValue("Patches", "fPatchCbpcButtOffset", fPatchCbpcButtOffset);
 	ini.SetBoolValue("Patches", "bDrawCBPCColliders", bDrawCBPCColliders);
 	ini.SetBoolValue("Patches", "bPatchClearObodyMorphsChosen", bPatchClearObodyMorphsChosen);
 	ini.SetBoolValue("Patches", "bPatchClearObodyMorphs", bPatchClearObodyMorphs);

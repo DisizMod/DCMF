@@ -5,6 +5,8 @@
 #include "scan/Tri.h"
 
 #include <array>
+#include <charconv>
+#include <format>
 #include <memory>
 #include <string>
 #include <vector>
@@ -43,16 +45,53 @@ namespace Apply
 		std::string value;
 	};
 
-	// A skin's value: the sets merged onto each other, lowest first, a line each
+	// A skin's value: the sets merged onto each other, lowest first, a line each; a row's filter after a tab, in hex
 	inline constexpr char kSkinSetSeparator = '\n';
+	inline constexpr char kSkinFilterSeparator = '\t';
+	inline constexpr std::uint32_t kSkinFilterAll = 0xFFFFFFFF;
+
+	// One set as a row takes it: the parts it may set in the low 16 bits, the maps in the high 16
+	struct SkinLayer
+	{
+		std::string name;
+		std::uint32_t filter = kSkinFilterAll;
+
+		[[nodiscard]] bool Takes(std::size_t a_part, std::size_t a_map) const { return (filter >> a_part & 1) && (filter >> (16 + a_map) & 1); }
+		[[nodiscard]] std::string Line() const { return filter == kSkinFilterAll ? name : std::format("{}{}{:08X}", name, kSkinFilterSeparator, filter); }
+		bool operator==(const SkinLayer&) const = default;
+	};
+
+	[[nodiscard]] inline std::vector<SkinLayer> SkinLayersOf(std::string_view a_value)
+	{
+		std::vector<SkinLayer> out;
+		for (const auto part : std::views::split(a_value, kSkinSetSeparator)) {
+			const std::string_view line(part.begin(), part.end());
+			if (line.empty()) {
+				continue;
+			}
+			SkinLayer layer{ std::string(line.substr(0, line.find(kSkinFilterSeparator))) };
+			if (const auto at = line.find(kSkinFilterSeparator); at != std::string_view::npos) {
+				std::from_chars(line.data() + at + 1, line.data() + line.size(), layer.filter, 16);
+			}
+			out.push_back(std::move(layer));
+		}
+		return out;
+	}
+
+	[[nodiscard]] inline std::string SkinValueOf(const std::vector<SkinLayer>& a_layers)
+	{
+		std::string value;
+		for (const auto& layer : a_layers) {
+			value += value.empty() ? layer.Line() : kSkinSetSeparator + layer.Line();
+		}
+		return value;
+	}
 
 	[[nodiscard]] inline std::vector<std::string> SkinSetsOf(std::string_view a_value)
 	{
 		std::vector<std::string> out;
-		for (const auto part : std::views::split(a_value, kSkinSetSeparator)) {
-			if (!part.empty()) {
-				out.emplace_back(part.begin(), part.end());
-			}
+		for (auto& layer : SkinLayersOf(a_value)) {
+			out.push_back(std::move(layer.name));
 		}
 		return out;
 	}

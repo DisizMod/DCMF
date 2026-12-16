@@ -135,7 +135,7 @@ namespace ClipPlayer
 			} else if (auto* toggle = dynamic_cast<Channels::SwitchChannel*>(a_row)) {
 				Put(a_out.numbers[kind], Apply::NumberSample{ a_id.GetIndex(), toggle->value->bValue ? 1.f : 0.f });
 			} else if (auto* form = dynamic_cast<Channels::FormChannel*>(a_row)) {
-				if (auto* value = form->value->form.GetValue()) {
+				if (auto* value = form->value->form.GetValue(a_context.refr)) {
 					Put(a_out.references[kind], Apply::ReferenceSample{ a_id.GetIndex(), value->GetFormID() });
 				}
 			} else if (a_entry.type == Apply::ValueType::kText || a_id.GetKind() == Apply::Kind::kSkin || a_id.GetKind() == Apply::Kind::kOverlay) {
@@ -144,18 +144,15 @@ namespace ClipPlayer
 				if (const auto name = Resolve::NameOf(a_row, a_context, &bNothing); !name.empty()) {
 					// A skin set merged goes on top of what the modifiers resolved
 					const auto* row = dynamic_cast<Channels::ReferenceChannel*>(a_row);
+					const Apply::SkinLayer layer{ name, row ? row->SkinFilter() : Apply::kSkinFilterAll };
 					auto* below = row && row->layer && row->layer->mode == Channels::LayerChannelComponent::Mode::kMerge ? SampleAt(a_out.texts[kind], a_id.GetIndex()) : nullptr;
 					if (below && !below->value.empty()) {
-						auto sets = Apply::SkinSetsOf(below->value);
-						std::erase(sets, name);
-						sets.push_back(name);
-						std::string value;
-						for (const auto& set : sets) {
-							value += value.empty() ? set : Apply::kSkinSetSeparator + set;
-						}
-						below->value = std::move(value);
+						auto layers = Apply::SkinLayersOf(below->value);
+						std::erase(layers, layer);
+						layers.push_back(layer);
+						below->value = Apply::SkinValueOf(layers);
 					} else {
-						Put(a_out.texts[kind], Apply::TextSample{ a_id.GetIndex(), name });
+						Put(a_out.texts[kind], Apply::TextSample{ a_id.GetIndex(), layer.Line() });
 					}
 				} else if (bNothing) {
 					std::erase_if(a_out.texts[kind], [&](const Apply::TextSample& a_sample) { return a_sample.index == a_id.GetIndex(); });

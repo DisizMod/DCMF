@@ -473,6 +473,7 @@ namespace Apply::Cbpc
 			float weight = 0.f;                          // the actor's, 0 to 1, between the body's two files
 			float offset = 0.f;
 			float breastOffset = 0.f;
+			float buttOffset = 0.f;
 		};
 
 		// The naked body's models, loaded once per path and kept: the fit reads them, never what the actor wears
@@ -523,7 +524,7 @@ namespace Apply::Cbpc
 				return std::nullopt;
 			}
 			FitInput input{ .actor = a_actor->GetFormID(), .weights = a_weights, .present = a_present, .weight = std::clamp(a_actor->GetWeight() / 100.f, 0.f, 1.f), .offset = Settings::fPatchCbpcSkinOffset,
-				.breastOffset = Settings::fPatchCbpcBreastOffset };
+				.breastOffset = Settings::fPatchCbpcBreastOffset, .buttOffset = Settings::fPatchCbpcButtOffset };
 			const auto skinned = [](RE::BSGeometry* a_geometry) -> RE::NiSkinInstance* {
 				auto* skin = a_geometry->GetGeometryRuntimeData().skinInstance.get();
 				auto* partition = skin ? skin->skinPartition.get() : nullptr;
@@ -794,7 +795,7 @@ namespace Apply::Cbpc
 				if (best[l].size() < kFewestVertices) {
 					continue;
 				}
-				const float offset = IsBreast(bone.node) ? a_input.breastOffset : a_input.offset;
+				const float offset = IsBreast(bone.node) ? a_input.breastOffset : std::string_view(bone.node).find("Butt") != std::string_view::npos ? a_input.buttOffset : a_input.offset;
 				fitted.push_back(bone.bCapsule ? FitCapsule(bone, best[l], offset) : FitSphere(bone, best[l], offset));
 				// A breast's sphere the biggest under its own patch, in place of one fitted to the patch's skin
 				if (IsBreast(bone.node) && breastToBone[l] && !cloud.empty()) {
@@ -963,6 +964,7 @@ namespace Apply::Cbpc
 			std::uint32_t partsGeneration = 0;
 			float offset = 0.f;
 			float breastOffset = 0.f;
+			float buttOffset = 0.f;
 			std::string body;  // the naked body's file the fit read
 			float actorWeight = -1.f;
 			std::array<bool, kLayout.size()> present{};
@@ -1104,7 +1106,7 @@ namespace Apply::Cbpc
 		// at a time, a change during it answered by the next
 		const auto body = BodyTypes::BodyPathOf(actor);
 		const float actorWeight = actor->GetWeight();
-		const bool bStale = !entry.bAsked || entry.partsGeneration != parts->generation || entry.offset != Settings::fPatchCbpcSkinOffset || entry.breastOffset != Settings::fPatchCbpcBreastOffset ||
+		const bool bStale = !entry.bAsked || entry.partsGeneration != parts->generation || entry.offset != Settings::fPatchCbpcSkinOffset || entry.breastOffset != Settings::fPatchCbpcBreastOffset || entry.buttOffset != Settings::fPatchCbpcButtOffset ||
 		                    entry.body != body || entry.actorWeight != actorWeight || !SameWeights(entry.weights, weights);
 		if (bStale && !entry.pending.valid()) {
 			if (!entry.bPresentRead || entry.presentGeneration != parts->generation) {
@@ -1120,6 +1122,7 @@ namespace Apply::Cbpc
 				entry.partsGeneration = parts->generation;
 				entry.offset = Settings::fPatchCbpcSkinOffset;
 				entry.breastOffset = Settings::fPatchCbpcBreastOffset;
+				entry.buttOffset = Settings::fPatchCbpcButtOffset;
 				entry.body = body;
 				entry.actorWeight = actorWeight;
 				entry.bAsked = true;

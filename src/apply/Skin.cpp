@@ -265,6 +265,19 @@ namespace Apply
 			a_geometry->RemoveExtraData(kTintMapped);
 		}
 
+		// A set as a row wears it, with the parts and maps the row takes
+		struct Worn
+		{
+			const Skins::Set* set;
+			SkinLayer layer;
+
+			[[nodiscard]] bool States(Scan::SkinPart a_part, std::size_t a_map) const
+			{
+				const auto& [bEnabled, path] = set->GetTextures(a_part).maps[a_map];
+				return bEnabled && !path.empty() && layer.Takes(static_cast<std::size_t>(a_part), a_map);
+			}
+		};
+
 		// A "provider:<name>" map asked of that plugin, for the part in the actor's layout
 		RE::NiPointer<RE::NiSourceTexture> Provide(SkinData& a_data, std::string_view a_provider, RE::Actor* a_actor, Scan::SkinPart a_part, Skins::Map a_map, RE::NiSourceTexture* a_under, std::uint64_t a_underVersion)
 		{
@@ -290,14 +303,14 @@ namespace Apply
 		}
 
 		// The part's map from the first a_count sets, the highest stating one, a provider handed what the sets below it give; the part's own where none states one
-		RE::NiPointer<RE::NiSourceTexture> Resolve(SkinData& a_data, const std::vector<const Skins::Set*>& a_sets, std::size_t a_count, RE::Actor* a_actor, Scan::SkinPart a_part, std::size_t a_map, std::uint64_t& a_outVersion)
+		RE::NiPointer<RE::NiSourceTexture> Resolve(SkinData& a_data, const std::vector<Worn>& a_sets, std::size_t a_count, RE::Actor* a_actor, Scan::SkinPart a_part, std::size_t a_map, std::uint64_t& a_outVersion)
 		{
 			a_outVersion = 0;
 			for (std::size_t i = a_count; i-- > 0;) {
-				const auto& [bEnabled, path] = a_sets[i]->GetTextures(a_part).maps[a_map];
-				if (!bEnabled || path.empty()) {
+				if (!a_sets[i].States(a_part, a_map)) {
 					continue;
 				}
+				const auto& path = a_sets[i].set->GetTextures(a_part).maps[a_map].path;
 				if (const auto provider = Resources::ProviderOf(path); !provider.empty()) {
 					// The version below folded with this provider's count, so a change anywhere down the stack moves it
 					std::uint64_t underVersion = 0;
@@ -307,7 +320,7 @@ namespace Apply
 				}
 				auto loaded = Load(path);
 				if (!loaded) {
-					logger::warn("skin: {:08X} '{}': {} {} '{}' would not load; the slot is left as it is", a_actor->GetFormID(), a_sets[i]->GetName(), Scan::SkinPartName(a_part), Skins::MapName(static_cast<Skins::Map>(a_map)), path);
+					logger::warn("skin: {:08X} '{}': {} {} '{}' would not load; the slot is left as it is", a_actor->GetFormID(), a_sets[i].set->GetName(), Scan::SkinPartName(a_part), Skins::MapName(static_cast<Skins::Map>(a_map)), path);
 				}
 				return loaded;
 			}
@@ -317,7 +330,7 @@ namespace Apply
 
 		// The sets' stated maps loaded and put on every target of the part, a later set's over an earlier's; a map none
 		// states gets the original back
-		void Wear(SkinData& a_data, const std::vector<const Skins::Set*>& a_sets, RE::Actor* a_actor)
+		void Wear(SkinData& a_data, const std::vector<Worn>& a_sets, RE::Actor* a_actor)
 		{
 			a_data.providers.clear();
 			a_data.given.clear();
@@ -330,10 +343,7 @@ namespace Apply
 				}
 				for (std::size_t m = 0; m < kMaps; ++m) {
 					// The part's own is only the slot's original; a map no set states is left to it
-					const bool bStated = std::ranges::any_of(a_sets, [&](const Skins::Set* a_set) {
-						const auto& [bEnabled, path] = a_set->GetTextures(static_cast<Scan::SkinPart>(p)).maps[m];
-						return bEnabled && !path.empty();
-					});
+					const bool bStated = std::ranges::any_of(a_sets, [&](const Worn& a_set) { return a_set.States(static_cast<Scan::SkinPart>(p), m); });
 					if (bStated) {
 						std::uint64_t version = 0;
 						loaded[p][m] = Resolve(a_data, a_sets, a_sets.size(), a_actor, static_cast<Scan::SkinPart>(p), m, version);
@@ -579,16 +589,16 @@ namespace Apply
 			if (a_data.applied != pick) {
 				// Each set by its name, the first mod's that defines it, merged lowest first
 				const auto sets = Skins::ListSets();
-				std::vector<const Skins::Set*> worn;
+				std::vector<Worn> worn;
 				std::string said;
-				for (const auto& name : SkinSetsOf(pick)) {
-					const auto set = std::ranges::find_if(sets, [&](const Skins::Listed& a_listed) { return a_listed.set->GetName() == name; });
+				for (auto& layer : SkinLayersOf(pick)) {
+					const auto set = std::ranges::find_if(sets, [&](const Skins::Listed& a_listed) { return a_listed.set->GetName() == layer.name; });
 					if (set == sets.end()) {
-						logger::warn("skin: {:08X} asks for '{}', which no mod defines", actor->GetFormID(), name);
+						logger::warn("skin: {:08X} asks for '{}', which no mod defines", actor->GetFormID(), layer.name);
 						continue;
 					}
-					worn.push_back(set->set);
-					said += std::format("{}'{}' from {}", said.empty() ? "" : " + ", name, set->mod);
+					said += std::format("{}'{}' from {}{}", said.empty() ? "" : " + ", layer.name, set->mod, layer.filter == kSkinFilterAll ? "" : std::format(" (filter {:08X})", layer.filter));
+					worn.push_back({ set->set, std::move(layer) });
 				}
 				if (a_data.bWritten) {
 					Restore(a_data, root);

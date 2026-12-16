@@ -397,13 +397,13 @@ namespace Apply
 		constexpr std::array kSlotSubs{ SlotSub{ "", "Overlay", ValueType::kReference, 0.f, 1.f, 0.f, "Which overlay of the slot's pool is shown." }, SlotSub{ ".alpha", "Alpha", ValueType::kNumber, 0.f, 1.f, 1.f, "How opaque the overlay is." },
 			SlotSub{ ".tint", "Tint", ValueType::kColour, 0.f, 1.f, 0.f, "Tints the overlay." }, SlotSub{ ".glow", "Glow", ValueType::kColour, 0.f, 1.f, 0.f, "The overlay's glow colour." },
 			SlotSub{ ".glowstrength", "Glow strength", ValueType::kNumber, 0.f, 20.f, 1.f, "How strongly the overlay glows." },
-			SlotSub{ ".target", "Transformation target", ValueType::kMode, 0.f, 0.f, 0.f, "Where the overlay is projected from: a ray out from this part's bones finds its place on the skin. Root keeps it where it was painted at no offset; None leaves it there and the rotation and offsets do nothing.", &OverlayTransform::TargetNames },
-			SlotSub{ ".rotation", "Rotation", ValueType::kNumber, -180.f, 180.f, 0.f, "Turns the overlay round its centre, in degrees." },
-			SlotSub{ ".offsetx", "Offset X", ValueType::kNumber, -180.f, 180.f, 0.f, "Turns the ray round the transformation target, in degrees; 0 is the body's front, on Root where the overlay was painted." },
-			SlotSub{ ".offsety", "Offset Y", ValueType::kNumber, -50.f, 50.f, 0.f, "Moves the ray along the transformation target, in cm from its middle; towards the hand, foot, fingers, toes or head is positive, on Root up from where the overlay was painted." },
-			SlotSub{ ".scale", "Scale", ValueType::kNumber, 0.f, 4.f, 1.f, "Scales the overlay from its centre, along the skin." },
-			SlotSub{ ".revealtype", "Reveal type", ValueType::kMode, 0.f, 0.f, 0.f, "How the overlay appears as the reveal progress rises: swept in from a side, or from its centre out.", &OverlayTransform::RevealNames },
-			SlotSub{ ".revealprogress", "Reveal progress", ValueType::kNumber, 0.f, 1.f, 1.f, "How far the reveal has gone: 0 shows none of the overlay, 1 all of it." } };
+			SlotSub{ ".transformation.target", "Transformation target", ValueType::kMode, 0.f, 0.f, 0.f, "Where the overlay is projected from: a ray out from this part's bones finds its place on the skin. Root keeps it where it was painted at no offset; None leaves it there and the rotation and offsets do nothing.", &OverlayTransform::TargetNames },
+			SlotSub{ ".transformation.rotation", "Rotation", ValueType::kNumber, -180.f, 180.f, 0.f, "Turns the overlay round its centre, in degrees." },
+			SlotSub{ ".transformation.offsetx", "Offset X", ValueType::kNumber, -180.f, 180.f, 0.f, "Turns the ray round the transformation target, in degrees; 0 is the body's front, on Root where the overlay was painted." },
+			SlotSub{ ".transformation.offsety", "Offset Y", ValueType::kNumber, -50.f, 50.f, 0.f, "Moves the ray along the transformation target, in cm from its middle; towards the hand, foot, fingers, toes or head is positive, on Root up from where the overlay was painted." },
+			SlotSub{ ".transformation.scale", "Scale", ValueType::kNumber, 0.f, 4.f, 1.f, "Scales the overlay from its centre, along the skin." },
+			SlotSub{ ".reveal.mode", "Reveal mode", ValueType::kMode, 0.f, 0.f, 0.f, "How the overlay appears as the reveal progress rises: swept in from a side, or from its centre out.", &OverlayTransform::RevealNames },
+			SlotSub{ ".reveal.progress", "Reveal progress", ValueType::kNumber, 0.f, 1.f, 1.f, "How far the reveal has gone: 0 shows none of the overlay, 1 all of it." } };
 	}
 
 	void Entries::AddOverlaySlot(std::string_view a_name)

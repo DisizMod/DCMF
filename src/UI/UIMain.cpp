@@ -6279,15 +6279,6 @@ namespace UI
 			[&]() {
 				ImGui::Separator();
 				ImGui::SetNextItemWidth(UICommon::FirstColumnWidth(_firstColumnWidthPercent));
-				if (ImGui::SliderFloat("##cbpcSkinOffset", &Settings::fPatchCbpcSkinOffset, -3.f, 3.f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-					Settings::WriteSettings();
-				}
-				UICommon::SecondColumn(_firstColumnWidthPercent);
-				ImGui::TextUnformatted("Body offset");
-				ImGui::SameLine();
-				UICommon::HelpMarker("Game units every collider but the breasts' is grown by past the skin, or shrunk by under it when negative.");
-				ImGui::Separator();
-				ImGui::SetNextItemWidth(UICommon::FirstColumnWidth(_firstColumnWidthPercent));
 				if (ImGui::SliderFloat("##cbpcBreastOffset", &Settings::fPatchCbpcBreastOffset, -3.f, 3.f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
 					Settings::WriteSettings();
 				}
@@ -6295,6 +6286,24 @@ namespace UI
 				ImGui::TextUnformatted("Breast offset");
 				ImGui::SameLine();
 				UICommon::HelpMarker("Game units the breasts' colliders are grown by past the skin, or shrunk by under it when negative.");
+				ImGui::Separator();
+				ImGui::SetNextItemWidth(UICommon::FirstColumnWidth(_firstColumnWidthPercent));
+				if (ImGui::SliderFloat("##cbpcButtOffset", &Settings::fPatchCbpcButtOffset, -3.f, 3.f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
+					Settings::WriteSettings();
+				}
+				UICommon::SecondColumn(_firstColumnWidthPercent);
+				ImGui::TextUnformatted("Butt offset");
+				ImGui::SameLine();
+				UICommon::HelpMarker("Game units the butt's colliders are grown by past the skin, or shrunk by under it when negative.");
+				ImGui::Separator();
+				ImGui::SetNextItemWidth(UICommon::FirstColumnWidth(_firstColumnWidthPercent));
+				if (ImGui::SliderFloat("##cbpcSkinOffset", &Settings::fPatchCbpcSkinOffset, -3.f, 3.f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
+					Settings::WriteSettings();
+				}
+				UICommon::SecondColumn(_firstColumnWidthPercent);
+				ImGui::TextUnformatted("Body offset");
+				ImGui::SameLine();
+				UICommon::HelpMarker("Game units every other collider is grown by past the skin, or shrunk by under it when negative.");
 				ImGui::Separator();
 				if (ImGui::Checkbox("Draw the colliders", &Settings::bDrawCBPCColliders)) {
 					Settings::WriteSettings();
@@ -6308,6 +6317,7 @@ namespace UI
 				Settings::bPatchCbpc = false;
 				Settings::fPatchCbpcSkinOffset = 0.f;
 				Settings::fPatchCbpcBreastOffset = 0.f;
+				Settings::fPatchCbpcButtOffset = 0.f;
 				Settings::bDrawCBPCColliders = false;
 			});
 

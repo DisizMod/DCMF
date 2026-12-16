@@ -160,6 +160,7 @@ namespace Channels
 	{
 		value = AddComponent<FormChannelComponent>("Value"sv, "The reference, by plugin and form id."sv);
 		value->form.SetFormTypeFilter(RE::FormType::ActorCharacter);  // the picker's actors; an object is typed by plugin and form id
+		value->form.getFeeds = [] { return Resources::FeedKeys(Resources::ValueType::Form); };
 	}
 
 	SwitchChannel::SwitchChannel()
@@ -330,7 +331,7 @@ namespace Channels
 						}
 					} else if (id == formId) {
 						if (auto* row = dynamic_cast<FormChannel*>(a_entry.get())) {
-							form = row->value->form.GetValue();
+							form = row->value->form.GetValue(ReferenceActor());
 						}
 					}
 					return RE::BSVisit::BSVisitControl::kContinue;
@@ -507,6 +508,16 @@ namespace Channels
 				reference->value->warningOf = OverlayWarning(a_id, entry);
 				if (a_id.GetKind() == Apply::Kind::kSkin) {
 					reference->layer = reference->AddComponent<LayerChannelComponent>("Layer"sv, "Overwrite: this set replaces what lower priority rows set. Merge: this set goes on top of them, the maps it names over theirs, the rest still theirs."sv);
+					std::vector<std::string> parts;
+					for (std::uint8_t p = 0; p < static_cast<std::uint8_t>(Scan::SkinPart::kTotal); ++p) {
+						parts.emplace_back(Scan::SkinPartName(static_cast<Scan::SkinPart>(p)));
+					}
+					std::vector<std::string> maps;
+					for (std::uint8_t m = 0; m < static_cast<std::uint8_t>(Skins::Map::kTotal); ++m) {
+						maps.emplace_back(Skins::MapName(static_cast<Skins::Map>(m)));
+					}
+					reference->parts = reference->AddComponent<SubsetChannelComponent>("Parts"sv, "The body parts this row takes from the set: on a Merge row the rest stay the lower rows', on an Overwrite row the actor's own."sv, std::move(parts));
+					reference->maps = reference->AddComponent<SubsetChannelComponent>("Maps"sv, "The maps this row takes from the set: on a Merge row the rest stay the lower rows', on an Overwrite row the actor's own."sv, std::move(maps));
 				}
 				channel = std::move(reference);
 			}

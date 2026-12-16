@@ -24,7 +24,8 @@ namespace Channels
 		kForm,
 		kHeadPart,
 		kState,
-		kLayer
+		kLayer,
+		kSubset
 	};
 
 	class IChannelComponent
@@ -400,6 +401,30 @@ namespace Channels
 		[[nodiscard]] std::string GetArgument() const override;
 
 		Mode mode = Mode::kOverwrite;
+	};
+
+	// A skin set's: which of a list the row takes, every one unless narrowed
+	class SubsetChannelComponent : public IChannelComponent
+	{
+	public:
+		SubsetChannelComponent(std::string_view a_name, std::string_view a_description, std::vector<std::string> a_options) :
+			IChannelComponent(a_name, a_description), options(std::move(a_options)), selected(options) {}
+
+		[[nodiscard]] ChannelComponentType GetType() const override { return ChannelComponentType::kSubset; }
+
+		void Parse(const rapidjson::Value& a_value) override;
+		[[nodiscard]] rapidjson::Value Serialize(rapidjson::Document::AllocatorType& a_allocator) const override;
+
+		bool DisplayInUI(bool a_bEditable, float a_firstColumnWidthPercent) override;
+
+		[[nodiscard]] std::string GetArgument() const override;
+
+		// Bit i for the i'th option taken; all 16 when every one is
+		[[nodiscard]] std::uint32_t Mask() const;
+		[[nodiscard]] bool IsAll() const;
+
+		std::vector<std::string> options;
+		std::vector<std::string> selected;
 	};
 
 	class ChannelBase

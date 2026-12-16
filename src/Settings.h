@@ -73,8 +73,9 @@ struct Settings
 	static inline bool bPatchCbpc = false;
 	static inline bool bPatchCbpcChosen = false;  // set by the user; never on by itself
 	static inline bool bCbpcInstalled = false;    // cbp.dll loaded
-	static inline float fPatchCbpcSkinOffset = 0.f;    // game units every collider but the breasts' grows by, or shrinks by when negative
+	static inline float fPatchCbpcSkinOffset = 0.f;    // game units every collider but the breasts' and the butt's grows by, or shrinks by when negative
 	static inline float fPatchCbpcBreastOffset = 0.f;  // the same for the breasts' colliders
+	static inline float fPatchCbpcButtOffset = 0.f;    // the same for the butt's colliders
 	// The CBPC colliders DCMF places, drawn over the scene
 	static inline bool bDrawCBPCColliders = false;
 	// OBody's body morphs left in RaceMenu's store cleared off every actor DCMF tracks, the player too

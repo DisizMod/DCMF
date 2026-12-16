@@ -799,6 +799,72 @@ namespace Channels
 		return std::string(kLayerModes[static_cast<std::size_t>(mode)]);
 	}
 
+	void SubsetChannelComponent::Parse(const rapidjson::Value& a_value)
+	{
+		if (!a_value.IsArray()) {
+			return;
+		}
+		selected.clear();
+		for (const auto& one : a_value.GetArray()) {
+			if (one.IsString()) {
+				selected.emplace_back(one.GetString());
+			}
+		}
+	}
+
+	rapidjson::Value SubsetChannelComponent::Serialize(rapidjson::Document::AllocatorType& a_allocator) const
+	{
+		rapidjson::Value out(rapidjson::kArrayType);
+		for (const auto& one : selected) {
+			out.PushBack(rapidjson::Value(one.data(), static_cast<rapidjson::SizeType>(one.size()), a_allocator), a_allocator);
+		}
+		return out;
+	}
+
+	bool SubsetChannelComponent::DisplayInUI(bool a_bEditable, float a_firstColumnWidthPercent)
+	{
+		std::vector<UI::UICommon::MultiSelectItem> items;
+		for (const auto& one : options) {
+			items.push_back({ one, {} });
+		}
+		ImGui::PushID(this);
+		ImGui::SetNextItemWidth(UI::UICommon::FirstColumnWidth(a_firstColumnWidthPercent));
+		const bool bEdited = UI::UICommon::MultiSelectCombo("##subset", selected, items, a_bEditable, nullptr, nullptr);
+		ImGui::PopID();
+		return bEdited;
+	}
+
+	std::string SubsetChannelComponent::GetArgument() const
+	{
+		if (IsAll()) {
+			return {};
+		}
+		std::string argument;
+		for (const auto& one : selected) {
+			argument += argument.empty() ? one : "+" + one;
+		}
+		return argument.empty() ? "none" : argument;
+	}
+
+	std::uint32_t SubsetChannelComponent::Mask() const
+	{
+		if (IsAll()) {
+			return 0xFFFF;
+		}
+		std::uint32_t mask = 0;
+		for (std::size_t i = 0; i < options.size() && i < 16; ++i) {
+			if (std::ranges::find(selected, options[i]) != selected.end()) {
+				mask |= 1u << i;
+			}
+		}
+		return mask;
+	}
+
+	bool SubsetChannelComponent::IsAll() const
+	{
+		return std::ranges::all_of(options, [&](const std::string& a_option) { return std::ranges::find(selected, a_option) != selected.end(); });
+	}
+
 	IChannelComponent* ChannelBase::GetComponent(uint32_t a_index) const
 	{
 		return a_index < _components.size() ? _components[a_index].get() : nullptr;

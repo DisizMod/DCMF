@@ -904,7 +904,7 @@ namespace Resolve
 				// looked up when it is applied; anything else by what its applier counts. A skin set merged takes the
 				// rows below it too, down to an Overwrite
 				const bool bByName = id.GetKind() == Apply::Kind::kSkin || id.GetKind() == Apply::Kind::kOverlay;
-				std::vector<std::string> stacked;
+				std::vector<Apply::SkinLayer> stacked;
 				for (auto it = list.rbegin(); it != list.rend(); ++it) {
 					const PickContext context{ a_refr, it->subMod, it->enteredAt };
 					bool bNothing = false;
@@ -912,8 +912,10 @@ namespace Resolve
 						if (auto name = NameOf(it->channel, context, &bNothing); !name.empty()) {
 							const auto* row = dynamic_cast<Channels::ReferenceChannel*>(it->channel);
 							const bool bMerge = row && row->layer && row->layer->mode == Channels::LayerChannelComponent::Mode::kMerge;
-							if (std::ranges::find(stacked, name) == stacked.end()) {
-								stacked.push_back(std::move(name));
+							// The same set may come twice, each row taking its own parts and maps
+							Apply::SkinLayer layer{ std::move(name), row ? row->SkinFilter() : Apply::kSkinFilterAll };
+							if (std::ranges::find(stacked, layer) == stacked.end()) {
+								stacked.push_back(std::move(layer));
 							}
 							if (bMerge) {
 								continue;
@@ -929,11 +931,8 @@ namespace Resolve
 					}
 				}
 				if (!stacked.empty()) {
-					std::string value;
-					for (auto name = stacked.rbegin(); name != stacked.rend(); ++name) {
-						value += value.empty() ? *name : Apply::kSkinSetSeparator + *name;
-					}
-					a_out.texts[kind].push_back({ id.GetIndex(), std::move(value) });
+					std::ranges::reverse(stacked);
+					a_out.texts[kind].push_back({ id.GetIndex(), Apply::SkinValueOf(stacked) });
 				}
 				break;
 			}
@@ -977,7 +976,7 @@ namespace Resolve
 						continue;
 					}
 					// A form from a plugin not loaded names nothing, and the rows below are asked
-					if (auto* value = form->value->form.GetValue()) {
+					if (auto* value = form->value->form.GetValue(a_refr)) {
 						a_out.references[kind].push_back({ id.GetIndex(), value->GetFormID() });
 						break;
 					}

@@ -470,37 +470,36 @@ namespace UI::UICommon
 		const bool bComboOpen = ImGui::BeginCombo("", "", ImGuiComboFlags_CustomPreview);
 
 		if (ImGui::BeginComboPreview()) {
+			// Drawn, not laid out: an item in the preview leaves its line height to whatever comes after the combo
+			auto* drawList = ImGui::GetWindowDrawList();
+			const auto& style = ImGui::GetStyle();
+			ImVec2 at = ImGui::GetCursorScreenPos();
 			if (a_selected.empty()) {
-				TextUnformattedDisabled("none");
+				drawList->AddText(at, ImGui::GetColorU32(ImGuiCol_TextDisabled), "none");
 			} else {
-				auto* drawList = ImGui::GetWindowDrawList();
-				const auto& style = ImGui::GetStyle();
 				const float rounding = ImGui::GetTextLineHeight() * 0.35f;
 
-				// One chip, drawn where the cursor is.
+				// One chip at the pen, which then moves past it
 				const auto drawChip = [&](const char* a_text, bool a_bKnown, const char* a_tooltip) {
 					const ImVec2 textSize = ImGui::CalcTextSize(a_text);
-					const ImVec2 chipMin = ImGui::GetCursorScreenPos();
+					const ImVec2 chipMin = at;
 					const ImVec2 chipMax(chipMin.x + textSize.x + style.FramePadding.x * 2.f,
 						chipMin.y + textSize.y + style.FramePadding.y);
 
 					drawList->AddRectFilled(chipMin, chipMax,
 						ImGui::GetColorU32(a_bKnown ? MULTISELECT_CHIP_COLOR : MULTISELECT_CHIP_UNKNOWN_COLOR), rounding);
 
-					ImGui::Dummy(ImVec2(chipMax.x - chipMin.x, chipMax.y - chipMin.y));
-					if (a_tooltip && ImGui::IsItemHovered()) {
+					if (a_tooltip && ImGui::IsMouseHoveringRect(chipMin, chipMax)) {
 						ImGui::SetTooltip("%s", a_tooltip);
 					}
 
 					drawList->AddText(ImVec2(chipMin.x + style.FramePadding.x, chipMin.y + style.FramePadding.y * 0.5f),
 						ImGui::GetColorU32(ImGuiCol_Text), a_text);
+					at.x = chipMax.x + style.ItemInnerSpacing.x;
 				};
 
 				const auto shown = std::min(a_selected.size(), static_cast<size_t>(MULTISELECT_VISIBLE_CHIPS));
 				for (size_t i = 0; i < shown; ++i) {
-					if (i > 0) {
-						ImGui::SameLine(0.f, style.ItemInnerSpacing.x);
-					}
 					const auto& entry = a_selected[i];
 					const bool bKnown = isKnown(entry);
 					drawChip(entry.data(), bKnown, bKnown ? nullptr : a_unknownTooltip);
@@ -519,7 +518,6 @@ namespace UI::UICommon
 					}
 
 					const auto more = std::format("+{}", a_selected.size() - shown);
-					ImGui::SameLine(0.f, style.ItemInnerSpacing.x);
 					drawChip(more.data(), !bAnyUnknown, rest.data());
 				}
 			}
@@ -527,10 +525,13 @@ namespace UI::UICommon
 		}
 
 		if (bComboOpen) {
-			if (ImGui::Selectable(a_manualEntryHint, false)) {
-				bOpenManualEntry = true;
+			// No hint: a fixed list, nothing to type
+			if (a_manualEntryHint) {
+				if (ImGui::Selectable(a_manualEntryHint, false)) {
+					bOpenManualEntry = true;
+				}
+				ImGui::Separator();
 			}
-			ImGui::Separator();
 
 			for (const auto& item : a_options) {
 				bool bSelected = std::ranges::any_of(a_selected, [&item](const std::string& a_entry) {

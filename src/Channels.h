@@ -77,6 +77,11 @@ namespace Channels
 
 		ReferenceChannelComponent* value;
 		LayerChannelComponent* layer = nullptr;  // a skin set's: Overwrite or Merge
+		SubsetChannelComponent* parts = nullptr;  // a skin set's: the parts it may set
+		SubsetChannelComponent* maps = nullptr;   // a skin set's: the maps it may set
+
+		// Parts in the low 16 bits, maps in the high 16; every bit for a row without them
+		[[nodiscard]] std::uint32_t SkinFilter() const { return parts && maps ? parts->Mask() | maps->Mask() << 16 : 0xFFFFFFFF; }
 	};
 
 	class HeadPartChannel : public Channel
