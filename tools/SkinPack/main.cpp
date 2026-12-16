@@ -3,6 +3,7 @@
 #include <Windows.h>
 #include <CommCtrl.h>
 #include <Uxtheme.h>
+#include <vssym32.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <windowsx.h>
@@ -18,6 +19,7 @@
 #include <array>
 #include <cassert>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -119,6 +121,22 @@ namespace
 		}
 		std::vector<char> out(static_cast<std::size_t>(file.tellg()));
 		file.seekg(0);
+		if (!file.read(out.data(), static_cast<std::streamsize>(out.size()))) {
+			return std::nullopt;
+		}
+		return out;
+	}
+
+	// A file's last a_count bytes, or all of it when shorter
+	std::optional<std::vector<char>> ReadTail(const fs::path& a_path, std::size_t a_count)
+	{
+		std::ifstream file(a_path, std::ios::binary | std::ios::ate);
+		if (!file) {
+			return std::nullopt;
+		}
+		const auto size = static_cast<std::size_t>(file.tellg());
+		std::vector<char> out(std::min(size, a_count));
+		file.seekg(static_cast<std::streamoff>(size - out.size()));
 		if (!file.read(out.data(), static_cast<std::streamsize>(out.size()))) {
 			return std::nullopt;
 		}
@@ -262,6 +280,30 @@ namespace
 			}
 			LZ4F_freeDecompressionContext(context);
 			if (LZ4F_isError(result) || written != out.size()) {
+				return std::nullopt;
+			}
+			return out;
+		}
+
+		// A file's last a_count bytes: an uncompressed block's read alone, a compressed one's from the whole file
+		std::optional<std::vector<char>> ReadTail(const std::string& a_key, std::size_t a_count) const
+		{
+			const auto it = _entries.find(a_key);
+			if (it == _entries.end()) {
+				return std::nullopt;
+			}
+			// A short block may start with an embedded name the tail would reach
+			if (it->second.bCompressed || it->second.size <= a_count + 257) {
+				auto bytes = Read(a_key);
+				if (bytes && bytes->size() > a_count) {
+					bytes->erase(bytes->begin(), bytes->end() - static_cast<std::ptrdiff_t>(a_count));
+				}
+				return bytes;
+			}
+			std::ifstream file(_path, std::ios::binary);
+			std::vector<char> out(a_count);
+			file.seekg(it->second.offset + it->second.size - a_count);
+			if (!file.read(out.data(), static_cast<std::streamsize>(out.size()))) {
 				return std::nullopt;
 			}
 			return out;
@@ -525,310 +567,7 @@ namespace
 		std::vector<std::unique_ptr<Bsa>> _archives;
 	};
 
-	// A record anywhere in the load order: its plugin's place in Records::plugins, then its id in that plugin
-	using FormKey = std::uint64_t;
-
-	// What skins are made of, from every active plugin, the last override of a record winning
-	struct Records
-	{
-		struct Addon
-		{
-			std::uint32_t slots = 0;
-			std::array<std::string, 2> models;  // male, female
-			std::array<FormKey, 2> skins{};     // their texture sets
-			std::array<FormKey, 2> swaps{};     // form lists of texture sets SPID swaps in: RSV's variants
-			FormKey race = 0;
-			std::vector<FormKey> races;  // the others it is made for
-		};
-		struct Race
-		{
-			FormKey skin = 0;
-			std::vector<FormKey> faces;
-			std::array<std::string, 2> skeletons;  // male, female
-			std::array<FormKey, 2> defaultFaces{};  // male, female
-			std::array<std::vector<FormKey>, 2> headParts;  // male, female
-			std::string name;  // its FULL, else its editor ID
-		};
-		struct HeadPart
-		{
-			std::uint32_t type = 0;
-			FormKey textures = 0;
-			std::string model;
-			FormKey races = 0;  // a form list
-			bool bFemale = false;
-		};
-
-		std::vector<std::string> plugins{ "" };  // lowercase; 0 is none, so a FormKey of 0 is none
-		std::map<FormKey, std::string> editorIds;
-		std::map<FormKey, std::array<std::string, 8>> textureSets;
-		std::map<FormKey, std::vector<FormKey>> armors;
-		std::map<FormKey, std::string> armorNames;  // its FULL, else its editor ID
-		std::set<FormKey> namedArmors;  // with a name the player sees: items, not skins
-		std::map<FormKey, Addon> addons;
-		std::map<FormKey, std::vector<FormKey>> formLists;
-		std::map<FormKey, Race> races;
-		struct Npc
-		{
-			std::string name;  // its FULL, else its editor ID
-			FormKey race = 0;
-			FormKey skin = 0;
-			FormKey face = 0;  // its face texture set
-			bool bFemale = false;
-			std::vector<FormKey> parts;  // its head parts
-		};
-		std::map<FormKey, Npc> npcs;
-		std::map<FormKey, HeadPart> headParts;
-		std::set<std::string> mouths;  // the head parts DCMF's body types name as a mouth: lowercase editor IDs
-
-		std::uint64_t PluginIndex(const std::string& a_name)
-		{
-			const auto lower = Lower(a_name);
-			if (const auto it = std::ranges::find(plugins, lower); it != plugins.end()) {
-				return static_cast<std::uint64_t>(it - plugins.begin());
-			}
-			plugins.push_back(lower);
-			return plugins.size() - 1;
-		}
-	};
-
-	template <class F>
-	void ForFields(std::string_view a_data, F&& a_func)
-	{
-		std::size_t at = 0;
-		std::size_t big = 0;
-		while (at + 6 <= a_data.size()) {
-			const auto type = a_data.substr(at, 4);
-			std::size_t size = U16(a_data.data() + at + 4);
-			at += 6;
-			// XXXX holds the size of the field after it, too long for the field's own 16 bits
-			if (big) {
-				size = big;
-				big = 0;
-			}
-			if (at + size > a_data.size()) {
-				return;
-			}
-			if (type == "XXXX" && size >= 4) {
-				big = U32(a_data.data() + at);
-			} else {
-				a_func(type, a_data.substr(at, size));
-			}
-			at += size;
-		}
-	}
-
-	std::string ZString(std::string_view a_data)
-	{
-		return std::string(a_data.substr(0, a_data.find('\0')));
-	}
-
-	// One plugin's records of the types skins use; false when it cannot be read
-	bool ReadPlugin(const std::vector<char>& a_file, const std::string& a_name, Records& a_out)
-	{
-		static const std::set<std::string_view> kTypes{ "TXST", "ARMO", "ARMA", "RACE", "NPC_", "HDPT", "FLST" };
-		if (a_file.size() < 24 || std::memcmp(a_file.data(), "TES4", 4) != 0) {
-			return false;
-		}
-		const std::size_t headerSize = U32(a_file.data() + 4);
-		if (24 + headerSize > a_file.size()) {
-			return false;
-		}
-		std::vector<std::uint64_t> masters;
-		ForFields(std::string_view(a_file.data() + 24, headerSize), [&](std::string_view a_type, std::string_view a_data) {
-			if (a_type == "MAST") {
-				masters.push_back(a_out.PluginIndex(ZString(a_data)));
-			}
-		});
-		const auto self = a_out.PluginIndex(a_name);
-		const bool bLocalized = U32(a_file.data() + 8) & 0x80;  // its FULLs are string table ids
-		// The top byte indexes the plugin's masters; past them, the plugin itself
-		const auto key = [&](std::string_view a_data) -> FormKey {
-			if (a_data.size() < 4) {
-				return 0;
-			}
-			const auto id = U32(a_data.data());
-			if (id == 0) {
-				return 0;
-			}
-			const auto index = id >> 24;
-			return ((index < masters.size() ? masters[index] : self) << 32) | (id & 0xFFFFFF);
-		};
-
-		const auto record = [&](std::string_view a_type, std::uint32_t a_id, std::string_view a_data) {
-			const auto form = key(std::string_view(reinterpret_cast<const char*>(&a_id), 4));
-			std::string editorId;
-			if (a_type == "TXST") {
-				auto& maps = a_out.textureSets[form] = {};
-				ForFields(a_data, [&](std::string_view a_field, std::string_view a_value) {
-					if (a_field.starts_with("TX0") && a_field[3] >= '0' && a_field[3] <= '7') {
-						maps[static_cast<std::size_t>(a_field[3] - '0')] = ZString(a_value);
-					} else if (a_field == "EDID") {
-						editorId = ZString(a_value);
-					}
-				});
-			} else if (a_type == "ARMO") {
-				auto& addons = a_out.armors[form] = {};
-				std::string name;
-				bool bNamed = false;
-				ForFields(a_data, [&](std::string_view a_field, std::string_view a_value) {
-					if (a_field == "MODL") {
-						addons.push_back(key(a_value));
-					} else if (a_field == "FULL") {
-						bNamed = true;
-						name = bLocalized ? std::string() : ZString(a_value);
-					} else if (a_field == "EDID") {
-						editorId = ZString(a_value);
-					}
-				});
-				a_out.armorNames[form] = name.empty() ? editorId : name;
-				if (bNamed) {
-					a_out.namedArmors.insert(form);
-				} else {
-					a_out.namedArmors.erase(form);
-				}
-			} else if (a_type == "ARMA") {
-				auto& addon = a_out.addons[form] = {};
-				ForFields(a_data, [&](std::string_view a_field, std::string_view a_value) {
-					if ((a_field == "BOD2" || a_field == "BODT") && a_value.size() >= 4) {
-						addon.slots = U32(a_value.data());
-					} else if (a_field == "MOD2" || a_field == "MOD3") {
-						addon.models[a_field == "MOD3"] = ZString(a_value);
-					} else if (a_field == "NAM0" || a_field == "NAM1") {
-						addon.skins[a_field == "NAM1"] = key(a_value);
-					} else if (a_field == "NAM2" || a_field == "NAM3") {
-						addon.swaps[a_field == "NAM3"] = key(a_value);
-					} else if (a_field == "RNAM") {
-						addon.race = key(a_value);
-					} else if (a_field == "MODL") {
-						addon.races.push_back(key(a_value));
-					} else if (a_field == "EDID") {
-						editorId = ZString(a_value);
-					}
-				});
-			} else if (a_type == "RACE") {
-				auto& race = a_out.races[form] = {};
-				std::size_t sex = 0;  // MNAM and FNAM mark whose ANAM follows
-				ForFields(a_data, [&](std::string_view a_field, std::string_view a_value) {
-					if (a_field == "WNAM") {
-						race.skin = key(a_value);
-					} else if (a_field == "MNAM" || a_field == "FNAM") {
-						sex = a_field == "FNAM";
-					} else if (a_field == "ANAM") {
-						race.skeletons[sex] = ZString(a_value);
-					} else if (a_field == "HEAD" && a_value.size() >= 4) {
-						race.headParts[sex].push_back(key(a_value));
-					} else if (a_field == "DFTM" || a_field == "DFTF" || a_field == "FTSM" || a_field == "FTSF") {
-						for (std::size_t at = 0; at + 4 <= a_value.size(); at += 4) {
-							race.faces.push_back(key(a_value.substr(at, 4)));
-						}
-						if ((a_field == "DFTM" || a_field == "DFTF") && a_value.size() >= 4) {
-							race.defaultFaces[a_field == "DFTF"] = key(a_value.substr(0, 4));
-						}
-					} else if (a_field == "FULL" && !bLocalized) {
-						race.name = ZString(a_value);
-					} else if (a_field == "EDID") {
-						editorId = ZString(a_value);
-					}
-				});
-				if (race.name.empty()) {
-					race.name = editorId;
-				}
-			} else if (a_type == "FLST") {
-				auto& list = a_out.formLists[form] = {};
-				ForFields(a_data, [&](std::string_view a_field, std::string_view a_value) {
-					if (a_field == "LNAM") {
-						list.push_back(key(a_value));
-					} else if (a_field == "EDID") {
-						editorId = ZString(a_value);
-					}
-				});
-			} else if (a_type == "NPC_") {
-				auto& npc = a_out.npcs[form] = {};
-				ForFields(a_data, [&](std::string_view a_field, std::string_view a_value) {
-					if (a_field == "WNAM") {
-						npc.skin = key(a_value);
-					} else if (a_field == "FTST") {
-						npc.face = key(a_value);
-					} else if (a_field == "RNAM") {
-						npc.race = key(a_value);
-					} else if (a_field == "PNAM") {
-						npc.parts.push_back(key(a_value));
-					} else if (a_field == "ACBS" && a_value.size() >= 4) {
-						npc.bFemale = U32(a_value.data()) & 1;
-					} else if (a_field == "FULL" && !bLocalized) {
-						npc.name = ZString(a_value);
-					} else if (a_field == "EDID") {
-						editorId = ZString(a_value);
-					}
-				});
-				if (npc.name.empty()) {
-					npc.name = editorId;
-				}
-			} else if (a_type == "HDPT") {
-				auto& part = a_out.headParts[form] = {};
-				ForFields(a_data, [&](std::string_view a_field, std::string_view a_value) {
-					if (a_field == "PNAM" && a_value.size() >= 4) {
-						part.type = U32(a_value.data());
-					} else if (a_field == "TNAM") {
-						part.textures = key(a_value);
-					} else if (a_field == "MODL") {
-						part.model = ZString(a_value);
-					} else if (a_field == "RNAM") {
-						part.races = key(a_value);
-					} else if (a_field == "DATA" && !a_value.empty()) {
-						part.bFemale = (a_value[0] & 0x6) == 0x4;  // 2 male, 4 female
-					} else if (a_field == "EDID") {
-						editorId = ZString(a_value);
-					}
-				});
-			}
-			if (!editorId.empty()) {
-				a_out.editorIds[form] = editorId;
-			}
-		};
-
-		// Groups hold records and groups; a record's data may be zlib-compressed behind its decompressed size
-		std::vector<std::pair<std::size_t, std::size_t>> pending{ { 24 + headerSize, a_file.size() } };
-		std::vector<char> inflated;
-		while (!pending.empty()) {
-			auto [at, end] = pending.back();
-			pending.pop_back();
-			while (at + 24 <= end) {
-				const char* header = a_file.data() + at;
-				const std::size_t size = U32(header + 4);
-				if (std::memcmp(header, "GRUP", 4) == 0) {
-					if (size < 24 || at + size > end) {
-						return false;
-					}
-					// A top group is labelled with its record type: the others are skipped whole
-					const bool bTop = U32(header + 12) == 0;
-					if (!bTop || kTypes.contains(std::string_view(header + 8, 4))) {
-						pending.emplace_back(at + 24, at + size);
-					}
-					at += size;
-					continue;
-				}
-				if (at + 24 + size > end) {
-					return false;
-				}
-				const std::string_view type(header, 4);
-				if (kTypes.contains(type)) {
-					std::string_view data(header + 24, size);
-					if ((U32(header + 8) & 0x40000) && size >= 4) {
-						uLongf length = U32(header + 24);
-						inflated.resize(length);
-						if (uncompress(reinterpret_cast<Bytef*>(inflated.data()), &length, reinterpret_cast<const Bytef*>(header + 28), static_cast<uLong>(size - 4)) != Z_OK) {
-							return false;
-						}
-						data = std::string_view(inflated.data(), length);
-					}
-					record(type, U32(header + 12), data);
-				}
-				at += 24 + size;
-			}
-		}
-		return true;
-	}
+	constexpr std::array kBaseGame{ "Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm" };
 
 	// The plugins the game loads, in order: the base game and DLC, Skyrim.ccc's, then plugins.txt's active ones
 	std::vector<std::string> LoadOrder(const Instance& a_instance, Vfs& a_vfs)
@@ -839,7 +578,7 @@ namespace
 				out.push_back(Lower(a_name));
 			}
 		};
-		for (const auto* name : { "Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm" }) {
+		for (const auto* name : kBaseGame) {
 			add(name);
 		}
 		std::ifstream ccc(a_instance.game / "Skyrim.ccc");
@@ -961,201 +700,235 @@ namespace
 		return out;
 	}
 
-	// Every skin texture the records name: its part and map, and what names it
+	// A form across plugins: its plugin's index in Records::plugins, high, and its id in that plugin
+	using FormKey = std::uint64_t;
+
+	// The records a race's skin is made of
+	struct Records
+	{
+		struct Addon
+		{
+			std::uint32_t slots = 0;
+			std::array<std::string, 2> models;  // male, female
+			std::array<FormKey, 2> skins{};     // their texture sets
+			FormKey race = 0;
+			std::vector<FormKey> races;  // the others it is made for
+		};
+		struct Race
+		{
+			FormKey skin = 0;
+			std::array<std::string, 2> skeletons;  // male, female
+			std::array<std::vector<FormKey>, 2> headParts;  // male, female
+			std::string name;  // its FULL, else its editor ID
+			bool bPlayable = false;
+		};
+		struct HeadPart
+		{
+			std::uint32_t type = 0;
+			FormKey textures = 0;
+			std::string model;
+		};
+
+		std::vector<std::string> plugins{ "" };  // lowercase; 0 is none, so a FormKey of 0 is none
+		std::map<FormKey, std::array<std::string, 8>> textureSets;
+		std::map<FormKey, std::vector<FormKey>> armors;
+		std::map<FormKey, Addon> addons;
+		std::map<FormKey, Race> races;
+		std::map<FormKey, HeadPart> headParts;
+
+		std::uint64_t PluginIndex(const std::string& a_name)
+		{
+			const auto lower = Lower(a_name);
+			if (const auto it = std::ranges::find(plugins, lower); it != plugins.end()) {
+				return static_cast<std::uint64_t>(it - plugins.begin());
+			}
+			plugins.push_back(lower);
+			return plugins.size() - 1;
+		}
+	};
+
+	template <class F>
+	void ForFields(std::string_view a_data, F&& a_func)
+	{
+		std::size_t at = 0;
+		std::size_t big = 0;
+		while (at + 6 <= a_data.size()) {
+			const auto type = a_data.substr(at, 4);
+			std::size_t size = U16(a_data.data() + at + 4);
+			at += 6;
+			// XXXX holds the size of the field after it, too long for the field's own 16 bits
+			if (big) {
+				size = big;
+				big = 0;
+			}
+			if (at + size > a_data.size()) {
+				return;
+			}
+			if (type == "XXXX" && size >= 4) {
+				big = U32(a_data.data() + at);
+			} else {
+				a_func(type, a_data.substr(at, size));
+			}
+			at += size;
+		}
+	}
+
+	std::string ZString(std::string_view a_data)
+	{
+		return std::string(a_data.substr(0, a_data.find('\0')));
+	}
+
+	// One plugin's records of the types a race's skin uses; false when it cannot be read
+	bool ReadPlugin(const std::vector<char>& a_file, const std::string& a_name, Records& a_out)
+	{
+		static const std::set<std::string_view> kTypes{ "TXST", "ARMO", "ARMA", "RACE", "HDPT" };
+		if (a_file.size() < 24 || std::memcmp(a_file.data(), "TES4", 4) != 0) {
+			return false;
+		}
+		const std::size_t headerSize = U32(a_file.data() + 4);
+		if (24 + headerSize > a_file.size()) {
+			return false;
+		}
+		std::vector<std::uint64_t> masters;
+		ForFields(std::string_view(a_file.data() + 24, headerSize), [&](std::string_view a_type, std::string_view a_data) {
+			if (a_type == "MAST") {
+				masters.push_back(a_out.PluginIndex(ZString(a_data)));
+			}
+		});
+		const auto self = a_out.PluginIndex(a_name);
+		const bool bLocalized = U32(a_file.data() + 8) & 0x80;  // its FULLs are string table ids
+		// The top byte indexes the plugin's masters; past them, the plugin itself
+		const auto key = [&](std::string_view a_data) -> FormKey {
+			if (a_data.size() < 4) {
+				return 0;
+			}
+			const auto id = U32(a_data.data());
+			if (id == 0) {
+				return 0;
+			}
+			const auto index = id >> 24;
+			return ((index < masters.size() ? masters[index] : self) << 32) | (id & 0xFFFFFF);
+		};
+
+		const auto record = [&](std::string_view a_type, std::uint32_t a_id, std::string_view a_data) {
+			const auto form = key(std::string_view(reinterpret_cast<const char*>(&a_id), 4));
+			if (a_type == "TXST") {
+				auto& maps = a_out.textureSets[form] = {};
+				ForFields(a_data, [&](std::string_view a_field, std::string_view a_value) {
+					if (a_field.starts_with("TX0") && a_field[3] >= '0' && a_field[3] <= '7') {
+						maps[static_cast<std::size_t>(a_field[3] - '0')] = ZString(a_value);
+					}
+				});
+			} else if (a_type == "ARMO") {
+				auto& addons = a_out.armors[form] = {};
+				ForFields(a_data, [&](std::string_view a_field, std::string_view a_value) {
+					if (a_field == "MODL") {
+						addons.push_back(key(a_value));
+					}
+				});
+			} else if (a_type == "ARMA") {
+				auto& addon = a_out.addons[form] = {};
+				ForFields(a_data, [&](std::string_view a_field, std::string_view a_value) {
+					if ((a_field == "BOD2" || a_field == "BODT") && a_value.size() >= 4) {
+						addon.slots = U32(a_value.data());
+					} else if (a_field == "MOD2" || a_field == "MOD3") {
+						addon.models[a_field == "MOD3"] = ZString(a_value);
+					} else if (a_field == "NAM0" || a_field == "NAM1") {
+						addon.skins[a_field == "NAM1"] = key(a_value);
+					} else if (a_field == "RNAM") {
+						addon.race = key(a_value);
+					} else if (a_field == "MODL") {
+						addon.races.push_back(key(a_value));
+					}
+				});
+			} else if (a_type == "RACE") {
+				auto& race = a_out.races[form] = {};
+				std::string editorId;
+				std::size_t sex = 0;  // MNAM and FNAM mark whose ANAM or HEAD follows
+				ForFields(a_data, [&](std::string_view a_field, std::string_view a_value) {
+					if (a_field == "WNAM") {
+						race.skin = key(a_value);
+					} else if (a_field == "DATA" && a_value.size() >= 36) {
+						race.bPlayable = U32(a_value.data() + 32) & 1;
+					} else if (a_field == "MNAM" || a_field == "FNAM") {
+						sex = a_field == "FNAM";
+					} else if (a_field == "ANAM") {
+						race.skeletons[sex] = ZString(a_value);
+					} else if (a_field == "HEAD" && a_value.size() >= 4) {
+						race.headParts[sex].push_back(key(a_value));
+					} else if (a_field == "FULL" && !bLocalized) {
+						race.name = ZString(a_value);
+					} else if (a_field == "EDID") {
+						editorId = ZString(a_value);
+					}
+				});
+				if (race.name.empty()) {
+					race.name = editorId;
+				}
+			} else if (a_type == "HDPT") {
+				auto& part = a_out.headParts[form] = {};
+				ForFields(a_data, [&](std::string_view a_field, std::string_view a_value) {
+					if (a_field == "PNAM" && a_value.size() >= 4) {
+						part.type = U32(a_value.data());
+					} else if (a_field == "TNAM") {
+						part.textures = key(a_value);
+					} else if (a_field == "MODL") {
+						part.model = ZString(a_value);
+					}
+				});
+			}
+		};
+
+		// Groups hold records and groups; a record's data may be zlib-compressed behind its decompressed size
+		std::vector<std::pair<std::size_t, std::size_t>> pending{ { 24 + headerSize, a_file.size() } };
+		std::vector<char> inflated;
+		while (!pending.empty()) {
+			auto [at, end] = pending.back();
+			pending.pop_back();
+			while (at + 24 <= end) {
+				const char* header = a_file.data() + at;
+				const std::size_t size = U32(header + 4);
+				if (std::memcmp(header, "GRUP", 4) == 0) {
+					if (size < 24 || at + size > end) {
+						return false;
+					}
+					// A top group is labelled with its record type: the others are skipped whole
+					const bool bTop = U32(header + 12) == 0;
+					if (!bTop || kTypes.contains(std::string_view(header + 8, 4))) {
+						pending.emplace_back(at + 24, at + size);
+					}
+					at += size;
+					continue;
+				}
+				if (at + 24 + size > end) {
+					return false;
+				}
+				const std::string_view type(header, 4);
+				if (kTypes.contains(type)) {
+					std::string_view data(header + 24, size);
+					if ((U32(header + 8) & 0x40000) && size >= 4) {
+						uLongf length = U32(header + 24);
+						inflated.resize(length);
+						if (uncompress(reinterpret_cast<Bytef*>(inflated.data()), &length, reinterpret_cast<const Bytef*>(header + 28), static_cast<uLong>(size - 4)) != Z_OK) {
+							return false;
+						}
+						data = std::string_view(inflated.data(), length);
+					}
+					record(type, U32(header + 12), data);
+				}
+				at += 24 + size;
+			}
+		}
+		return true;
+	}
+
+	// Every skin texture the table names: its part and map, and the mesh it shows on
 	struct Known
 	{
 		std::vector<std::pair<int, int>> slots;
-		std::set<std::uint64_t> plugins;  // the plugins whose texture sets name it
 		std::map<int, std::string> meshes;  // a mesh for each part it is, under Data: what the preview draws it on
 	};
 	using KnownTextures = std::unordered_map<std::string, Known>;
-
-	// A head part that is a mouth: the game gives it no type of its own, so its editor ID says
-	bool IsMouth(const Records& a_records, FormKey a_part)
-	{
-		const auto id = a_records.editorIds.find(a_part);
-		return a_records.headParts.contains(a_part) && id != a_records.editorIds.end() && a_records.mouths.contains(Lower(id->second));
-	}
-
-	// An NPC with a skin armor of its own, not its race's
-	bool HasOwnSkin(const Records& a_records, const Records::Npc& a_npc)
-	{
-		const auto race = a_records.races.find(a_npc.race);
-		return a_npc.skin && (race == a_records.races.end() || race->second.skin != a_npc.skin);
-	}
-
-	// The face the game draws for an NPC, relative to Meshes: FaceGen's, named by the plugin that made the NPC and its id there
-	std::string FaceGenPath(const Records& a_records, FormKey a_npc)
-	{
-		return std::format("actors\\character\\facegendata\\facegeom\\{}\\{:08x}.nif", a_records.plugins[a_npc >> 32], a_npc & 0xFFFFFF);
-	}
-
-	struct Gatherer
-	{
-		const Records& records;
-		Vfs& vfs;
-		KnownTextures out;
-		std::map<std::string, std::vector<std::vector<std::string>>> nifs;
-		int unreadable = 0;
-
-		void Texture(const std::string& a_path, int a_part, int a_map)
-		{
-			if (a_path.empty()) {
-				return;
-			}
-			auto& known = out[Normalize(a_path, "textures\\")];
-			if (std::ranges::find(known.slots, std::pair{ a_part, a_map }) == known.slots.end()) {
-				known.slots.emplace_back(a_part, a_map);
-			}
-		}
-
-		// A texture set's maps: TX00 diffuse, TX01 normal, TX03 subsurface, TX07 specular
-		void TextureSet(FormKey a_set, int a_part, const std::string& a_model = {})
-		{
-			const auto it = records.textureSets.find(a_set);
-			if (it == records.textureSets.end()) {
-				return;
-			}
-			for (const auto slot : { 0, 1, 3, 7 }) {
-				if (!a_model.empty() && !it->second[slot].empty()) {
-					out[Normalize(it->second[slot], "textures\\")].meshes.try_emplace(a_part, "meshes\\" + Normalize(a_model, "meshes\\"));
-				}
-			}
-			for (const auto slot : { 0, 1, 3, 7 }) {
-				if (!it->second[slot].empty()) {
-					out[Normalize(it->second[slot], "textures\\")].plugins.insert(a_set >> 32);
-				}
-			}
-			Texture(it->second[0], a_part, kDiffuse);
-			Texture(it->second[1], a_part, kNormal);
-			Texture(it->second[3], a_part, kSubsurface);
-			Texture(it->second[7], a_part, kSpecular);
-		}
-
-		// A mesh's skin shapes' texture sets, each texture counted once a mesh: 0 diffuse, 1 normal, 2 subsurface, 7 specular
-		void Mesh(const std::string& a_model, const std::vector<int>& a_parts, const std::vector<std::uint32_t>& a_shaders, bool a_bNamed = true)
-		{
-			if (a_model.empty()) {
-				return;
-			}
-			const auto path = "meshes\\" + Normalize(a_model, "meshes\\");
-			auto [it, bNew] = nifs.try_emplace(path);
-			if (bNew) {
-				if (const auto bytes = vfs.Read(path)) {
-					it->second = NifTextures(*bytes, a_shaders);
-				} else if (a_bNamed) {
-					++unreadable;
-				}
-			}
-			std::set<std::tuple<std::string, int, int>> named;
-			for (const auto& textures : it->second) {
-				const auto at = [&](std::size_t a_slot) { return a_slot < textures.size() ? textures[a_slot] : std::string(); };
-				for (const int part : a_parts) {
-					for (const auto slot : { 0, 1, 2, 7 }) {
-						if (!at(slot).empty()) {
-							out[Normalize(at(slot), "textures\\")].meshes.try_emplace(part, path);
-						}
-					}
-					for (const auto [slot, map] : { std::pair{ 0, kDiffuse }, std::pair{ 1, kNormal }, std::pair{ 2, kSubsurface }, std::pair{ 7, kSpecular } }) {
-						if (static_cast<std::size_t>(slot) < textures.size() && named.emplace(Lower(textures[static_cast<std::size_t>(slot)]), part, map).second) {
-							Texture(textures[static_cast<std::size_t>(slot)], part, map);
-						}
-					}
-				}
-			}
-		}
-
-		// The skin parts an addon's biped slots cover: 32 body, 33 hands, 37 feet, 40 tail, 52 where SOS and TNG put the penis
-		static std::vector<int> PartsOf(std::uint32_t a_slots)
-		{
-			std::vector<int> out;
-			for (const auto [bit, part] : { std::pair{ 2, kBody }, std::pair{ 3, kHands }, std::pair{ 7, kFeet }, std::pair{ 10, kTail }, std::pair{ 22, kPenis } }) {
-				if (a_slots & (1u << bit)) {
-					out.push_back(part);
-				}
-			}
-			return out;
-		}
-
-		void Skin(FormKey a_armor)
-		{
-			const auto armor = records.armors.find(a_armor);
-			if (armor == records.armors.end()) {
-				return;
-			}
-			for (const auto addonKey : armor->second) {
-				const auto addon = records.addons.find(addonKey);
-				if (addon == records.addons.end()) {
-					continue;
-				}
-				const auto parts = PartsOf(addon->second.slots);
-				for (const auto& model : addon->second.models) {
-					Mesh(model, parts, { 5 });
-				}
-			}
-		}
-
-		void Run()
-		{
-			for (const auto& [form, race] : records.races) {
-				Skin(race.skin);
-				for (const auto face : race.faces) {
-					TextureSet(face, kHead);
-				}
-			}
-			for (const auto& [form, npc] : records.npcs) {
-				Skin(npc.skin);
-				TextureSet(npc.face, kHead);
-				for (const auto part : npc.parts) {
-					if (IsMouth(records, part)) {
-						TextureSet(records.headParts.at(part).textures, kMouth);
-					}
-				}
-				// No record names an NPC's FaceGen mesh, so a missing one is no fault
-				if (HasOwnSkin(records, npc)) {
-					Mesh(FaceGenPath(records, form), { kHead }, { 4 }, false);
-				}
-			}
-			// Any addon's own skin texture sets, and the meshes of what SOS and TNG put in slot 52
-			for (const auto& [form, addon] : records.addons) {
-				const auto parts = PartsOf(addon.slots);
-				for (std::size_t sex = 0; sex < 2; ++sex) {
-					for (const int part : parts) {
-						TextureSet(addon.skins[sex], part, addon.models[sex]);
-					}
-					if (const auto list = records.formLists.find(addon.swaps[sex]); list != records.formLists.end()) {
-						for (const auto set : list->second) {
-							for (const int part : parts) {
-								TextureSet(set, part, addon.models[sex]);
-							}
-						}
-					}
-				}
-				if (addon.slots & (1u << 22)) {
-					for (const auto& model : addon.models) {
-						Mesh(model, { kPenis }, { 5 });
-					}
-				}
-			}
-			// Face and mouth head parts: their texture set and their mesh's shapes
-			for (const auto& [form, part] : records.headParts) {
-				if (part.type == 1) {
-					TextureSet(part.textures, kHead, part.model);
-					Mesh(part.model, { kHead }, ShadersOf(kHead));
-				} else if (IsMouth(records, form)) {
-					// Races list their mouths, NPCs do not: every mouth head part, its textures in its mesh
-					TextureSet(part.textures, kMouth, part.model);
-					Mesh(part.model, { kMouth }, ShadersOf(kMouth));
-				}
-			}
-			// A penis mesh's patch of body wears the body's texture: a texture that is the body's is not the penis's
-			for (auto& [path, known] : out) {
-				if (std::ranges::any_of(known.slots, [](const auto& a_slot) { return a_slot.first == kBody; })) {
-					std::erase_if(known.slots, [](const auto& a_slot) { return a_slot.first == kPenis; });
-				}
-			}
-		}
-	};
 
 	// Where a pack's texture comes from: a loose file, or an archive's entry
 	struct Source
@@ -1181,30 +954,11 @@ namespace
 		bool bDefault = false;  // the mod whose plugin names its textures, not a replacer of them
 		std::array<std::array<Source, kMaps.size()>, kParts.size()> files;
 		bool bChecked = true;
-		std::string entry;  // the TNG entry, the armor whose genitals wear it; empty for others
-		bool bNpc = false;  // one NPC's skin, its files from several folders: packed under their own paths
 		std::array<std::string, kParts.size()> meshes;  // the mesh each part shows on, under Data, for the preview
-		std::string type;      // what made its skin: Race, NPC, Armor, Variant, Head or Mouth
-		bool bVariant = false;  // a swap list's texture set: its files stay at their paths
-	};
-
-	// A skin's maps by path under Textures, per part
-	using Maps = std::array<std::string, kMaps.size()>;
-	using Paths = std::array<Maps, kParts.size()>;
-
-	// A skin as records make it: each part's maps, and the mesh each part shows on
-	struct Skin
-	{
-		std::string kind;  // its name, from its records
-		std::string type;  // what made it: Race, NPC, Armor, Variant, Head or Mouth
-		std::string prefix;  // before its name, as the armor before its race
-		std::string suffix;  // after the names, as the sex
-		Paths paths;
-		std::array<std::string, kParts.size()> meshes;
-		std::string entry;  // the TNG entry: the armor whose genitals wear it
-		bool bNpc = false;
-		bool bVariant = false;
-		std::set<std::string> own;  // an NPC's paths no race names
+		bool bRace = false;  // a race's variant of the base skin
+		bool bRsv = false;   // RSV's
+		bool bNpc = false;   // an NPC's own skin
+		bool bNewRace = false;  // a race a mod adds
 	};
 
 	// A name as a folder: no spaces, nothing Windows refuses in a path
@@ -1263,17 +1017,1857 @@ namespace
 		return modId + "_" + NoSpaces(title);
 	}
 
-	// A set's name in DCMF: "<kind> - Default" for the original, "<kind> - <mod>" for a replacer of it; an NPC's and a TNG entry's own name
+	// A set's name in DCMF: "<kind> - Default" for the original, "<kind> - <mod>" for a replacer of it, the kind alone for RSV
 	std::string SetName(const Replacer& a_replacer)
 	{
-		const auto by = a_replacer.bDefault ? std::string() : " - " + a_replacer.title;
-		if (a_replacer.bNpc) {
-			return "NPC - " + a_replacer.kind + " Skin" + by;
-		}
-		if (!a_replacer.entry.empty()) {
-			return "TNG - " + a_replacer.entry + by;
+		if (a_replacer.bRsv) {
+			return a_replacer.kind;
 		}
 		return a_replacer.kind + " - " + (a_replacer.bDefault ? "Default" : a_replacer.title);
+	}
+
+	// Every skin texture the tool knows, by its path under Textures: the row kind it goes in, the parts it skins and its map. The vanilla paths
+	// are the game's own files, UBE's its body and head
+	struct SkinPath
+	{
+		std::string_view path;
+		std::string_view kind;
+		std::vector<int> parts;
+		int map;
+		bool bKey = true;  // only this kind has it: a mod's row of the kind needs one
+	};
+
+	const std::vector<SkinPath>& SkinPaths()
+	{
+		static const std::vector<SkinPath> paths{
+		{ "actors\\character\\female\\femalebody_1.dds", "Female", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\female\\femalebody_1_msn.dds", "Female", { kBody, kFeet }, kNormal },
+		{ "actors\\character\\female\\femalebody_1_s.dds", "Female", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\female\\femalebody_1_sk.dds", "Female", { kBody, kFeet }, kSubsurface },
+		{ "actors\\character\\female\\femalehands_1.dds", "Female", { kHands }, kDiffuse },
+		{ "actors\\character\\female\\femalehands_1_msn.dds", "Female", { kHands }, kNormal },
+		{ "actors\\character\\female\\femalehands_1_s.dds", "Female", { kHands }, kSpecular },
+		{ "actors\\character\\female\\femalehands_1_sk.dds", "Female", { kHands }, kSubsurface },
+		{ "actors\\character\\female\\femalehead.dds", "Female", { kHead }, kDiffuse },
+		{ "actors\\character\\female\\femalehead_msn.dds", "Female", { kHead }, kNormal },
+		{ "actors\\character\\female\\femalehead_s.dds", "Female", { kHead }, kSpecular },
+		{ "actors\\character\\female\\femalehead_sk.dds", "Female", { kHead }, kSubsurface },
+		{ "actors\\character\\male\\malebody_1.dds", "Male", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\male\\malebody_1_msn.dds", "Male", { kBody, kFeet }, kNormal },
+		{ "actors\\character\\male\\malebody_1_s.dds", "Male", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\male\\malebody_1_sk.dds", "Male", { kBody, kFeet }, kSubsurface },
+		{ "actors\\character\\male\\malehands_1.dds", "Male", { kHands }, kDiffuse },
+		{ "actors\\character\\male\\malehands_1_msn.dds", "Male", { kHands }, kNormal },
+		{ "actors\\character\\male\\malehands_1_s.dds", "Male", { kHands }, kSpecular },
+		{ "actors\\character\\male\\malehands_1_sk.dds", "Male", { kHands }, kSubsurface },
+		{ "actors\\character\\male\\malehead.dds", "Male", { kHead }, kDiffuse },
+		{ "actors\\character\\male\\malehead_msn.dds", "Male", { kHead }, kNormal },
+		{ "actors\\character\\male\\malehead_s.dds", "Male", { kHead }, kSpecular },
+		{ "actors\\character\\male\\malehead_sk.dds", "Male", { kHead }, kSubsurface },
+		{ "actors\\character\\femaleold\\femalebody_1_msn.dds", "Old Female", { kBody, kFeet }, kNormal },
+		{ "actors\\character\\femaleold\\femalehands_1_msn.dds", "Old Female", { kHands }, kNormal },
+		{ "actors\\character\\femaleold\\femalehead_msn.dds", "Old Female", { kHead }, kNormal },
+		{ "actors\\character\\maleold\\malebody_1_msn.dds", "Old Male", { kBody, kFeet }, kNormal },
+		{ "actors\\character\\maleold\\malehands_1_msn.dds", "Old Male", { kHands }, kNormal },
+		{ "actors\\character\\maleold\\malehead_msn.dds", "Old Male", { kHead }, kNormal },
+		{ "actors\\character\\femaleorc\\femaleheadorc_msn.dds", "Orc Female", { kHead }, kNormal },
+		{ "actors\\character\\orcmale\\maleheadorc_msn.dds", "Orc Male", { kHead }, kNormal },
+		// NPCs with a skin of their own: the race the game gives them names their files
+		{ "actors\\character\\female\\astridbody.dds", "Astrid", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\female\\astridbody_msn.dds", "Astrid", { kBody, kFeet }, kNormal },
+		{ "actors\\character\\female\\astridbody_s.dds", "Astrid", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\female\\astridhands.dds", "Astrid", { kHands }, kDiffuse },
+		{ "actors\\character\\female\\astridhands_msn.dds", "Astrid", { kHands }, kNormal },
+		{ "actors\\character\\female\\astridhands_s.dds", "Astrid", { kHands }, kSpecular },
+		{ "actors\\character\\female\\astridhead.dds", "Astrid", { kHead }, kDiffuse },
+		{ "actors\\character\\female\\astridhead_msn.dds", "Astrid", { kHead }, kNormal },
+		{ "actors\\character\\female\\astridhead_s.dds", "Astrid", { kHead }, kSpecular },
+		{ "actors\\character\\female\\femalebodyafflicted.dds", "Afflicted Female", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\male\\malehandsafflicted.dds", "Afflicted Female", { kHands }, kDiffuse, false },
+		{ "actors\\character\\female\\femaleheadafflicted.dds", "Afflicted Female", { kHead }, kDiffuse },
+		{ "actors\\character\\male\\malebodyafflicted.dds", "Afflicted Male", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\male\\malehandsafflicted.dds", "Afflicted Male", { kHands }, kDiffuse },
+		{ "actors\\character\\male\\maleheadafflicted.dds", "Afflicted Male", { kHead }, kDiffuse },
+		{ "actors\\character\\male\\malebodysnowelf.dds", "Snow Elf Male", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\male\\malehandssnowelf.dds", "Snow Elf Male", { kHands }, kDiffuse },
+		{ "actors\\character\\male\\maleheadsnowelf.dds", "Snow Elf Male", { kHead }, kDiffuse },
+		{ "actors\\character\\argonianfemale\\argonianfemalebody.dds", "Argonian Female", { kBody, kFeet, kTail }, kDiffuse },
+		{ "actors\\character\\argonianfemale\\argonianfemalebody_msn.dds", "Argonian Female", { kBody, kFeet, kTail }, kNormal },
+		{ "actors\\character\\argonianfemale\\argonianfemalebody_s.dds", "Argonian Female", { kBody, kFeet, kTail }, kSpecular },
+		{ "actors\\character\\argonianfemale\\argonianfemalehands.dds", "Argonian Female", { kHands }, kDiffuse },
+		{ "actors\\character\\argonianfemale\\argonianfemalehands_msn.dds", "Argonian Female", { kHands }, kNormal },
+		{ "actors\\character\\argonianfemale\\argonianfemalehands_s.dds", "Argonian Female", { kHands }, kSpecular },
+		{ "actors\\character\\argonianfemale\\argonianfemalehead.dds", "Argonian Female", { kHead }, kDiffuse },
+		{ "actors\\character\\argonianfemale\\argonianfemalehead_msn.dds", "Argonian Female", { kHead }, kNormal },
+		{ "actors\\character\\argonianfemale\\argonianfemalehead_s.dds", "Argonian Female", { kHead }, kSpecular },
+		{ "actors\\character\\argonianmale\\argonianmalebody.dds", "Argonian Male", { kBody, kFeet, kTail }, kDiffuse },
+		{ "actors\\character\\argonianmale\\argonianmalebody_msn.dds", "Argonian Male", { kBody, kFeet, kTail }, kNormal },
+		{ "actors\\character\\argonianmale\\argonianmalebody_s.dds", "Argonian Male", { kBody, kFeet, kTail }, kSpecular },
+		{ "actors\\character\\argonianmale\\argonianmalehands.dds", "Argonian Male", { kHands }, kDiffuse },
+		{ "actors\\character\\argonianmale\\argonianmalehands_msn.dds", "Argonian Male", { kHands }, kNormal },
+		{ "actors\\character\\argonianmale\\argonianmalehands_s.dds", "Argonian Male", { kHands }, kSpecular },
+		{ "actors\\character\\argonianmale\\argonianmalehead.dds", "Argonian Male", { kHead }, kDiffuse },
+		{ "actors\\character\\argonianmale\\argonianmalehead_msn.dds", "Argonian Male", { kHead }, kNormal },
+		{ "actors\\character\\argonianmale\\argonianmalehead_s.dds", "Argonian Male", { kHead }, kSpecular },
+		{ "actors\\character\\argonianmale\\argonianmouth.dds", "Argonian Male", { kMouth }, kDiffuse },
+		{ "actors\\character\\argonianmale\\argonianmouth_msn.dds", "Argonian Male", { kMouth }, kNormal },
+		{ "actors\\character\\argonianmale\\argonianmouth_s.dds", "Argonian Male", { kMouth }, kSpecular },
+		{ "actors\\character\\khajiitfemale\\femalebody.dds", "Khajiit Female", { kBody, kFeet, kTail }, kDiffuse },
+		{ "actors\\character\\khajiitfemale\\femalebody_msn.dds", "Khajiit Female", { kBody, kFeet, kTail }, kNormal },
+		{ "actors\\character\\khajiitfemale\\femalebody_s.dds", "Khajiit Female", { kBody, kFeet, kTail }, kSpecular },
+		{ "actors\\character\\khajiitfemale\\femalehands.dds", "Khajiit Female", { kHands }, kDiffuse },
+		{ "actors\\character\\khajiitfemale\\femalehands_msn.dds", "Khajiit Female", { kHands }, kNormal },
+		{ "actors\\character\\khajiitfemale\\femalehands_s.dds", "Khajiit Female", { kHands }, kSpecular },
+		{ "actors\\character\\khajiitfemale\\femalehead.dds", "Khajiit Female", { kHead }, kDiffuse },
+		{ "actors\\character\\khajiitfemale\\femalehead_msn.dds", "Khajiit Female", { kHead }, kNormal },
+		{ "actors\\character\\khajiitfemale\\femalehead_s.dds", "Khajiit Female", { kHead }, kSpecular },
+		{ "actors\\character\\khajiitmale\\bodymale.dds", "Khajiit Male", { kBody, kFeet, kTail }, kDiffuse },
+		{ "actors\\character\\khajiitmale\\bodymale_msn.dds", "Khajiit Male", { kBody, kFeet, kTail }, kNormal },
+		{ "actors\\character\\khajiitmale\\bodymale_s.dds", "Khajiit Male", { kBody, kFeet, kTail }, kSpecular },
+		{ "actors\\character\\khajiitmale\\handsmale.dds", "Khajiit Male", { kHands }, kDiffuse },
+		{ "actors\\character\\khajiitmale\\handsmale_msn.dds", "Khajiit Male", { kHands }, kNormal },
+		{ "actors\\character\\khajiitmale\\handsmale_s.dds", "Khajiit Male", { kHands }, kSpecular },
+		{ "actors\\character\\khajiitmale\\khajiitmalehead.dds", "Khajiit Male", { kHead }, kDiffuse },
+		{ "actors\\character\\khajiitmale\\khajiitmalehead_msn.dds", "Khajiit Male", { kHead }, kNormal },
+		{ "actors\\character\\khajiitmale\\khajiitmalehead_s.dds", "Khajiit Male", { kHead }, kSpecular },
+		{ "actors\\character\\khajiitmale\\khajiitmouth.dds", "Khajiit Male", { kMouth }, kDiffuse },
+		{ "actors\\character\\khajiitmale\\khajiitmouth_msn.dds", "Khajiit Male", { kMouth }, kNormal },
+		{ "actors\\character\\khajiitmale\\khajiitmouth_s.dds", "Khajiit Male", { kMouth }, kSpecular },
+		{ "actors\\character\\bretonfemale\\femalehead_msn.dds", "Breton Female", { kHead }, kNormal },
+		{ "actors\\character\\bretonmale\\malehead_msn.dds", "Breton Male", { kHead }, kNormal },
+		{ "actors\\character\\darkelffemale\\femalehead_msn.dds", "Dark Elf Female", { kHead }, kNormal },
+		{ "actors\\character\\darkelfmale\\malehead_msn.dds", "Dark Elf Male", { kHead }, kNormal },
+		{ "actors\\character\\highelffemale\\femalehead_msn.dds", "High Elf Female", { kHead }, kNormal },
+		{ "actors\\character\\highelfmale\\malehead_msn.dds", "High Elf Male", { kHead }, kNormal },
+		{ "actors\\character\\imperialfemale\\femalehead_msn.dds", "Imperial Female", { kHead }, kNormal },
+		{ "actors\\character\\imperialmale\\malehead_msn.dds", "Imperial Male", { kHead }, kNormal },
+		{ "actors\\character\\redguardfemale\\femalehead_msn.dds", "Redguard Female", { kHead }, kNormal },
+		{ "actors\\character\\redguardmale\\malehead_msn.dds", "Redguard Male", { kHead }, kNormal },
+		{ "actors\\character\\woodelfmale\\malehead_msn.dds", "Wood Elf Male", { kHead }, kNormal },
+		{ "!ube\\body\\femalebody_1_d.dds", "UBE", { kBody, kHands, kFeet }, kDiffuse },
+		{ "!ube\\body\\femalebody_1_n.dds", "UBE", { kBody, kHands, kFeet }, kNormal },
+		{ "!ube\\body\\femalebody_1_sk.dds", "UBE", { kBody, kHands, kFeet }, kSubsurface },
+		{ "!ube\\body\\malebody_1_d.dds", "UBE", { kPenis }, kDiffuse },
+		{ "!ube\\body\\malebody_1_n.dds", "UBE", { kPenis }, kNormal },
+		{ "!ube\\head\\femalehead_d.dds", "UBE", { kHead }, kDiffuse },
+		{ "!ube\\head\\femalehead_n.dds", "UBE", { kHead }, kNormal },
+		{ "!ube\\head\\femalehead_sk.dds", "UBE", { kHead }, kSubsurface },
+		// RSV's looks, Rule Based Skin Distribution's way: each folder's own diffuse and specular, the subsurface RSV's sex folder shares, an
+		// age's head normal for its Old and Young kinds; files another look has too are no key
+		{ "actors\\character\\rsv\\nordfemale\\femalehead.dds", "RSV Nord Female", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\nordfemale\\femalehead_s.dds", "RSV Nord Female", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\nordfemale\\femalebody_1.dds", "RSV Nord Female", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\rsv\\nordfemale\\femalebody_1_s.dds", "RSV Nord Female", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\rsv\\nordfemale\\femalehands_1.dds", "RSV Nord Female", { kHands }, kDiffuse },
+		{ "actors\\character\\rsv\\nordfemale\\femalehands_1_s.dds", "RSV Nord Female", { kHands }, kSpecular },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV Nord Female", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Nord Female", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Nord Female", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\nordfemale\\femalehead.dds", "RSV Nord Female Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\nordfemale\\femalehead_s.dds", "RSV Nord Female Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\nordfemale\\femalebody_1.dds", "RSV Nord Female Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\nordfemale\\femalebody_1_s.dds", "RSV Nord Female Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\nordfemale\\femalehands_1.dds", "RSV Nord Female Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\nordfemale\\femalehands_1_s.dds", "RSV Nord Female Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV Nord Female Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Nord Female Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Nord Female Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\nordfemale\\femalehead_msn.dds", "RSV Nord Female Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\nordfemale\\femalehead.dds", "RSV Nord Female Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\nordfemale\\femalehead_s.dds", "RSV Nord Female Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\nordfemale\\femalebody_1.dds", "RSV Nord Female Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\nordfemale\\femalebody_1_s.dds", "RSV Nord Female Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\nordfemale\\femalehands_1.dds", "RSV Nord Female Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\nordfemale\\femalehands_1_s.dds", "RSV Nord Female Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV Nord Female Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Nord Female Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Nord Female Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\nordfemale\\femalehead_msn.dds", "RSV Nord Female Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\nordfemale\\femaleheadvampire.dds", "RSV Nord Female Vampire", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\nordfemale\\femaleheadvampire_s.dds", "RSV Nord Female Vampire", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\nordfemale\\femalebody_1.dds", "RSV Nord Female Vampire", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\nordfemale\\femalebody_1_s.dds", "RSV Nord Female Vampire", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\nordfemale\\femalehands_1.dds", "RSV Nord Female Vampire", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\nordfemale\\femalehands_1_s.dds", "RSV Nord Female Vampire", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femaleheadvampire_sk.dds", "RSV Nord Female Vampire", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Nord Female Vampire", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Nord Female Vampire", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\nordfemale\\femaleheadvampire.dds", "RSV Nord Female Vampire Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\nordfemale\\femaleheadvampire_s.dds", "RSV Nord Female Vampire Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\nordfemale\\femalebody_1.dds", "RSV Nord Female Vampire Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\nordfemale\\femalebody_1_s.dds", "RSV Nord Female Vampire Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\nordfemale\\femalehands_1.dds", "RSV Nord Female Vampire Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\nordfemale\\femalehands_1_s.dds", "RSV Nord Female Vampire Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femaleheadvampire_sk.dds", "RSV Nord Female Vampire Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Nord Female Vampire Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Nord Female Vampire Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\nordfemale\\femaleheadvampire_msn.dds", "RSV Nord Female Vampire Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\nordfemale\\femaleheadvampire.dds", "RSV Nord Female Vampire Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\nordfemale\\femaleheadvampire_s.dds", "RSV Nord Female Vampire Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\nordfemale\\femalebody_1.dds", "RSV Nord Female Vampire Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\nordfemale\\femalebody_1_s.dds", "RSV Nord Female Vampire Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\nordfemale\\femalehands_1.dds", "RSV Nord Female Vampire Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\nordfemale\\femalehands_1_s.dds", "RSV Nord Female Vampire Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femaleheadvampire_sk.dds", "RSV Nord Female Vampire Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Nord Female Vampire Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Nord Female Vampire Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\nordfemale\\femaleheadvampire_msn.dds", "RSV Nord Female Vampire Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\bretonfemale\\femalehead.dds", "RSV Breton Female", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\bretonfemale\\femalehead_s.dds", "RSV Breton Female", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\bretonfemale\\femalebody_1.dds", "RSV Breton Female", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\rsv\\bretonfemale\\femalebody_1_s.dds", "RSV Breton Female", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\rsv\\bretonfemale\\femalehands_1.dds", "RSV Breton Female", { kHands }, kDiffuse },
+		{ "actors\\character\\rsv\\bretonfemale\\femalehands_1_s.dds", "RSV Breton Female", { kHands }, kSpecular },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV Breton Female", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Breton Female", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Breton Female", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\bretonfemale\\femalehead.dds", "RSV Breton Female Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\bretonfemale\\femalehead_s.dds", "RSV Breton Female Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\bretonfemale\\femalebody_1.dds", "RSV Breton Female Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\bretonfemale\\femalebody_1_s.dds", "RSV Breton Female Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\bretonfemale\\femalehands_1.dds", "RSV Breton Female Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\bretonfemale\\femalehands_1_s.dds", "RSV Breton Female Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV Breton Female Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Breton Female Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Breton Female Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\bretonfemale\\femalehead_msn.dds", "RSV Breton Female Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\bretonfemale\\femalehead.dds", "RSV Breton Female Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\bretonfemale\\femalehead_s.dds", "RSV Breton Female Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\bretonfemale\\femalebody_1.dds", "RSV Breton Female Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\bretonfemale\\femalebody_1_s.dds", "RSV Breton Female Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\bretonfemale\\femalehands_1.dds", "RSV Breton Female Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\bretonfemale\\femalehands_1_s.dds", "RSV Breton Female Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV Breton Female Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Breton Female Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Breton Female Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\bretonfemale\\femalehead_msn.dds", "RSV Breton Female Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\bretonfemale\\femaleheadvampire.dds", "RSV Breton Female Vampire", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\bretonfemale\\femaleheadvampire_s.dds", "RSV Breton Female Vampire", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\bretonfemale\\femalebody_1.dds", "RSV Breton Female Vampire", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\bretonfemale\\femalebody_1_s.dds", "RSV Breton Female Vampire", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\bretonfemale\\femalehands_1.dds", "RSV Breton Female Vampire", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\bretonfemale\\femalehands_1_s.dds", "RSV Breton Female Vampire", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femaleheadvampire_sk.dds", "RSV Breton Female Vampire", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Breton Female Vampire", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Breton Female Vampire", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\bretonfemale\\femaleheadvampire.dds", "RSV Breton Female Vampire Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\bretonfemale\\femaleheadvampire_s.dds", "RSV Breton Female Vampire Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\bretonfemale\\femalebody_1.dds", "RSV Breton Female Vampire Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\bretonfemale\\femalebody_1_s.dds", "RSV Breton Female Vampire Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\bretonfemale\\femalehands_1.dds", "RSV Breton Female Vampire Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\bretonfemale\\femalehands_1_s.dds", "RSV Breton Female Vampire Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femaleheadvampire_sk.dds", "RSV Breton Female Vampire Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Breton Female Vampire Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Breton Female Vampire Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\bretonfemale\\femaleheadvampire_msn.dds", "RSV Breton Female Vampire Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\bretonfemale\\femaleheadvampire.dds", "RSV Breton Female Vampire Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\bretonfemale\\femaleheadvampire_s.dds", "RSV Breton Female Vampire Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\bretonfemale\\femalebody_1.dds", "RSV Breton Female Vampire Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\bretonfemale\\femalebody_1_s.dds", "RSV Breton Female Vampire Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\bretonfemale\\femalehands_1.dds", "RSV Breton Female Vampire Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\bretonfemale\\femalehands_1_s.dds", "RSV Breton Female Vampire Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femaleheadvampire_sk.dds", "RSV Breton Female Vampire Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Breton Female Vampire Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Breton Female Vampire Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\bretonfemale\\femaleheadvampire_msn.dds", "RSV Breton Female Vampire Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\darkelffemale\\femalehead.dds", "RSV Dark Elf Female", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\darkelffemale\\femalehead_s.dds", "RSV Dark Elf Female", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\darkelffemale\\femalebody_1.dds", "RSV Dark Elf Female", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\rsv\\darkelffemale\\femalebody_1_s.dds", "RSV Dark Elf Female", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\rsv\\darkelffemale\\femalehands_1.dds", "RSV Dark Elf Female", { kHands }, kDiffuse },
+		{ "actors\\character\\rsv\\darkelffemale\\femalehands_1_s.dds", "RSV Dark Elf Female", { kHands }, kSpecular },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV Dark Elf Female", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Dark Elf Female", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Dark Elf Female", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\darkelffemale\\femalehead.dds", "RSV Dark Elf Female Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelffemale\\femalehead_s.dds", "RSV Dark Elf Female Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\darkelffemale\\femalebody_1.dds", "RSV Dark Elf Female Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelffemale\\femalebody_1_s.dds", "RSV Dark Elf Female Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\darkelffemale\\femalehands_1.dds", "RSV Dark Elf Female Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelffemale\\femalehands_1_s.dds", "RSV Dark Elf Female Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV Dark Elf Female Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Dark Elf Female Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Dark Elf Female Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\darkelffemale\\femalehead_msn.dds", "RSV Dark Elf Female Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\darkelffemale\\femalehead.dds", "RSV Dark Elf Female Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelffemale\\femalehead_s.dds", "RSV Dark Elf Female Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\darkelffemale\\femalebody_1.dds", "RSV Dark Elf Female Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelffemale\\femalebody_1_s.dds", "RSV Dark Elf Female Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\darkelffemale\\femalehands_1.dds", "RSV Dark Elf Female Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelffemale\\femalehands_1_s.dds", "RSV Dark Elf Female Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV Dark Elf Female Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Dark Elf Female Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Dark Elf Female Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\darkelffemale\\femalehead_msn.dds", "RSV Dark Elf Female Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\darkelffemale\\femaleheadvampire.dds", "RSV Dark Elf Female Vampire", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\darkelffemale\\femaleheadvampire_s.dds", "RSV Dark Elf Female Vampire", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\darkelffemale\\femalebody_1.dds", "RSV Dark Elf Female Vampire", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelffemale\\femalebody_1_s.dds", "RSV Dark Elf Female Vampire", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\darkelffemale\\femalehands_1.dds", "RSV Dark Elf Female Vampire", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelffemale\\femalehands_1_s.dds", "RSV Dark Elf Female Vampire", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femaleheadvampire_sk.dds", "RSV Dark Elf Female Vampire", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Dark Elf Female Vampire", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Dark Elf Female Vampire", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\darkelffemale\\femaleheadvampire.dds", "RSV Dark Elf Female Vampire Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelffemale\\femaleheadvampire_s.dds", "RSV Dark Elf Female Vampire Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\darkelffemale\\femalebody_1.dds", "RSV Dark Elf Female Vampire Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelffemale\\femalebody_1_s.dds", "RSV Dark Elf Female Vampire Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\darkelffemale\\femalehands_1.dds", "RSV Dark Elf Female Vampire Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelffemale\\femalehands_1_s.dds", "RSV Dark Elf Female Vampire Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femaleheadvampire_sk.dds", "RSV Dark Elf Female Vampire Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Dark Elf Female Vampire Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Dark Elf Female Vampire Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\darkelffemale\\femaleheadvampire_msn.dds", "RSV Dark Elf Female Vampire Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\darkelffemale\\femaleheadvampire.dds", "RSV Dark Elf Female Vampire Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelffemale\\femaleheadvampire_s.dds", "RSV Dark Elf Female Vampire Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\darkelffemale\\femalebody_1.dds", "RSV Dark Elf Female Vampire Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelffemale\\femalebody_1_s.dds", "RSV Dark Elf Female Vampire Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\darkelffemale\\femalehands_1.dds", "RSV Dark Elf Female Vampire Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelffemale\\femalehands_1_s.dds", "RSV Dark Elf Female Vampire Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femaleheadvampire_sk.dds", "RSV Dark Elf Female Vampire Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Dark Elf Female Vampire Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Dark Elf Female Vampire Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\darkelffemale\\femaleheadvampire_msn.dds", "RSV Dark Elf Female Vampire Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\darkelffemale\\femaleheadfantasy.dds", "RSV Dark Elf Female Fantasy", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\darkelffemale\\femaleheadfantasy_s.dds", "RSV Dark Elf Female Fantasy", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\darkelffemale\\femalebodyfantasy_1.dds", "RSV Dark Elf Female Fantasy", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\rsv\\darkelffemale\\femalebodyfantasy_1_s.dds", "RSV Dark Elf Female Fantasy", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\rsv\\darkelffemale\\femalehandsfantasy_1.dds", "RSV Dark Elf Female Fantasy", { kHands }, kDiffuse },
+		{ "actors\\character\\rsv\\darkelffemale\\femalehandsfantasy_1_s.dds", "RSV Dark Elf Female Fantasy", { kHands }, kSpecular },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV Dark Elf Female Fantasy", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Dark Elf Female Fantasy", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Dark Elf Female Fantasy", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\darkelffemale\\femaleheadfantasy.dds", "RSV Dark Elf Female Fantasy Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelffemale\\femaleheadfantasy_s.dds", "RSV Dark Elf Female Fantasy Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\darkelffemale\\femalebodyfantasy_1.dds", "RSV Dark Elf Female Fantasy Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelffemale\\femalebodyfantasy_1_s.dds", "RSV Dark Elf Female Fantasy Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\darkelffemale\\femalehandsfantasy_1.dds", "RSV Dark Elf Female Fantasy Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelffemale\\femalehandsfantasy_1_s.dds", "RSV Dark Elf Female Fantasy Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV Dark Elf Female Fantasy Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Dark Elf Female Fantasy Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Dark Elf Female Fantasy Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\darkelffemale\\femaleheadfantasy_msn.dds", "RSV Dark Elf Female Fantasy Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\darkelffemale\\femaleheadfantasy.dds", "RSV Dark Elf Female Fantasy Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelffemale\\femaleheadfantasy_s.dds", "RSV Dark Elf Female Fantasy Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\darkelffemale\\femalebodyfantasy_1.dds", "RSV Dark Elf Female Fantasy Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelffemale\\femalebodyfantasy_1_s.dds", "RSV Dark Elf Female Fantasy Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\darkelffemale\\femalehandsfantasy_1.dds", "RSV Dark Elf Female Fantasy Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelffemale\\femalehandsfantasy_1_s.dds", "RSV Dark Elf Female Fantasy Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV Dark Elf Female Fantasy Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Dark Elf Female Fantasy Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Dark Elf Female Fantasy Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\darkelffemale\\femaleheadfantasy_msn.dds", "RSV Dark Elf Female Fantasy Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\highelffemale\\femalehead.dds", "RSV High Elf Female", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\highelffemale\\femalehead_s.dds", "RSV High Elf Female", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\highelffemale\\femalebody_1.dds", "RSV High Elf Female", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\rsv\\highelffemale\\femalebody_1_s.dds", "RSV High Elf Female", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\rsv\\highelffemale\\femalehands_1.dds", "RSV High Elf Female", { kHands }, kDiffuse },
+		{ "actors\\character\\rsv\\highelffemale\\femalehands_1_s.dds", "RSV High Elf Female", { kHands }, kSpecular },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV High Elf Female", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV High Elf Female", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV High Elf Female", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\highelffemale\\femalehead.dds", "RSV High Elf Female Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelffemale\\femalehead_s.dds", "RSV High Elf Female Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\highelffemale\\femalebody_1.dds", "RSV High Elf Female Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelffemale\\femalebody_1_s.dds", "RSV High Elf Female Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\highelffemale\\femalehands_1.dds", "RSV High Elf Female Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelffemale\\femalehands_1_s.dds", "RSV High Elf Female Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV High Elf Female Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV High Elf Female Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV High Elf Female Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\highelffemale\\femalehead_msn.dds", "RSV High Elf Female Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\highelffemale\\femalehead.dds", "RSV High Elf Female Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelffemale\\femalehead_s.dds", "RSV High Elf Female Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\highelffemale\\femalebody_1.dds", "RSV High Elf Female Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelffemale\\femalebody_1_s.dds", "RSV High Elf Female Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\highelffemale\\femalehands_1.dds", "RSV High Elf Female Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelffemale\\femalehands_1_s.dds", "RSV High Elf Female Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV High Elf Female Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV High Elf Female Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV High Elf Female Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\highelffemale\\femalehead_msn.dds", "RSV High Elf Female Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\highelffemale\\femaleheadvampire.dds", "RSV High Elf Female Vampire", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\highelffemale\\femaleheadvampire_s.dds", "RSV High Elf Female Vampire", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\highelffemale\\femalebody_1.dds", "RSV High Elf Female Vampire", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelffemale\\femalebody_1_s.dds", "RSV High Elf Female Vampire", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\highelffemale\\femalehands_1.dds", "RSV High Elf Female Vampire", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelffemale\\femalehands_1_s.dds", "RSV High Elf Female Vampire", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femaleheadvampire_sk.dds", "RSV High Elf Female Vampire", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV High Elf Female Vampire", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV High Elf Female Vampire", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\highelffemale\\femaleheadvampire.dds", "RSV High Elf Female Vampire Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelffemale\\femaleheadvampire_s.dds", "RSV High Elf Female Vampire Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\highelffemale\\femalebody_1.dds", "RSV High Elf Female Vampire Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelffemale\\femalebody_1_s.dds", "RSV High Elf Female Vampire Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\highelffemale\\femalehands_1.dds", "RSV High Elf Female Vampire Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelffemale\\femalehands_1_s.dds", "RSV High Elf Female Vampire Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femaleheadvampire_sk.dds", "RSV High Elf Female Vampire Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV High Elf Female Vampire Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV High Elf Female Vampire Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\highelffemale\\femaleheadvampire_msn.dds", "RSV High Elf Female Vampire Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\highelffemale\\femaleheadvampire.dds", "RSV High Elf Female Vampire Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelffemale\\femaleheadvampire_s.dds", "RSV High Elf Female Vampire Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\highelffemale\\femalebody_1.dds", "RSV High Elf Female Vampire Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelffemale\\femalebody_1_s.dds", "RSV High Elf Female Vampire Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\highelffemale\\femalehands_1.dds", "RSV High Elf Female Vampire Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelffemale\\femalehands_1_s.dds", "RSV High Elf Female Vampire Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femaleheadvampire_sk.dds", "RSV High Elf Female Vampire Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV High Elf Female Vampire Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV High Elf Female Vampire Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\highelffemale\\femaleheadvampire_msn.dds", "RSV High Elf Female Vampire Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\highelffemale\\femaleheadfantasy.dds", "RSV High Elf Female Fantasy", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\highelffemale\\femaleheadfantasy_s.dds", "RSV High Elf Female Fantasy", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\highelffemale\\femalebodyfantasy_1.dds", "RSV High Elf Female Fantasy", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\rsv\\highelffemale\\femalebodyfantasy_1_s.dds", "RSV High Elf Female Fantasy", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\rsv\\highelffemale\\femalehandsfantasy_1.dds", "RSV High Elf Female Fantasy", { kHands }, kDiffuse },
+		{ "actors\\character\\rsv\\highelffemale\\femalehandsfantasy_1_s.dds", "RSV High Elf Female Fantasy", { kHands }, kSpecular },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV High Elf Female Fantasy", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV High Elf Female Fantasy", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV High Elf Female Fantasy", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\highelffemale\\femaleheadfantasy.dds", "RSV High Elf Female Fantasy Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelffemale\\femaleheadfantasy_s.dds", "RSV High Elf Female Fantasy Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\highelffemale\\femalebodyfantasy_1.dds", "RSV High Elf Female Fantasy Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelffemale\\femalebodyfantasy_1_s.dds", "RSV High Elf Female Fantasy Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\highelffemale\\femalehandsfantasy_1.dds", "RSV High Elf Female Fantasy Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelffemale\\femalehandsfantasy_1_s.dds", "RSV High Elf Female Fantasy Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV High Elf Female Fantasy Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV High Elf Female Fantasy Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV High Elf Female Fantasy Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\highelffemale\\femaleheadfantasy_msn.dds", "RSV High Elf Female Fantasy Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\highelffemale\\femaleheadfantasy.dds", "RSV High Elf Female Fantasy Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelffemale\\femaleheadfantasy_s.dds", "RSV High Elf Female Fantasy Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\highelffemale\\femalebodyfantasy_1.dds", "RSV High Elf Female Fantasy Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelffemale\\femalebodyfantasy_1_s.dds", "RSV High Elf Female Fantasy Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\highelffemale\\femalehandsfantasy_1.dds", "RSV High Elf Female Fantasy Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelffemale\\femalehandsfantasy_1_s.dds", "RSV High Elf Female Fantasy Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV High Elf Female Fantasy Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV High Elf Female Fantasy Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV High Elf Female Fantasy Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\highelffemale\\femaleheadfantasy_msn.dds", "RSV High Elf Female Fantasy Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\imperialfemale\\femalehead.dds", "RSV Imperial Female", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\imperialfemale\\femalehead_s.dds", "RSV Imperial Female", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\imperialfemale\\femalebody_1.dds", "RSV Imperial Female", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\rsv\\imperialfemale\\femalebody_1_s.dds", "RSV Imperial Female", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\rsv\\imperialfemale\\femalehands_1.dds", "RSV Imperial Female", { kHands }, kDiffuse },
+		{ "actors\\character\\rsv\\imperialfemale\\femalehands_1_s.dds", "RSV Imperial Female", { kHands }, kSpecular },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV Imperial Female", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Imperial Female", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Imperial Female", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\imperialfemale\\femalehead.dds", "RSV Imperial Female Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\imperialfemale\\femalehead_s.dds", "RSV Imperial Female Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\imperialfemale\\femalebody_1.dds", "RSV Imperial Female Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\imperialfemale\\femalebody_1_s.dds", "RSV Imperial Female Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\imperialfemale\\femalehands_1.dds", "RSV Imperial Female Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\imperialfemale\\femalehands_1_s.dds", "RSV Imperial Female Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV Imperial Female Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Imperial Female Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Imperial Female Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\imperialfemale\\femalehead_msn.dds", "RSV Imperial Female Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\imperialfemale\\femalehead.dds", "RSV Imperial Female Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\imperialfemale\\femalehead_s.dds", "RSV Imperial Female Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\imperialfemale\\femalebody_1.dds", "RSV Imperial Female Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\imperialfemale\\femalebody_1_s.dds", "RSV Imperial Female Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\imperialfemale\\femalehands_1.dds", "RSV Imperial Female Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\imperialfemale\\femalehands_1_s.dds", "RSV Imperial Female Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV Imperial Female Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Imperial Female Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Imperial Female Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\imperialfemale\\femalehead_msn.dds", "RSV Imperial Female Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\imperialfemale\\femaleheadvampire.dds", "RSV Imperial Female Vampire", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\imperialfemale\\femaleheadvampire_s.dds", "RSV Imperial Female Vampire", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\imperialfemale\\femalebody_1.dds", "RSV Imperial Female Vampire", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\imperialfemale\\femalebody_1_s.dds", "RSV Imperial Female Vampire", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\imperialfemale\\femalehands_1.dds", "RSV Imperial Female Vampire", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\imperialfemale\\femalehands_1_s.dds", "RSV Imperial Female Vampire", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femaleheadvampire_sk.dds", "RSV Imperial Female Vampire", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Imperial Female Vampire", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Imperial Female Vampire", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\imperialfemale\\femaleheadvampire.dds", "RSV Imperial Female Vampire Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\imperialfemale\\femaleheadvampire_s.dds", "RSV Imperial Female Vampire Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\imperialfemale\\femalebody_1.dds", "RSV Imperial Female Vampire Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\imperialfemale\\femalebody_1_s.dds", "RSV Imperial Female Vampire Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\imperialfemale\\femalehands_1.dds", "RSV Imperial Female Vampire Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\imperialfemale\\femalehands_1_s.dds", "RSV Imperial Female Vampire Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femaleheadvampire_sk.dds", "RSV Imperial Female Vampire Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Imperial Female Vampire Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Imperial Female Vampire Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\imperialfemale\\femaleheadvampire_msn.dds", "RSV Imperial Female Vampire Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\imperialfemale\\femaleheadvampire.dds", "RSV Imperial Female Vampire Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\imperialfemale\\femaleheadvampire_s.dds", "RSV Imperial Female Vampire Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\imperialfemale\\femalebody_1.dds", "RSV Imperial Female Vampire Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\imperialfemale\\femalebody_1_s.dds", "RSV Imperial Female Vampire Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\imperialfemale\\femalehands_1.dds", "RSV Imperial Female Vampire Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\imperialfemale\\femalehands_1_s.dds", "RSV Imperial Female Vampire Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femaleheadvampire_sk.dds", "RSV Imperial Female Vampire Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Imperial Female Vampire Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Imperial Female Vampire Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\imperialfemale\\femaleheadvampire_msn.dds", "RSV Imperial Female Vampire Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\redguardfemale\\femalehead.dds", "RSV Redguard Female", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\redguardfemale\\femalehead_s.dds", "RSV Redguard Female", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\redguardfemale\\femalebody_1.dds", "RSV Redguard Female", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\rsv\\redguardfemale\\femalebody_1_s.dds", "RSV Redguard Female", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\rsv\\redguardfemale\\femalehands_1.dds", "RSV Redguard Female", { kHands }, kDiffuse },
+		{ "actors\\character\\rsv\\redguardfemale\\femalehands_1_s.dds", "RSV Redguard Female", { kHands }, kSpecular },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV Redguard Female", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Redguard Female", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Redguard Female", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\redguardfemale\\femalehead.dds", "RSV Redguard Female Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\redguardfemale\\femalehead_s.dds", "RSV Redguard Female Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\redguardfemale\\femalebody_1.dds", "RSV Redguard Female Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\redguardfemale\\femalebody_1_s.dds", "RSV Redguard Female Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\redguardfemale\\femalehands_1.dds", "RSV Redguard Female Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\redguardfemale\\femalehands_1_s.dds", "RSV Redguard Female Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV Redguard Female Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Redguard Female Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Redguard Female Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\redguardfemale\\femalehead_msn.dds", "RSV Redguard Female Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\redguardfemale\\femalehead.dds", "RSV Redguard Female Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\redguardfemale\\femalehead_s.dds", "RSV Redguard Female Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\redguardfemale\\femalebody_1.dds", "RSV Redguard Female Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\redguardfemale\\femalebody_1_s.dds", "RSV Redguard Female Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\redguardfemale\\femalehands_1.dds", "RSV Redguard Female Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\redguardfemale\\femalehands_1_s.dds", "RSV Redguard Female Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV Redguard Female Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Redguard Female Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Redguard Female Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\redguardfemale\\femalehead_msn.dds", "RSV Redguard Female Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\redguardfemale\\femaleheadvampire.dds", "RSV Redguard Female Vampire", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\redguardfemale\\femaleheadvampire_s.dds", "RSV Redguard Female Vampire", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\redguardfemale\\femalebody_1.dds", "RSV Redguard Female Vampire", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\redguardfemale\\femalebody_1_s.dds", "RSV Redguard Female Vampire", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\redguardfemale\\femalehands_1.dds", "RSV Redguard Female Vampire", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\redguardfemale\\femalehands_1_s.dds", "RSV Redguard Female Vampire", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femaleheadvampire_sk.dds", "RSV Redguard Female Vampire", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Redguard Female Vampire", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Redguard Female Vampire", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\redguardfemale\\femaleheadvampire.dds", "RSV Redguard Female Vampire Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\redguardfemale\\femaleheadvampire_s.dds", "RSV Redguard Female Vampire Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\redguardfemale\\femalebody_1.dds", "RSV Redguard Female Vampire Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\redguardfemale\\femalebody_1_s.dds", "RSV Redguard Female Vampire Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\redguardfemale\\femalehands_1.dds", "RSV Redguard Female Vampire Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\redguardfemale\\femalehands_1_s.dds", "RSV Redguard Female Vampire Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femaleheadvampire_sk.dds", "RSV Redguard Female Vampire Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Redguard Female Vampire Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Redguard Female Vampire Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\redguardfemale\\femaleheadvampire_msn.dds", "RSV Redguard Female Vampire Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\redguardfemale\\femaleheadvampire.dds", "RSV Redguard Female Vampire Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\redguardfemale\\femaleheadvampire_s.dds", "RSV Redguard Female Vampire Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\redguardfemale\\femalebody_1.dds", "RSV Redguard Female Vampire Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\redguardfemale\\femalebody_1_s.dds", "RSV Redguard Female Vampire Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\redguardfemale\\femalehands_1.dds", "RSV Redguard Female Vampire Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\redguardfemale\\femalehands_1_s.dds", "RSV Redguard Female Vampire Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femaleheadvampire_sk.dds", "RSV Redguard Female Vampire Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Redguard Female Vampire Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Redguard Female Vampire Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\redguardfemale\\femaleheadvampire_msn.dds", "RSV Redguard Female Vampire Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\woodelffemale\\femalehead.dds", "RSV Wood Elf Female", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\woodelffemale\\femalehead_s.dds", "RSV Wood Elf Female", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\woodelffemale\\femalebody_1.dds", "RSV Wood Elf Female", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\rsv\\woodelffemale\\femalebody_1_s.dds", "RSV Wood Elf Female", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\rsv\\woodelffemale\\femalehands_1.dds", "RSV Wood Elf Female", { kHands }, kDiffuse },
+		{ "actors\\character\\rsv\\woodelffemale\\femalehands_1_s.dds", "RSV Wood Elf Female", { kHands }, kSpecular },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV Wood Elf Female", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Wood Elf Female", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Wood Elf Female", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\woodelffemale\\femalehead.dds", "RSV Wood Elf Female Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelffemale\\femalehead_s.dds", "RSV Wood Elf Female Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\woodelffemale\\femalebody_1.dds", "RSV Wood Elf Female Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelffemale\\femalebody_1_s.dds", "RSV Wood Elf Female Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\woodelffemale\\femalehands_1.dds", "RSV Wood Elf Female Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelffemale\\femalehands_1_s.dds", "RSV Wood Elf Female Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV Wood Elf Female Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Wood Elf Female Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Wood Elf Female Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\woodelffemale\\femalehead_msn.dds", "RSV Wood Elf Female Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\woodelffemale\\femalehead.dds", "RSV Wood Elf Female Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelffemale\\femalehead_s.dds", "RSV Wood Elf Female Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\woodelffemale\\femalebody_1.dds", "RSV Wood Elf Female Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelffemale\\femalebody_1_s.dds", "RSV Wood Elf Female Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\woodelffemale\\femalehands_1.dds", "RSV Wood Elf Female Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelffemale\\femalehands_1_s.dds", "RSV Wood Elf Female Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV Wood Elf Female Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Wood Elf Female Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Wood Elf Female Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\woodelffemale\\femalehead_msn.dds", "RSV Wood Elf Female Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\woodelffemale\\femaleheadvampire.dds", "RSV Wood Elf Female Vampire", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\woodelffemale\\femaleheadvampire_s.dds", "RSV Wood Elf Female Vampire", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\woodelffemale\\femalebody_1.dds", "RSV Wood Elf Female Vampire", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelffemale\\femalebody_1_s.dds", "RSV Wood Elf Female Vampire", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\woodelffemale\\femalehands_1.dds", "RSV Wood Elf Female Vampire", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelffemale\\femalehands_1_s.dds", "RSV Wood Elf Female Vampire", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femaleheadvampire_sk.dds", "RSV Wood Elf Female Vampire", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Wood Elf Female Vampire", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Wood Elf Female Vampire", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\woodelffemale\\femaleheadvampire.dds", "RSV Wood Elf Female Vampire Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelffemale\\femaleheadvampire_s.dds", "RSV Wood Elf Female Vampire Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\woodelffemale\\femalebody_1.dds", "RSV Wood Elf Female Vampire Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelffemale\\femalebody_1_s.dds", "RSV Wood Elf Female Vampire Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\woodelffemale\\femalehands_1.dds", "RSV Wood Elf Female Vampire Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelffemale\\femalehands_1_s.dds", "RSV Wood Elf Female Vampire Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femaleheadvampire_sk.dds", "RSV Wood Elf Female Vampire Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Wood Elf Female Vampire Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Wood Elf Female Vampire Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\woodelffemale\\femaleheadvampire_msn.dds", "RSV Wood Elf Female Vampire Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\woodelffemale\\femaleheadvampire.dds", "RSV Wood Elf Female Vampire Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelffemale\\femaleheadvampire_s.dds", "RSV Wood Elf Female Vampire Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\woodelffemale\\femalebody_1.dds", "RSV Wood Elf Female Vampire Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelffemale\\femalebody_1_s.dds", "RSV Wood Elf Female Vampire Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\woodelffemale\\femalehands_1.dds", "RSV Wood Elf Female Vampire Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelffemale\\femalehands_1_s.dds", "RSV Wood Elf Female Vampire Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femaleheadvampire_sk.dds", "RSV Wood Elf Female Vampire Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Wood Elf Female Vampire Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Wood Elf Female Vampire Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\woodelffemale\\femaleheadvampire_msn.dds", "RSV Wood Elf Female Vampire Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\woodelffemale\\femaleheadfantasy.dds", "RSV Wood Elf Female Fantasy", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\woodelffemale\\femaleheadfantasy_s.dds", "RSV Wood Elf Female Fantasy", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\woodelffemale\\femalebodyfantasy_1.dds", "RSV Wood Elf Female Fantasy", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\rsv\\woodelffemale\\femalebodyfantasy_1_s.dds", "RSV Wood Elf Female Fantasy", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\rsv\\woodelffemale\\femalehandsfantasy_1.dds", "RSV Wood Elf Female Fantasy", { kHands }, kDiffuse },
+		{ "actors\\character\\rsv\\woodelffemale\\femalehandsfantasy_1_s.dds", "RSV Wood Elf Female Fantasy", { kHands }, kSpecular },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV Wood Elf Female Fantasy", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Wood Elf Female Fantasy", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Wood Elf Female Fantasy", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\woodelffemale\\femaleheadfantasy.dds", "RSV Wood Elf Female Fantasy Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelffemale\\femaleheadfantasy_s.dds", "RSV Wood Elf Female Fantasy Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\woodelffemale\\femalebodyfantasy_1.dds", "RSV Wood Elf Female Fantasy Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelffemale\\femalebodyfantasy_1_s.dds", "RSV Wood Elf Female Fantasy Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\woodelffemale\\femalehandsfantasy_1.dds", "RSV Wood Elf Female Fantasy Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelffemale\\femalehandsfantasy_1_s.dds", "RSV Wood Elf Female Fantasy Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV Wood Elf Female Fantasy Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Wood Elf Female Fantasy Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Wood Elf Female Fantasy Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\woodelffemale\\femaleheadfantasy_msn.dds", "RSV Wood Elf Female Fantasy Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\woodelffemale\\femaleheadfantasy.dds", "RSV Wood Elf Female Fantasy Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelffemale\\femaleheadfantasy_s.dds", "RSV Wood Elf Female Fantasy Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\woodelffemale\\femalebodyfantasy_1.dds", "RSV Wood Elf Female Fantasy Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelffemale\\femalebodyfantasy_1_s.dds", "RSV Wood Elf Female Fantasy Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\woodelffemale\\femalehandsfantasy_1.dds", "RSV Wood Elf Female Fantasy Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelffemale\\femalehandsfantasy_1_s.dds", "RSV Wood Elf Female Fantasy Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV Wood Elf Female Fantasy Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Wood Elf Female Fantasy Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Wood Elf Female Fantasy Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\woodelffemale\\femaleheadfantasy_msn.dds", "RSV Wood Elf Female Fantasy Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\asianfemale\\femalehead.dds", "RSV Asian Female", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\asianfemale\\femalehead_s.dds", "RSV Asian Female", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\asianfemale\\femalebody_1.dds", "RSV Asian Female", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\rsv\\asianfemale\\femalebody_1_s.dds", "RSV Asian Female", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\rsv\\asianfemale\\femalehands_1.dds", "RSV Asian Female", { kHands }, kDiffuse },
+		{ "actors\\character\\rsv\\asianfemale\\femalehands_1_s.dds", "RSV Asian Female", { kHands }, kSpecular },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV Asian Female", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Asian Female", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Asian Female", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\asianfemale\\femalehead.dds", "RSV Asian Female Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\asianfemale\\femalehead_s.dds", "RSV Asian Female Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\asianfemale\\femalebody_1.dds", "RSV Asian Female Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\asianfemale\\femalebody_1_s.dds", "RSV Asian Female Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\asianfemale\\femalehands_1.dds", "RSV Asian Female Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\asianfemale\\femalehands_1_s.dds", "RSV Asian Female Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV Asian Female Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Asian Female Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Asian Female Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\asianfemale\\femalehead_msn.dds", "RSV Asian Female Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\asianfemale\\femalehead.dds", "RSV Asian Female Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\asianfemale\\femalehead_s.dds", "RSV Asian Female Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\asianfemale\\femalebody_1.dds", "RSV Asian Female Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\asianfemale\\femalebody_1_s.dds", "RSV Asian Female Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\asianfemale\\femalehands_1.dds", "RSV Asian Female Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\asianfemale\\femalehands_1_s.dds", "RSV Asian Female Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV Asian Female Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Asian Female Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Asian Female Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\asianfemale\\femalehead_msn.dds", "RSV Asian Female Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\asianfemale\\femaleheadvampire.dds", "RSV Asian Female Vampire", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\asianfemale\\femaleheadvampire_s.dds", "RSV Asian Female Vampire", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\asianfemale\\femalebody_1.dds", "RSV Asian Female Vampire", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\asianfemale\\femalebody_1_s.dds", "RSV Asian Female Vampire", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\asianfemale\\femalehands_1.dds", "RSV Asian Female Vampire", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\asianfemale\\femalehands_1_s.dds", "RSV Asian Female Vampire", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femaleheadvampire_sk.dds", "RSV Asian Female Vampire", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Asian Female Vampire", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Asian Female Vampire", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\asianfemale\\femaleheadvampire.dds", "RSV Asian Female Vampire Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\asianfemale\\femaleheadvampire_s.dds", "RSV Asian Female Vampire Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\asianfemale\\femalebody_1.dds", "RSV Asian Female Vampire Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\asianfemale\\femalebody_1_s.dds", "RSV Asian Female Vampire Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\asianfemale\\femalehands_1.dds", "RSV Asian Female Vampire Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\asianfemale\\femalehands_1_s.dds", "RSV Asian Female Vampire Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femaleheadvampire_sk.dds", "RSV Asian Female Vampire Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Asian Female Vampire Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Asian Female Vampire Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\asianfemale\\femaleheadvampire_msn.dds", "RSV Asian Female Vampire Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\asianfemale\\femaleheadvampire.dds", "RSV Asian Female Vampire Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\asianfemale\\femaleheadvampire_s.dds", "RSV Asian Female Vampire Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\asianfemale\\femalebody_1.dds", "RSV Asian Female Vampire Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\asianfemale\\femalebody_1_s.dds", "RSV Asian Female Vampire Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\asianfemale\\femalehands_1.dds", "RSV Asian Female Vampire Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\asianfemale\\femalehands_1_s.dds", "RSV Asian Female Vampire Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femaleheadvampire_sk.dds", "RSV Asian Female Vampire Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Asian Female Vampire Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Asian Female Vampire Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\asianfemale\\femaleheadvampire_msn.dds", "RSV Asian Female Vampire Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\dremorafemale\\femalehead.dds", "RSV Dremora Female", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\dremorafemale\\femalehead_s.dds", "RSV Dremora Female", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\dremorafemale\\femalebody_1.dds", "RSV Dremora Female", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\rsv\\dremorafemale\\femalebody_1_s.dds", "RSV Dremora Female", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\rsv\\dremorafemale\\femalehands_1.dds", "RSV Dremora Female", { kHands }, kDiffuse },
+		{ "actors\\character\\rsv\\dremorafemale\\femalehands_1_s.dds", "RSV Dremora Female", { kHands }, kSpecular },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV Dremora Female", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Dremora Female", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Dremora Female", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\femaleorc\\femalehead.dds", "RSV Orc Female", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\femaleorc\\femalehead_s.dds", "RSV Orc Female", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\femaleorc\\femalebody_1.dds", "RSV Orc Female", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\rsv\\femaleorc\\femalebody_1_s.dds", "RSV Orc Female", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\rsv\\femaleorc\\femalehands_1.dds", "RSV Orc Female", { kHands }, kDiffuse },
+		{ "actors\\character\\rsv\\femaleorc\\femalehands_1_s.dds", "RSV Orc Female", { kHands }, kSpecular },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV Orc Female", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Orc Female", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Orc Female", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\femaleorc\\femalehead.dds", "RSV Orc Female Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\femaleorc\\femalehead_s.dds", "RSV Orc Female Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\femaleorc\\femalebody_1.dds", "RSV Orc Female Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\femaleorc\\femalebody_1_s.dds", "RSV Orc Female Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\femaleorc\\femalehands_1.dds", "RSV Orc Female Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\femaleorc\\femalehands_1_s.dds", "RSV Orc Female Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV Orc Female Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Orc Female Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Orc Female Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\femaleorc\\femalehead_msn.dds", "RSV Orc Female Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\femaleorc\\femalehead.dds", "RSV Orc Female Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\femaleorc\\femalehead_s.dds", "RSV Orc Female Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\femaleorc\\femalebody_1.dds", "RSV Orc Female Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\femaleorc\\femalebody_1_s.dds", "RSV Orc Female Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\femaleorc\\femalehands_1.dds", "RSV Orc Female Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\femaleorc\\femalehands_1_s.dds", "RSV Orc Female Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV Orc Female Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Orc Female Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Orc Female Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\femaleorc\\femalehead_msn.dds", "RSV Orc Female Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\femaleorc\\femaleheadvampire.dds", "RSV Orc Female Vampire", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\femaleorc\\femaleheadvampire_s.dds", "RSV Orc Female Vampire", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\femaleorc\\femalebody_1.dds", "RSV Orc Female Vampire", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\femaleorc\\femalebody_1_s.dds", "RSV Orc Female Vampire", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\femaleorc\\femalehands_1.dds", "RSV Orc Female Vampire", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\femaleorc\\femalehands_1_s.dds", "RSV Orc Female Vampire", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femaleheadvampire_sk.dds", "RSV Orc Female Vampire", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Orc Female Vampire", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Orc Female Vampire", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\femaleorc\\femaleheadvampire.dds", "RSV Orc Female Vampire Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\femaleorc\\femaleheadvampire_s.dds", "RSV Orc Female Vampire Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\femaleorc\\femalebody_1.dds", "RSV Orc Female Vampire Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\femaleorc\\femalebody_1_s.dds", "RSV Orc Female Vampire Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\femaleorc\\femalehands_1.dds", "RSV Orc Female Vampire Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\femaleorc\\femalehands_1_s.dds", "RSV Orc Female Vampire Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femaleheadvampire_sk.dds", "RSV Orc Female Vampire Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Orc Female Vampire Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Orc Female Vampire Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\femaleorc\\femaleheadvampire_msn.dds", "RSV Orc Female Vampire Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\femaleorc\\femaleheadvampire.dds", "RSV Orc Female Vampire Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\femaleorc\\femaleheadvampire_s.dds", "RSV Orc Female Vampire Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\femaleorc\\femalebody_1.dds", "RSV Orc Female Vampire Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\femaleorc\\femalebody_1_s.dds", "RSV Orc Female Vampire Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\femaleorc\\femalehands_1.dds", "RSV Orc Female Vampire Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\femaleorc\\femalehands_1_s.dds", "RSV Orc Female Vampire Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femaleheadvampire_sk.dds", "RSV Orc Female Vampire Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Orc Female Vampire Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Orc Female Vampire Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\femaleorc\\femaleheadvampire_msn.dds", "RSV Orc Female Vampire Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\femaleorc\\femaleheadfantasy.dds", "RSV Orc Female Fantasy", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\femaleorc\\femaleheadfantasy_s.dds", "RSV Orc Female Fantasy", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\femaleorc\\femalebodyfantasy_1.dds", "RSV Orc Female Fantasy", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\rsv\\femaleorc\\femalebodyfantasy_1_s.dds", "RSV Orc Female Fantasy", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\rsv\\femaleorc\\femalehandsfantasy_1.dds", "RSV Orc Female Fantasy", { kHands }, kDiffuse },
+		{ "actors\\character\\rsv\\femaleorc\\femalehandsfantasy_1_s.dds", "RSV Orc Female Fantasy", { kHands }, kSpecular },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV Orc Female Fantasy", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Orc Female Fantasy", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Orc Female Fantasy", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\femaleorc\\femaleheadfantasy.dds", "RSV Orc Female Fantasy Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\femaleorc\\femaleheadfantasy_s.dds", "RSV Orc Female Fantasy Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\femaleorc\\femalebodyfantasy_1.dds", "RSV Orc Female Fantasy Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\femaleorc\\femalebodyfantasy_1_s.dds", "RSV Orc Female Fantasy Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\femaleorc\\femalehandsfantasy_1.dds", "RSV Orc Female Fantasy Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\femaleorc\\femalehandsfantasy_1_s.dds", "RSV Orc Female Fantasy Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV Orc Female Fantasy Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Orc Female Fantasy Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Orc Female Fantasy Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\femaleorc\\femaleheadfantasy_msn.dds", "RSV Orc Female Fantasy Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\femaleorc\\femaleheadfantasy.dds", "RSV Orc Female Fantasy Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\femaleorc\\femaleheadfantasy_s.dds", "RSV Orc Female Fantasy Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\femaleorc\\femalebodyfantasy_1.dds", "RSV Orc Female Fantasy Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\femaleorc\\femalebodyfantasy_1_s.dds", "RSV Orc Female Fantasy Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\femaleorc\\femalehandsfantasy_1.dds", "RSV Orc Female Fantasy Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\femaleorc\\femalehandsfantasy_1_s.dds", "RSV Orc Female Fantasy Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV Orc Female Fantasy Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Orc Female Fantasy Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Orc Female Fantasy Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\femaleorc\\femaleheadfantasy_msn.dds", "RSV Orc Female Fantasy Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\afflictedfemale\\femaleheadafflicted.dds", "RSV Afflicted Female", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\afflictedfemale\\femaleheadafflicted_s.dds", "RSV Afflicted Female", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\afflictedfemale\\femalebodyafflicted.dds", "RSV Afflicted Female", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\rsv\\afflictedfemale\\femalebodyafflicted_s.dds", "RSV Afflicted Female", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\rsv\\afflictedfemale\\femalehandsafflicted.dds", "RSV Afflicted Female", { kHands }, kDiffuse },
+		{ "actors\\character\\rsv\\afflictedfemale\\femalehandsafflicted_s.dds", "RSV Afflicted Female", { kHands }, kSpecular },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV Afflicted Female", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Afflicted Female", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Afflicted Female", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\femaleold\\femalehead.dds", "RSV Old Female", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\femaleold\\femalehead_s.dds", "RSV Old Female", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\femaleold\\femalebody_1.dds", "RSV Old Female", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\rsv\\femaleold\\femalebody_1_s.dds", "RSV Old Female", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\rsv\\femaleold\\femalehands_1.dds", "RSV Old Female", { kHands }, kDiffuse },
+		{ "actors\\character\\rsv\\femaleold\\femalehands_1_s.dds", "RSV Old Female", { kHands }, kSpecular },
+		{ "actors\\character\\rsv\\female\\femalehead_sk.dds", "RSV Old Female", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Old Female", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Old Female", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\vampirebeastfemale\\femaleheadvampire.dds", "RSV Vampire Beast Female", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\vampirebeastfemale\\femaleheadvampire_s.dds", "RSV Vampire Beast Female", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\vampirebeastfemale\\femalebody_1.dds", "RSV Vampire Beast Female", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\rsv\\vampirebeastfemale\\femalebody_1_s.dds", "RSV Vampire Beast Female", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\rsv\\vampirebeastfemale\\femalehands_1.dds", "RSV Vampire Beast Female", { kHands }, kDiffuse },
+		{ "actors\\character\\rsv\\vampirebeastfemale\\femalehands_1_s.dds", "RSV Vampire Beast Female", { kHands }, kSpecular },
+		{ "actors\\character\\rsv\\female\\femaleheadvampire_sk.dds", "RSV Vampire Beast Female", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalebody_1_sk.dds", "RSV Vampire Beast Female", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\female\\femalehands_1_sk.dds", "RSV Vampire Beast Female", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\nordmale\\malehead.dds", "RSV Nord Male", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\nordmale\\malehead_s.dds", "RSV Nord Male", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\nordmale\\malebody_1.dds", "RSV Nord Male", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\rsv\\nordmale\\malebody_1_s.dds", "RSV Nord Male", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\rsv\\nordmale\\malehands_1.dds", "RSV Nord Male", { kHands }, kDiffuse },
+		{ "actors\\character\\rsv\\nordmale\\malehands_1_s.dds", "RSV Nord Male", { kHands }, kSpecular },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Nord Male", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Nord Male", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Nord Male", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\nordmale\\malehead.dds", "RSV Nord Male Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\nordmale\\malehead_s.dds", "RSV Nord Male Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\nordmale\\malebody_1.dds", "RSV Nord Male Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\nordmale\\malebody_1_s.dds", "RSV Nord Male Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\nordmale\\malehands_1.dds", "RSV Nord Male Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\nordmale\\malehands_1_s.dds", "RSV Nord Male Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Nord Male Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Nord Male Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Nord Male Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\nordmale\\malehead_msn.dds", "RSV Nord Male Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\nordmale\\malehead.dds", "RSV Nord Male Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\nordmale\\malehead_s.dds", "RSV Nord Male Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\nordmale\\malebody_1.dds", "RSV Nord Male Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\nordmale\\malebody_1_s.dds", "RSV Nord Male Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\nordmale\\malehands_1.dds", "RSV Nord Male Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\nordmale\\malehands_1_s.dds", "RSV Nord Male Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Nord Male Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Nord Male Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Nord Male Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\nordmale\\malehead_msn.dds", "RSV Nord Male Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\nordmale\\maleheadvampire.dds", "RSV Nord Male Vampire", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\nordmale\\malehead_s.dds", "RSV Nord Male Vampire", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\nordmale\\malebody_1.dds", "RSV Nord Male Vampire", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\nordmale\\malebody_1_s.dds", "RSV Nord Male Vampire", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\nordmale\\malehands_1.dds", "RSV Nord Male Vampire", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\nordmale\\malehands_1_s.dds", "RSV Nord Male Vampire", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\maleheadvampire_sk.dds", "RSV Nord Male Vampire", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Nord Male Vampire", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Nord Male Vampire", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\nordmale\\maleheadvampire.dds", "RSV Nord Male Vampire Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\nordmale\\malehead_s.dds", "RSV Nord Male Vampire Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\nordmale\\malebody_1.dds", "RSV Nord Male Vampire Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\nordmale\\malebody_1_s.dds", "RSV Nord Male Vampire Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\nordmale\\malehands_1.dds", "RSV Nord Male Vampire Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\nordmale\\malehands_1_s.dds", "RSV Nord Male Vampire Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\maleheadvampire_sk.dds", "RSV Nord Male Vampire Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Nord Male Vampire Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Nord Male Vampire Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\nordmale\\maleheadvampire_msn.dds", "RSV Nord Male Vampire Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\nordmale\\maleheadvampire.dds", "RSV Nord Male Vampire Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\nordmale\\malehead_s.dds", "RSV Nord Male Vampire Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\nordmale\\malebody_1.dds", "RSV Nord Male Vampire Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\nordmale\\malebody_1_s.dds", "RSV Nord Male Vampire Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\nordmale\\malehands_1.dds", "RSV Nord Male Vampire Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\nordmale\\malehands_1_s.dds", "RSV Nord Male Vampire Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\maleheadvampire_sk.dds", "RSV Nord Male Vampire Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Nord Male Vampire Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Nord Male Vampire Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\nordmale\\maleheadvampire_msn.dds", "RSV Nord Male Vampire Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\bretonmale\\malehead.dds", "RSV Breton Male", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\bretonmale\\malehead_s.dds", "RSV Breton Male", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\bretonmale\\malebody_1.dds", "RSV Breton Male", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\rsv\\bretonmale\\malebody_1_s.dds", "RSV Breton Male", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\rsv\\bretonmale\\malehands_1.dds", "RSV Breton Male", { kHands }, kDiffuse },
+		{ "actors\\character\\rsv\\bretonmale\\malehands_1_s.dds", "RSV Breton Male", { kHands }, kSpecular },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Breton Male", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Breton Male", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Breton Male", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\bretonmale\\malehead.dds", "RSV Breton Male Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\bretonmale\\malehead_s.dds", "RSV Breton Male Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\bretonmale\\malebody_1.dds", "RSV Breton Male Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\bretonmale\\malebody_1_s.dds", "RSV Breton Male Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\bretonmale\\malehands_1.dds", "RSV Breton Male Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\bretonmale\\malehands_1_s.dds", "RSV Breton Male Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Breton Male Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Breton Male Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Breton Male Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\bretonmale\\malehead_msn.dds", "RSV Breton Male Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\bretonmale\\malehead.dds", "RSV Breton Male Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\bretonmale\\malehead_s.dds", "RSV Breton Male Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\bretonmale\\malebody_1.dds", "RSV Breton Male Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\bretonmale\\malebody_1_s.dds", "RSV Breton Male Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\bretonmale\\malehands_1.dds", "RSV Breton Male Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\bretonmale\\malehands_1_s.dds", "RSV Breton Male Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Breton Male Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Breton Male Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Breton Male Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\bretonmale\\malehead_msn.dds", "RSV Breton Male Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\bretonmale\\maleheadvampire.dds", "RSV Breton Male Vampire", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\bretonmale\\malehead_s.dds", "RSV Breton Male Vampire", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\bretonmale\\malebody_1.dds", "RSV Breton Male Vampire", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\bretonmale\\malebody_1_s.dds", "RSV Breton Male Vampire", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\bretonmale\\malehands_1.dds", "RSV Breton Male Vampire", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\bretonmale\\malehands_1_s.dds", "RSV Breton Male Vampire", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\maleheadvampire_sk.dds", "RSV Breton Male Vampire", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Breton Male Vampire", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Breton Male Vampire", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\bretonmale\\maleheadvampire.dds", "RSV Breton Male Vampire Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\bretonmale\\malehead_s.dds", "RSV Breton Male Vampire Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\bretonmale\\malebody_1.dds", "RSV Breton Male Vampire Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\bretonmale\\malebody_1_s.dds", "RSV Breton Male Vampire Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\bretonmale\\malehands_1.dds", "RSV Breton Male Vampire Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\bretonmale\\malehands_1_s.dds", "RSV Breton Male Vampire Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\maleheadvampire_sk.dds", "RSV Breton Male Vampire Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Breton Male Vampire Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Breton Male Vampire Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\bretonmale\\maleheadvampire_msn.dds", "RSV Breton Male Vampire Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\bretonmale\\maleheadvampire.dds", "RSV Breton Male Vampire Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\bretonmale\\malehead_s.dds", "RSV Breton Male Vampire Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\bretonmale\\malebody_1.dds", "RSV Breton Male Vampire Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\bretonmale\\malebody_1_s.dds", "RSV Breton Male Vampire Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\bretonmale\\malehands_1.dds", "RSV Breton Male Vampire Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\bretonmale\\malehands_1_s.dds", "RSV Breton Male Vampire Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\maleheadvampire_sk.dds", "RSV Breton Male Vampire Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Breton Male Vampire Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Breton Male Vampire Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\bretonmale\\maleheadvampire_msn.dds", "RSV Breton Male Vampire Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\darkelfmale\\malehead.dds", "RSV Dark Elf Male", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\darkelfmale\\malehead_s.dds", "RSV Dark Elf Male", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\darkelfmale\\malebody_1.dds", "RSV Dark Elf Male", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\rsv\\darkelfmale\\malebody_1_s.dds", "RSV Dark Elf Male", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\rsv\\darkelfmale\\malehands_1.dds", "RSV Dark Elf Male", { kHands }, kDiffuse },
+		{ "actors\\character\\rsv\\darkelfmale\\malehands_1_s.dds", "RSV Dark Elf Male", { kHands }, kSpecular },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Dark Elf Male", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Dark Elf Male", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Dark Elf Male", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\darkelfmale\\malehead.dds", "RSV Dark Elf Male Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelfmale\\malehead_s.dds", "RSV Dark Elf Male Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\darkelfmale\\malebody_1.dds", "RSV Dark Elf Male Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelfmale\\malebody_1_s.dds", "RSV Dark Elf Male Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\darkelfmale\\malehands_1.dds", "RSV Dark Elf Male Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelfmale\\malehands_1_s.dds", "RSV Dark Elf Male Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Dark Elf Male Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Dark Elf Male Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Dark Elf Male Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\darkelfmale\\malehead_msn.dds", "RSV Dark Elf Male Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\darkelfmale\\malehead.dds", "RSV Dark Elf Male Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelfmale\\malehead_s.dds", "RSV Dark Elf Male Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\darkelfmale\\malebody_1.dds", "RSV Dark Elf Male Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelfmale\\malebody_1_s.dds", "RSV Dark Elf Male Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\darkelfmale\\malehands_1.dds", "RSV Dark Elf Male Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelfmale\\malehands_1_s.dds", "RSV Dark Elf Male Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Dark Elf Male Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Dark Elf Male Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Dark Elf Male Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\darkelfmale\\malehead_msn.dds", "RSV Dark Elf Male Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\darkelfmale\\maleheadvampire.dds", "RSV Dark Elf Male Vampire", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\darkelfmale\\malehead_s.dds", "RSV Dark Elf Male Vampire", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\darkelfmale\\malebody_1.dds", "RSV Dark Elf Male Vampire", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelfmale\\malebody_1_s.dds", "RSV Dark Elf Male Vampire", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\darkelfmale\\malehands_1.dds", "RSV Dark Elf Male Vampire", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelfmale\\malehands_1_s.dds", "RSV Dark Elf Male Vampire", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\maleheadvampire_sk.dds", "RSV Dark Elf Male Vampire", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Dark Elf Male Vampire", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Dark Elf Male Vampire", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\darkelfmale\\maleheadvampire.dds", "RSV Dark Elf Male Vampire Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelfmale\\malehead_s.dds", "RSV Dark Elf Male Vampire Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\darkelfmale\\malebody_1.dds", "RSV Dark Elf Male Vampire Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelfmale\\malebody_1_s.dds", "RSV Dark Elf Male Vampire Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\darkelfmale\\malehands_1.dds", "RSV Dark Elf Male Vampire Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelfmale\\malehands_1_s.dds", "RSV Dark Elf Male Vampire Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\maleheadvampire_sk.dds", "RSV Dark Elf Male Vampire Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Dark Elf Male Vampire Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Dark Elf Male Vampire Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\darkelfmale\\maleheadvampire_msn.dds", "RSV Dark Elf Male Vampire Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\darkelfmale\\maleheadvampire.dds", "RSV Dark Elf Male Vampire Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelfmale\\malehead_s.dds", "RSV Dark Elf Male Vampire Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\darkelfmale\\malebody_1.dds", "RSV Dark Elf Male Vampire Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelfmale\\malebody_1_s.dds", "RSV Dark Elf Male Vampire Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\darkelfmale\\malehands_1.dds", "RSV Dark Elf Male Vampire Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelfmale\\malehands_1_s.dds", "RSV Dark Elf Male Vampire Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\maleheadvampire_sk.dds", "RSV Dark Elf Male Vampire Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Dark Elf Male Vampire Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Dark Elf Male Vampire Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\darkelfmale\\maleheadvampire_msn.dds", "RSV Dark Elf Male Vampire Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\darkelfmale\\maleheadfantasy.dds", "RSV Dark Elf Male Fantasy", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\darkelfmale\\maleheadfantasy_s.dds", "RSV Dark Elf Male Fantasy", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\darkelfmale\\malebodyfantasy_1.dds", "RSV Dark Elf Male Fantasy", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\rsv\\darkelfmale\\malebodyfantasy_1_s.dds", "RSV Dark Elf Male Fantasy", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\rsv\\darkelfmale\\malehandsfantasy_1.dds", "RSV Dark Elf Male Fantasy", { kHands }, kDiffuse },
+		{ "actors\\character\\rsv\\darkelfmale\\malehandsfantasy_1_s.dds", "RSV Dark Elf Male Fantasy", { kHands }, kSpecular },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Dark Elf Male Fantasy", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Dark Elf Male Fantasy", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Dark Elf Male Fantasy", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\darkelfmale\\maleheadfantasy.dds", "RSV Dark Elf Male Fantasy Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelfmale\\maleheadfantasy_s.dds", "RSV Dark Elf Male Fantasy Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\darkelfmale\\malebodyfantasy_1.dds", "RSV Dark Elf Male Fantasy Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelfmale\\malebodyfantasy_1_s.dds", "RSV Dark Elf Male Fantasy Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\darkelfmale\\malehandsfantasy_1.dds", "RSV Dark Elf Male Fantasy Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelfmale\\malehandsfantasy_1_s.dds", "RSV Dark Elf Male Fantasy Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Dark Elf Male Fantasy Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Dark Elf Male Fantasy Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Dark Elf Male Fantasy Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\darkelfmale\\maleheadfantasy_msn.dds", "RSV Dark Elf Male Fantasy Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\darkelfmale\\maleheadfantasy.dds", "RSV Dark Elf Male Fantasy Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelfmale\\maleheadfantasy_s.dds", "RSV Dark Elf Male Fantasy Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\darkelfmale\\malebodyfantasy_1.dds", "RSV Dark Elf Male Fantasy Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelfmale\\malebodyfantasy_1_s.dds", "RSV Dark Elf Male Fantasy Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\darkelfmale\\malehandsfantasy_1.dds", "RSV Dark Elf Male Fantasy Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\darkelfmale\\malehandsfantasy_1_s.dds", "RSV Dark Elf Male Fantasy Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Dark Elf Male Fantasy Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Dark Elf Male Fantasy Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Dark Elf Male Fantasy Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\darkelfmale\\maleheadfantasy_msn.dds", "RSV Dark Elf Male Fantasy Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\highelfmale\\malehead.dds", "RSV High Elf Male", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\highelfmale\\malehead_s.dds", "RSV High Elf Male", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\highelfmale\\malebody_1.dds", "RSV High Elf Male", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\rsv\\highelfmale\\malebody_1_s.dds", "RSV High Elf Male", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\rsv\\highelfmale\\malehands_1.dds", "RSV High Elf Male", { kHands }, kDiffuse },
+		{ "actors\\character\\rsv\\highelfmale\\malehands_1_s.dds", "RSV High Elf Male", { kHands }, kSpecular },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV High Elf Male", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV High Elf Male", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV High Elf Male", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\highelfmale\\malehead.dds", "RSV High Elf Male Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelfmale\\malehead_s.dds", "RSV High Elf Male Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\highelfmale\\malebody_1.dds", "RSV High Elf Male Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelfmale\\malebody_1_s.dds", "RSV High Elf Male Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\highelfmale\\malehands_1.dds", "RSV High Elf Male Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelfmale\\malehands_1_s.dds", "RSV High Elf Male Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV High Elf Male Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV High Elf Male Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV High Elf Male Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\highelfmale\\malehead_msn.dds", "RSV High Elf Male Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\highelfmale\\malehead.dds", "RSV High Elf Male Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelfmale\\malehead_s.dds", "RSV High Elf Male Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\highelfmale\\malebody_1.dds", "RSV High Elf Male Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelfmale\\malebody_1_s.dds", "RSV High Elf Male Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\highelfmale\\malehands_1.dds", "RSV High Elf Male Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelfmale\\malehands_1_s.dds", "RSV High Elf Male Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV High Elf Male Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV High Elf Male Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV High Elf Male Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\highelfmale\\malehead_msn.dds", "RSV High Elf Male Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\highelfmale\\maleheadvampire.dds", "RSV High Elf Male Vampire", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\highelfmale\\malehead_s.dds", "RSV High Elf Male Vampire", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\highelfmale\\malebody_1.dds", "RSV High Elf Male Vampire", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelfmale\\malebody_1_s.dds", "RSV High Elf Male Vampire", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\highelfmale\\malehands_1.dds", "RSV High Elf Male Vampire", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelfmale\\malehands_1_s.dds", "RSV High Elf Male Vampire", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\maleheadvampire_sk.dds", "RSV High Elf Male Vampire", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV High Elf Male Vampire", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV High Elf Male Vampire", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\highelfmale\\maleheadvampire.dds", "RSV High Elf Male Vampire Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelfmale\\malehead_s.dds", "RSV High Elf Male Vampire Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\highelfmale\\malebody_1.dds", "RSV High Elf Male Vampire Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelfmale\\malebody_1_s.dds", "RSV High Elf Male Vampire Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\highelfmale\\malehands_1.dds", "RSV High Elf Male Vampire Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelfmale\\malehands_1_s.dds", "RSV High Elf Male Vampire Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\maleheadvampire_sk.dds", "RSV High Elf Male Vampire Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV High Elf Male Vampire Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV High Elf Male Vampire Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\highelfmale\\maleheadvampire_msn.dds", "RSV High Elf Male Vampire Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\highelfmale\\maleheadvampire.dds", "RSV High Elf Male Vampire Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelfmale\\malehead_s.dds", "RSV High Elf Male Vampire Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\highelfmale\\malebody_1.dds", "RSV High Elf Male Vampire Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelfmale\\malebody_1_s.dds", "RSV High Elf Male Vampire Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\highelfmale\\malehands_1.dds", "RSV High Elf Male Vampire Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelfmale\\malehands_1_s.dds", "RSV High Elf Male Vampire Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\maleheadvampire_sk.dds", "RSV High Elf Male Vampire Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV High Elf Male Vampire Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV High Elf Male Vampire Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\highelfmale\\maleheadvampire_msn.dds", "RSV High Elf Male Vampire Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\highelfmale\\maleheadfantasy.dds", "RSV High Elf Male Fantasy", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\highelfmale\\maleheadfantasy_s.dds", "RSV High Elf Male Fantasy", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\highelfmale\\malebodyfantasy_1.dds", "RSV High Elf Male Fantasy", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\rsv\\highelfmale\\malebodyfantasy_1_s.dds", "RSV High Elf Male Fantasy", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\rsv\\highelfmale\\malehandsfantasy_1.dds", "RSV High Elf Male Fantasy", { kHands }, kDiffuse },
+		{ "actors\\character\\rsv\\highelfmale\\malehandsfantasy_1_s.dds", "RSV High Elf Male Fantasy", { kHands }, kSpecular },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV High Elf Male Fantasy", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV High Elf Male Fantasy", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV High Elf Male Fantasy", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\highelfmale\\maleheadfantasy.dds", "RSV High Elf Male Fantasy Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelfmale\\maleheadfantasy_s.dds", "RSV High Elf Male Fantasy Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\highelfmale\\malebodyfantasy_1.dds", "RSV High Elf Male Fantasy Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelfmale\\malebodyfantasy_1_s.dds", "RSV High Elf Male Fantasy Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\highelfmale\\malehandsfantasy_1.dds", "RSV High Elf Male Fantasy Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelfmale\\malehandsfantasy_1_s.dds", "RSV High Elf Male Fantasy Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV High Elf Male Fantasy Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV High Elf Male Fantasy Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV High Elf Male Fantasy Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\highelfmale\\maleheadfantasy_msn.dds", "RSV High Elf Male Fantasy Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\highelfmale\\maleheadfantasy.dds", "RSV High Elf Male Fantasy Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelfmale\\maleheadfantasy_s.dds", "RSV High Elf Male Fantasy Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\highelfmale\\malebodyfantasy_1.dds", "RSV High Elf Male Fantasy Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelfmale\\malebodyfantasy_1_s.dds", "RSV High Elf Male Fantasy Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\highelfmale\\malehandsfantasy_1.dds", "RSV High Elf Male Fantasy Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\highelfmale\\malehandsfantasy_1_s.dds", "RSV High Elf Male Fantasy Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV High Elf Male Fantasy Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV High Elf Male Fantasy Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV High Elf Male Fantasy Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\highelfmale\\maleheadfantasy_msn.dds", "RSV High Elf Male Fantasy Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\imperialmale\\malehead.dds", "RSV Imperial Male", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\imperialmale\\malehead_s.dds", "RSV Imperial Male", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\imperialmale\\malebody_1.dds", "RSV Imperial Male", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\rsv\\imperialmale\\malebody_1_s.dds", "RSV Imperial Male", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\rsv\\imperialmale\\malehands_1.dds", "RSV Imperial Male", { kHands }, kDiffuse },
+		{ "actors\\character\\rsv\\imperialmale\\malehands_1_s.dds", "RSV Imperial Male", { kHands }, kSpecular },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Imperial Male", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Imperial Male", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Imperial Male", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\imperialmale\\malehead.dds", "RSV Imperial Male Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\imperialmale\\malehead_s.dds", "RSV Imperial Male Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\imperialmale\\malebody_1.dds", "RSV Imperial Male Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\imperialmale\\malebody_1_s.dds", "RSV Imperial Male Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\imperialmale\\malehands_1.dds", "RSV Imperial Male Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\imperialmale\\malehands_1_s.dds", "RSV Imperial Male Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Imperial Male Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Imperial Male Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Imperial Male Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\imperialmale\\malehead_msn.dds", "RSV Imperial Male Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\imperialmale\\malehead.dds", "RSV Imperial Male Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\imperialmale\\malehead_s.dds", "RSV Imperial Male Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\imperialmale\\malebody_1.dds", "RSV Imperial Male Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\imperialmale\\malebody_1_s.dds", "RSV Imperial Male Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\imperialmale\\malehands_1.dds", "RSV Imperial Male Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\imperialmale\\malehands_1_s.dds", "RSV Imperial Male Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Imperial Male Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Imperial Male Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Imperial Male Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\imperialmale\\malehead_msn.dds", "RSV Imperial Male Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\imperialmale\\maleheadvampire.dds", "RSV Imperial Male Vampire", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\imperialmale\\malehead_s.dds", "RSV Imperial Male Vampire", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\imperialmale\\malebody_1.dds", "RSV Imperial Male Vampire", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\imperialmale\\malebody_1_s.dds", "RSV Imperial Male Vampire", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\imperialmale\\malehands_1.dds", "RSV Imperial Male Vampire", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\imperialmale\\malehands_1_s.dds", "RSV Imperial Male Vampire", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\maleheadvampire_sk.dds", "RSV Imperial Male Vampire", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Imperial Male Vampire", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Imperial Male Vampire", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\imperialmale\\maleheadvampire.dds", "RSV Imperial Male Vampire Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\imperialmale\\malehead_s.dds", "RSV Imperial Male Vampire Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\imperialmale\\malebody_1.dds", "RSV Imperial Male Vampire Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\imperialmale\\malebody_1_s.dds", "RSV Imperial Male Vampire Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\imperialmale\\malehands_1.dds", "RSV Imperial Male Vampire Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\imperialmale\\malehands_1_s.dds", "RSV Imperial Male Vampire Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\maleheadvampire_sk.dds", "RSV Imperial Male Vampire Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Imperial Male Vampire Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Imperial Male Vampire Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\imperialmale\\maleheadvampire_msn.dds", "RSV Imperial Male Vampire Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\imperialmale\\maleheadvampire.dds", "RSV Imperial Male Vampire Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\imperialmale\\malehead_s.dds", "RSV Imperial Male Vampire Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\imperialmale\\malebody_1.dds", "RSV Imperial Male Vampire Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\imperialmale\\malebody_1_s.dds", "RSV Imperial Male Vampire Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\imperialmale\\malehands_1.dds", "RSV Imperial Male Vampire Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\imperialmale\\malehands_1_s.dds", "RSV Imperial Male Vampire Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\maleheadvampire_sk.dds", "RSV Imperial Male Vampire Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Imperial Male Vampire Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Imperial Male Vampire Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\imperialmale\\maleheadvampire_msn.dds", "RSV Imperial Male Vampire Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\redguardmale\\malehead.dds", "RSV Redguard Male", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\redguardmale\\malehead_s.dds", "RSV Redguard Male", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\redguardmale\\malebody_1.dds", "RSV Redguard Male", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\rsv\\redguardmale\\malebody_1_s.dds", "RSV Redguard Male", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\rsv\\redguardmale\\malehands_1.dds", "RSV Redguard Male", { kHands }, kDiffuse },
+		{ "actors\\character\\rsv\\redguardmale\\malehands_1_s.dds", "RSV Redguard Male", { kHands }, kSpecular },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Redguard Male", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Redguard Male", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Redguard Male", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\redguardmale\\malehead.dds", "RSV Redguard Male Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\redguardmale\\malehead_s.dds", "RSV Redguard Male Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\redguardmale\\malebody_1.dds", "RSV Redguard Male Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\redguardmale\\malebody_1_s.dds", "RSV Redguard Male Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\redguardmale\\malehands_1.dds", "RSV Redguard Male Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\redguardmale\\malehands_1_s.dds", "RSV Redguard Male Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Redguard Male Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Redguard Male Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Redguard Male Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\redguardmale\\malehead_msn.dds", "RSV Redguard Male Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\redguardmale\\malehead.dds", "RSV Redguard Male Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\redguardmale\\malehead_s.dds", "RSV Redguard Male Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\redguardmale\\malebody_1.dds", "RSV Redguard Male Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\redguardmale\\malebody_1_s.dds", "RSV Redguard Male Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\redguardmale\\malehands_1.dds", "RSV Redguard Male Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\redguardmale\\malehands_1_s.dds", "RSV Redguard Male Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Redguard Male Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Redguard Male Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Redguard Male Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\redguardmale\\malehead_msn.dds", "RSV Redguard Male Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\redguardmale\\maleheadvampire.dds", "RSV Redguard Male Vampire", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\redguardmale\\malehead_s.dds", "RSV Redguard Male Vampire", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\redguardmale\\malebody_1.dds", "RSV Redguard Male Vampire", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\redguardmale\\malebody_1_s.dds", "RSV Redguard Male Vampire", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\redguardmale\\malehands_1.dds", "RSV Redguard Male Vampire", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\redguardmale\\malehands_1_s.dds", "RSV Redguard Male Vampire", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\maleheadvampire_sk.dds", "RSV Redguard Male Vampire", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Redguard Male Vampire", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Redguard Male Vampire", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\redguardmale\\maleheadvampire.dds", "RSV Redguard Male Vampire Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\redguardmale\\malehead_s.dds", "RSV Redguard Male Vampire Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\redguardmale\\malebody_1.dds", "RSV Redguard Male Vampire Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\redguardmale\\malebody_1_s.dds", "RSV Redguard Male Vampire Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\redguardmale\\malehands_1.dds", "RSV Redguard Male Vampire Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\redguardmale\\malehands_1_s.dds", "RSV Redguard Male Vampire Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\maleheadvampire_sk.dds", "RSV Redguard Male Vampire Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Redguard Male Vampire Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Redguard Male Vampire Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\redguardmale\\maleheadvampire_msn.dds", "RSV Redguard Male Vampire Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\redguardmale\\maleheadvampire.dds", "RSV Redguard Male Vampire Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\redguardmale\\malehead_s.dds", "RSV Redguard Male Vampire Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\redguardmale\\malebody_1.dds", "RSV Redguard Male Vampire Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\redguardmale\\malebody_1_s.dds", "RSV Redguard Male Vampire Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\redguardmale\\malehands_1.dds", "RSV Redguard Male Vampire Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\redguardmale\\malehands_1_s.dds", "RSV Redguard Male Vampire Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\maleheadvampire_sk.dds", "RSV Redguard Male Vampire Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Redguard Male Vampire Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Redguard Male Vampire Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\redguardmale\\maleheadvampire_msn.dds", "RSV Redguard Male Vampire Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\woodelfmale\\malehead.dds", "RSV Wood Elf Male", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\woodelfmale\\malehead_s.dds", "RSV Wood Elf Male", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\woodelfmale\\malebody_1.dds", "RSV Wood Elf Male", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\rsv\\woodelfmale\\malebody_1_s.dds", "RSV Wood Elf Male", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\rsv\\woodelfmale\\malehands_1.dds", "RSV Wood Elf Male", { kHands }, kDiffuse },
+		{ "actors\\character\\rsv\\woodelfmale\\malehands_1_s.dds", "RSV Wood Elf Male", { kHands }, kSpecular },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Wood Elf Male", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Wood Elf Male", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Wood Elf Male", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\woodelfmale\\malehead.dds", "RSV Wood Elf Male Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelfmale\\malehead_s.dds", "RSV Wood Elf Male Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\woodelfmale\\malebody_1.dds", "RSV Wood Elf Male Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelfmale\\malebody_1_s.dds", "RSV Wood Elf Male Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\woodelfmale\\malehands_1.dds", "RSV Wood Elf Male Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelfmale\\malehands_1_s.dds", "RSV Wood Elf Male Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Wood Elf Male Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Wood Elf Male Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Wood Elf Male Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\woodelfmale\\malehead_msn.dds", "RSV Wood Elf Male Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\woodelfmale\\malehead.dds", "RSV Wood Elf Male Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelfmale\\malehead_s.dds", "RSV Wood Elf Male Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\woodelfmale\\malebody_1.dds", "RSV Wood Elf Male Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelfmale\\malebody_1_s.dds", "RSV Wood Elf Male Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\woodelfmale\\malehands_1.dds", "RSV Wood Elf Male Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelfmale\\malehands_1_s.dds", "RSV Wood Elf Male Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Wood Elf Male Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Wood Elf Male Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Wood Elf Male Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\woodelfmale\\malehead_msn.dds", "RSV Wood Elf Male Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\woodelfmale\\maleheadvampire.dds", "RSV Wood Elf Male Vampire", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\woodelfmale\\malehead_s.dds", "RSV Wood Elf Male Vampire", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\woodelfmale\\malebody_1.dds", "RSV Wood Elf Male Vampire", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelfmale\\malebody_1_s.dds", "RSV Wood Elf Male Vampire", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\woodelfmale\\malehands_1.dds", "RSV Wood Elf Male Vampire", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelfmale\\malehands_1_s.dds", "RSV Wood Elf Male Vampire", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\maleheadvampire_sk.dds", "RSV Wood Elf Male Vampire", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Wood Elf Male Vampire", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Wood Elf Male Vampire", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\woodelfmale\\maleheadvampire.dds", "RSV Wood Elf Male Vampire Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelfmale\\malehead_s.dds", "RSV Wood Elf Male Vampire Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\woodelfmale\\malebody_1.dds", "RSV Wood Elf Male Vampire Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelfmale\\malebody_1_s.dds", "RSV Wood Elf Male Vampire Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\woodelfmale\\malehands_1.dds", "RSV Wood Elf Male Vampire Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelfmale\\malehands_1_s.dds", "RSV Wood Elf Male Vampire Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\maleheadvampire_sk.dds", "RSV Wood Elf Male Vampire Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Wood Elf Male Vampire Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Wood Elf Male Vampire Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\woodelfmale\\maleheadvampire_msn.dds", "RSV Wood Elf Male Vampire Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\woodelfmale\\maleheadvampire.dds", "RSV Wood Elf Male Vampire Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelfmale\\malehead_s.dds", "RSV Wood Elf Male Vampire Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\woodelfmale\\malebody_1.dds", "RSV Wood Elf Male Vampire Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelfmale\\malebody_1_s.dds", "RSV Wood Elf Male Vampire Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\woodelfmale\\malehands_1.dds", "RSV Wood Elf Male Vampire Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelfmale\\malehands_1_s.dds", "RSV Wood Elf Male Vampire Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\maleheadvampire_sk.dds", "RSV Wood Elf Male Vampire Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Wood Elf Male Vampire Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Wood Elf Male Vampire Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\woodelfmale\\maleheadvampire_msn.dds", "RSV Wood Elf Male Vampire Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\woodelfmale\\maleheadfantasy.dds", "RSV Wood Elf Male Fantasy", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\woodelfmale\\maleheadfantasy_s.dds", "RSV Wood Elf Male Fantasy", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\woodelfmale\\malebodyfantasy_1.dds", "RSV Wood Elf Male Fantasy", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\rsv\\woodelfmale\\malebodyfantasy_1_s.dds", "RSV Wood Elf Male Fantasy", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\rsv\\woodelfmale\\malehandsfantasy_1.dds", "RSV Wood Elf Male Fantasy", { kHands }, kDiffuse },
+		{ "actors\\character\\rsv\\woodelfmale\\malehandsfantasy_1_s.dds", "RSV Wood Elf Male Fantasy", { kHands }, kSpecular },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Wood Elf Male Fantasy", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Wood Elf Male Fantasy", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Wood Elf Male Fantasy", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\woodelfmale\\maleheadfantasy.dds", "RSV Wood Elf Male Fantasy Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelfmale\\maleheadfantasy_s.dds", "RSV Wood Elf Male Fantasy Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\woodelfmale\\malebodyfantasy_1.dds", "RSV Wood Elf Male Fantasy Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelfmale\\malebodyfantasy_1_s.dds", "RSV Wood Elf Male Fantasy Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\woodelfmale\\malehandsfantasy_1.dds", "RSV Wood Elf Male Fantasy Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelfmale\\malehandsfantasy_1_s.dds", "RSV Wood Elf Male Fantasy Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Wood Elf Male Fantasy Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Wood Elf Male Fantasy Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Wood Elf Male Fantasy Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\woodelfmale\\maleheadfantasy_msn.dds", "RSV Wood Elf Male Fantasy Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\woodelfmale\\maleheadfantasy.dds", "RSV Wood Elf Male Fantasy Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelfmale\\maleheadfantasy_s.dds", "RSV Wood Elf Male Fantasy Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\woodelfmale\\malebodyfantasy_1.dds", "RSV Wood Elf Male Fantasy Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelfmale\\malebodyfantasy_1_s.dds", "RSV Wood Elf Male Fantasy Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\woodelfmale\\malehandsfantasy_1.dds", "RSV Wood Elf Male Fantasy Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\woodelfmale\\malehandsfantasy_1_s.dds", "RSV Wood Elf Male Fantasy Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Wood Elf Male Fantasy Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Wood Elf Male Fantasy Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Wood Elf Male Fantasy Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\woodelfmale\\maleheadfantasy_msn.dds", "RSV Wood Elf Male Fantasy Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\asianmale\\malehead.dds", "RSV Asian Male", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\asianmale\\malehead_s.dds", "RSV Asian Male", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\asianmale\\malebody_1.dds", "RSV Asian Male", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\rsv\\asianmale\\malebody_1_s.dds", "RSV Asian Male", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\rsv\\asianmale\\malehands_1.dds", "RSV Asian Male", { kHands }, kDiffuse },
+		{ "actors\\character\\rsv\\asianmale\\malehands_1_s.dds", "RSV Asian Male", { kHands }, kSpecular },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Asian Male", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Asian Male", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Asian Male", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\asianmale\\malehead.dds", "RSV Asian Male Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\asianmale\\malehead_s.dds", "RSV Asian Male Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\asianmale\\malebody_1.dds", "RSV Asian Male Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\asianmale\\malebody_1_s.dds", "RSV Asian Male Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\asianmale\\malehands_1.dds", "RSV Asian Male Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\asianmale\\malehands_1_s.dds", "RSV Asian Male Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Asian Male Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Asian Male Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Asian Male Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\asianmale\\malehead_msn.dds", "RSV Asian Male Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\asianmale\\malehead.dds", "RSV Asian Male Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\asianmale\\malehead_s.dds", "RSV Asian Male Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\asianmale\\malebody_1.dds", "RSV Asian Male Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\asianmale\\malebody_1_s.dds", "RSV Asian Male Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\asianmale\\malehands_1.dds", "RSV Asian Male Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\asianmale\\malehands_1_s.dds", "RSV Asian Male Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Asian Male Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Asian Male Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Asian Male Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\asianmale\\malehead_msn.dds", "RSV Asian Male Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\asianmale\\maleheadvampire.dds", "RSV Asian Male Vampire", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\asianmale\\malehead_s.dds", "RSV Asian Male Vampire", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\asianmale\\malebody_1.dds", "RSV Asian Male Vampire", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\asianmale\\malebody_1_s.dds", "RSV Asian Male Vampire", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\asianmale\\malehands_1.dds", "RSV Asian Male Vampire", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\asianmale\\malehands_1_s.dds", "RSV Asian Male Vampire", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\maleheadvampire_sk.dds", "RSV Asian Male Vampire", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Asian Male Vampire", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Asian Male Vampire", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\asianmale\\maleheadvampire.dds", "RSV Asian Male Vampire Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\asianmale\\malehead_s.dds", "RSV Asian Male Vampire Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\asianmale\\malebody_1.dds", "RSV Asian Male Vampire Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\asianmale\\malebody_1_s.dds", "RSV Asian Male Vampire Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\asianmale\\malehands_1.dds", "RSV Asian Male Vampire Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\asianmale\\malehands_1_s.dds", "RSV Asian Male Vampire Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\maleheadvampire_sk.dds", "RSV Asian Male Vampire Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Asian Male Vampire Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Asian Male Vampire Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\asianmale\\maleheadvampire_msn.dds", "RSV Asian Male Vampire Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\asianmale\\maleheadvampire.dds", "RSV Asian Male Vampire Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\asianmale\\malehead_s.dds", "RSV Asian Male Vampire Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\asianmale\\malebody_1.dds", "RSV Asian Male Vampire Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\asianmale\\malebody_1_s.dds", "RSV Asian Male Vampire Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\asianmale\\malehands_1.dds", "RSV Asian Male Vampire Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\asianmale\\malehands_1_s.dds", "RSV Asian Male Vampire Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\maleheadvampire_sk.dds", "RSV Asian Male Vampire Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Asian Male Vampire Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Asian Male Vampire Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\asianmale\\maleheadvampire_msn.dds", "RSV Asian Male Vampire Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\dremoramale\\malehead.dds", "RSV Dremora Male", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\dremoramale\\malehead_s.dds", "RSV Dremora Male", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\dremoramale\\malebody_1.dds", "RSV Dremora Male", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\rsv\\dremoramale\\malebody_1_s.dds", "RSV Dremora Male", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\rsv\\dremoramale\\malehands_1.dds", "RSV Dremora Male", { kHands }, kDiffuse },
+		{ "actors\\character\\rsv\\dremoramale\\malehands_1_s.dds", "RSV Dremora Male", { kHands }, kSpecular },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Dremora Male", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Dremora Male", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Dremora Male", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\snowmale\\malehead.dds", "RSV Snow Male", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\snowmale\\malehead_s.dds", "RSV Snow Male", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\snowmale\\malebody_1.dds", "RSV Snow Male", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\rsv\\snowmale\\malebody_1_s.dds", "RSV Snow Male", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\rsv\\snowmale\\malehands_1.dds", "RSV Snow Male", { kHands }, kDiffuse },
+		{ "actors\\character\\rsv\\snowmale\\malehands_1_s.dds", "RSV Snow Male", { kHands }, kSpecular },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Snow Male", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Snow Male", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Snow Male", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\snowmale\\maleheadvampire.dds", "RSV Snow Male Vampire", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\snowmale\\maleheadvampire_s.dds", "RSV Snow Male Vampire", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\snowmale\\malebody_1.dds", "RSV Snow Male Vampire", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\snowmale\\malebody_1_s.dds", "RSV Snow Male Vampire", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\snowmale\\malehands_1.dds", "RSV Snow Male Vampire", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\snowmale\\malehands_1_s.dds", "RSV Snow Male Vampire", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\maleheadvampire_sk.dds", "RSV Snow Male Vampire", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Snow Male Vampire", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Snow Male Vampire", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\orcmale\\malehead.dds", "RSV Orc Male", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\orcmale\\malehead_s.dds", "RSV Orc Male", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\orcmale\\malebody_1.dds", "RSV Orc Male", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\rsv\\orcmale\\malebody_1_s.dds", "RSV Orc Male", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\rsv\\orcmale\\malehands_1.dds", "RSV Orc Male", { kHands }, kDiffuse },
+		{ "actors\\character\\rsv\\orcmale\\malehands_1_s.dds", "RSV Orc Male", { kHands }, kSpecular },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Orc Male", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Orc Male", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Orc Male", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\orcmale\\malehead.dds", "RSV Orc Male Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\orcmale\\malehead_s.dds", "RSV Orc Male Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\orcmale\\malebody_1.dds", "RSV Orc Male Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\orcmale\\malebody_1_s.dds", "RSV Orc Male Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\orcmale\\malehands_1.dds", "RSV Orc Male Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\orcmale\\malehands_1_s.dds", "RSV Orc Male Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Orc Male Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Orc Male Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Orc Male Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\orcmale\\maleheadorc_msn.dds", "RSV Orc Male Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\orcmale\\malehead.dds", "RSV Orc Male Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\orcmale\\malehead_s.dds", "RSV Orc Male Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\orcmale\\malebody_1.dds", "RSV Orc Male Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\orcmale\\malebody_1_s.dds", "RSV Orc Male Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\orcmale\\malehands_1.dds", "RSV Orc Male Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\orcmale\\malehands_1_s.dds", "RSV Orc Male Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Orc Male Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Orc Male Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Orc Male Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\orcmale\\maleheadorc_msn.dds", "RSV Orc Male Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\orcmale\\maleheadvampire.dds", "RSV Orc Male Vampire", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\orcmale\\malehead_s.dds", "RSV Orc Male Vampire", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\orcmale\\malebody_1.dds", "RSV Orc Male Vampire", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\orcmale\\malebody_1_s.dds", "RSV Orc Male Vampire", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\orcmale\\malehands_1.dds", "RSV Orc Male Vampire", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\orcmale\\malehands_1_s.dds", "RSV Orc Male Vampire", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\maleheadvampire_sk.dds", "RSV Orc Male Vampire", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Orc Male Vampire", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Orc Male Vampire", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\orcmale\\maleheadvampire.dds", "RSV Orc Male Vampire Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\orcmale\\malehead_s.dds", "RSV Orc Male Vampire Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\orcmale\\malebody_1.dds", "RSV Orc Male Vampire Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\orcmale\\malebody_1_s.dds", "RSV Orc Male Vampire Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\orcmale\\malehands_1.dds", "RSV Orc Male Vampire Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\orcmale\\malehands_1_s.dds", "RSV Orc Male Vampire Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\maleheadvampire_sk.dds", "RSV Orc Male Vampire Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Orc Male Vampire Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Orc Male Vampire Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\orcmale\\maleheadvampire_msn.dds", "RSV Orc Male Vampire Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\orcmale\\maleheadvampire.dds", "RSV Orc Male Vampire Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\orcmale\\malehead_s.dds", "RSV Orc Male Vampire Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\orcmale\\malebody_1.dds", "RSV Orc Male Vampire Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\orcmale\\malebody_1_s.dds", "RSV Orc Male Vampire Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\orcmale\\malehands_1.dds", "RSV Orc Male Vampire Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\orcmale\\malehands_1_s.dds", "RSV Orc Male Vampire Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\maleheadvampire_sk.dds", "RSV Orc Male Vampire Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Orc Male Vampire Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Orc Male Vampire Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\orcmale\\maleheadvampire_msn.dds", "RSV Orc Male Vampire Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\orcmale\\maleheadfantasy.dds", "RSV Orc Male Fantasy", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\orcmale\\maleheadfantasy_s.dds", "RSV Orc Male Fantasy", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\orcmale\\malebodyfantasy_1.dds", "RSV Orc Male Fantasy", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\rsv\\orcmale\\malebodyfantasy_1_s.dds", "RSV Orc Male Fantasy", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\rsv\\orcmale\\malehandsfantasy_1.dds", "RSV Orc Male Fantasy", { kHands }, kDiffuse },
+		{ "actors\\character\\rsv\\orcmale\\malehandsfantasy_1_s.dds", "RSV Orc Male Fantasy", { kHands }, kSpecular },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Orc Male Fantasy", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Orc Male Fantasy", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Orc Male Fantasy", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\orcmale\\maleheadfantasy.dds", "RSV Orc Male Fantasy Old", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\orcmale\\maleheadfantasy_s.dds", "RSV Orc Male Fantasy Old", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\orcmale\\malebodyfantasy_1.dds", "RSV Orc Male Fantasy Old", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\orcmale\\malebodyfantasy_1_s.dds", "RSV Orc Male Fantasy Old", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\orcmale\\malehandsfantasy_1.dds", "RSV Orc Male Fantasy Old", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\orcmale\\malehandsfantasy_1_s.dds", "RSV Orc Male Fantasy Old", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Orc Male Fantasy Old", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Orc Male Fantasy Old", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Orc Male Fantasy Old", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\old\\orcmale\\maleheadfantasy_msn.dds", "RSV Orc Male Fantasy Old", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\orcmale\\maleheadfantasy.dds", "RSV Orc Male Fantasy Young", { kHead }, kDiffuse, false },
+		{ "actors\\character\\rsv\\orcmale\\maleheadfantasy_s.dds", "RSV Orc Male Fantasy Young", { kHead }, kSpecular, false },
+		{ "actors\\character\\rsv\\orcmale\\malebodyfantasy_1.dds", "RSV Orc Male Fantasy Young", { kBody, kFeet }, kDiffuse, false },
+		{ "actors\\character\\rsv\\orcmale\\malebodyfantasy_1_s.dds", "RSV Orc Male Fantasy Young", { kBody, kFeet }, kSpecular, false },
+		{ "actors\\character\\rsv\\orcmale\\malehandsfantasy_1.dds", "RSV Orc Male Fantasy Young", { kHands }, kDiffuse, false },
+		{ "actors\\character\\rsv\\orcmale\\malehandsfantasy_1_s.dds", "RSV Orc Male Fantasy Young", { kHands }, kSpecular, false },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Orc Male Fantasy Young", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Orc Male Fantasy Young", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Orc Male Fantasy Young", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\young\\orcmale\\maleheadfantasy_msn.dds", "RSV Orc Male Fantasy Young", { kHead }, kNormal },
+		{ "actors\\character\\rsv\\afflictedmale\\maleheadafflicted.dds", "RSV Afflicted Male", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\afflictedmale\\maleheadafflicted_s.dds", "RSV Afflicted Male", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\afflictedmale\\malebodyafflicted.dds", "RSV Afflicted Male", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\rsv\\afflictedmale\\malebodyafflicted_s.dds", "RSV Afflicted Male", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\rsv\\afflictedmale\\malehandsafflicted.dds", "RSV Afflicted Male", { kHands }, kDiffuse },
+		{ "actors\\character\\rsv\\afflictedmale\\malehandsafflicted_s.dds", "RSV Afflicted Male", { kHands }, kSpecular },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Afflicted Male", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Afflicted Male", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Afflicted Male", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\maleold\\malehead.dds", "RSV Old Male", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\maleold\\malehead_s.dds", "RSV Old Male", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\maleold\\malebody_1.dds", "RSV Old Male", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\rsv\\maleold\\malebody_1_s.dds", "RSV Old Male", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\rsv\\maleold\\malehands_1.dds", "RSV Old Male", { kHands }, kDiffuse },
+		{ "actors\\character\\rsv\\maleold\\malehands_1_s.dds", "RSV Old Male", { kHands }, kSpecular },
+		{ "actors\\character\\rsv\\male\\malehead_sk.dds", "RSV Old Male", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Old Male", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Old Male", { kHands }, kSubsurface, false },
+		{ "actors\\character\\rsv\\vampirebeastmale\\maleheadvampire.dds", "RSV Vampire Beast Male", { kHead }, kDiffuse },
+		{ "actors\\character\\rsv\\vampirebeastmale\\maleheadvampire_s.dds", "RSV Vampire Beast Male", { kHead }, kSpecular },
+		{ "actors\\character\\rsv\\vampirebeastmale\\malebody_1.dds", "RSV Vampire Beast Male", { kBody, kFeet }, kDiffuse },
+		{ "actors\\character\\rsv\\vampirebeastmale\\malebody_1_s.dds", "RSV Vampire Beast Male", { kBody, kFeet }, kSpecular },
+		{ "actors\\character\\rsv\\vampirebeastmale\\malehands_1.dds", "RSV Vampire Beast Male", { kHands }, kDiffuse },
+		{ "actors\\character\\rsv\\vampirebeastmale\\malehands_1_s.dds", "RSV Vampire Beast Male", { kHands }, kSpecular },
+		{ "actors\\character\\rsv\\male\\maleheadvampire_sk.dds", "RSV Vampire Beast Male", { kHead }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malebody_1_sk.dds", "RSV Vampire Beast Male", { kBody, kFeet }, kSubsurface, false },
+		{ "actors\\character\\rsv\\male\\malehands_1_sk.dds", "RSV Vampire Beast Male", { kHands }, kSubsurface, false },
+		};
+		return paths;
+	}
+
+	// Each kind: whether it is a race's variant of the base skin, and its skeleton and meshes under Meshes for the preview
+	struct SkinKind
+	{
+		std::string_view kind;
+		bool bRace;
+		std::string_view skeleton;
+		std::array<std::string_view, kParts.size()> meshes;
+		bool bRsv = false;  // RSV's, which SPID hands out
+		bool bNpc = false;  // one NPC's or a special race's own skin
+		bool bNewRace = false;  // a race a mod adds
+	};
+
+	const std::vector<SkinKind>& SkinKinds()
+	{
+		constexpr std::string_view female = "actors\\character\\character assets female\\skeleton_female.nif";
+		constexpr std::string_view male = "actors\\character\\character assets\\skeleton.nif";
+		constexpr std::string_view beastFemale = "actors\\character\\character assets female\\skeletonbeast_female.nif";
+		constexpr std::string_view beastMale = "actors\\character\\character assets\\skeletonbeast.nif";
+		constexpr std::array<std::string_view, kParts.size()> humanFemale{ "actors\\character\\character assets\\femalehead.nif", "actors\\character\\character assets\\femalebody_1.nif",
+			"actors\\character\\character assets\\femalehands_1.nif", "actors\\character\\character assets\\femalefeet_1.nif" };
+		constexpr std::array<std::string_view, kParts.size()> humanMale{ "actors\\character\\character assets\\malehead.nif", "actors\\character\\character assets\\malebody_1.nif",
+			"actors\\character\\character assets\\malehands_1.nif", "actors\\character\\character assets\\malefeet_1.nif" };
+		constexpr std::array<std::string_view, kParts.size()> femaleHead{ humanFemale[kHead] };
+		constexpr std::array<std::string_view, kParts.size()> maleHead{ humanMale[kHead] };
+		static const std::vector<SkinKind> kinds{
+			{ "Female", false, female, humanFemale },
+			{ "Male", false, male, humanMale },
+			{ "UBE", false, female, { "!ube\\head\\femalehead_tangent.nif", "!ube\\body\\femalebody_tangent_1.nif", "!ube\\hands\\femalehands_tangent_1.nif", "!ube\\feet\\femalefeet_tangent_1.nif",
+										"!ube\\sos_addon\\ube_penis_1.nif" } },
+			{ "Old Female", true, female, humanFemale },
+			{ "Old Male", true, male, humanMale },
+			{ "Orc Female", true, female, femaleHead },
+			{ "Orc Male", true, male, maleHead },
+			{ "Breton Female", true, female, femaleHead },
+			{ "Breton Male", true, male, maleHead },
+			{ "Dark Elf Female", true, female, femaleHead },
+			{ "Dark Elf Male", true, male, maleHead },
+			{ "High Elf Female", true, female, femaleHead },
+			{ "High Elf Male", true, male, maleHead },
+			{ "Imperial Female", true, female, femaleHead },
+			{ "Imperial Male", true, male, maleHead },
+			{ "Redguard Female", true, female, femaleHead },
+			{ "Redguard Male", true, male, maleHead },
+			{ "Wood Elf Male", true, male, maleHead },
+			{ "Argonian Female", true, beastFemale,
+				{ "actors\\character\\character assets\\femaleheadargonian.nif", "actors\\character\\character assets\\femalebody_1.nif", "actors\\character\\character assets\\femalehandsargonian_1.nif",
+					"actors\\character\\character assets\\femalefeet_1.nif", "", "", "actors\\character\\character assets\\femaletailargonian.nif" } },
+			{ "Argonian Male", true, beastMale,
+				{ "actors\\character\\character assets\\maleheadargonian.nif", "actors\\character\\character assets\\malebody_1.nif", "actors\\character\\character assets\\malehandsargonian_1.nif",
+					"actors\\character\\character assets\\malefeet_1.nif", "", "", "actors\\character\\character assets\\maletailargonian.nif" } },
+			{ "Khajiit Female", true, beastFemale,
+				{ "actors\\character\\character assets\\femaleheadkhajiit.nif", "actors\\character\\character assets\\femalebody_1.nif", "actors\\character\\character assets\\femalehandsargonian_1.nif",
+					"actors\\character\\character assets\\femalefeet_1.nif", "", "", "actors\\character\\character assets\\femaletailkhajiit.nif" } },
+			{ "Khajiit Male", true, beastMale,
+				{ "actors\\character\\character assets\\maleheadkhajiit.nif", "actors\\character\\character assets\\malebody_1.nif", "actors\\character\\character assets\\malehandsargonian_1.nif",
+					"actors\\character\\character assets\\malefeet_1.nif", "", "", "actors\\character\\character assets\\maletailkhajiit.nif" } },
+			{ "Astrid", false, female, { humanFemale[kHead], "actors\\character\\character assets\\femalebodyastrid_1.nif", humanFemale[kHands], humanFemale[kFeet] }, false, true },
+			{ "Afflicted Female", false, female, humanFemale, false, true },
+			{ "Afflicted Male", false, male, humanMale, false, true },
+			{ "Snow Elf Male", false, male, humanMale, false, true },
+			{ "RSV Nord Female", false, female, humanFemale, true },
+			{ "RSV Nord Female Old", false, female, humanFemale, true },
+			{ "RSV Nord Female Young", false, female, humanFemale, true },
+			{ "RSV Nord Female Vampire", false, female, humanFemale, true },
+			{ "RSV Nord Female Vampire Old", false, female, humanFemale, true },
+			{ "RSV Nord Female Vampire Young", false, female, humanFemale, true },
+			{ "RSV Breton Female", false, female, humanFemale, true },
+			{ "RSV Breton Female Old", false, female, humanFemale, true },
+			{ "RSV Breton Female Young", false, female, humanFemale, true },
+			{ "RSV Breton Female Vampire", false, female, humanFemale, true },
+			{ "RSV Breton Female Vampire Old", false, female, humanFemale, true },
+			{ "RSV Breton Female Vampire Young", false, female, humanFemale, true },
+			{ "RSV Dark Elf Female", false, female, humanFemale, true },
+			{ "RSV Dark Elf Female Old", false, female, humanFemale, true },
+			{ "RSV Dark Elf Female Young", false, female, humanFemale, true },
+			{ "RSV Dark Elf Female Vampire", false, female, humanFemale, true },
+			{ "RSV Dark Elf Female Vampire Old", false, female, humanFemale, true },
+			{ "RSV Dark Elf Female Vampire Young", false, female, humanFemale, true },
+			{ "RSV Dark Elf Female Fantasy", false, female, humanFemale, true },
+			{ "RSV Dark Elf Female Fantasy Old", false, female, humanFemale, true },
+			{ "RSV Dark Elf Female Fantasy Young", false, female, humanFemale, true },
+			{ "RSV High Elf Female", false, female, humanFemale, true },
+			{ "RSV High Elf Female Old", false, female, humanFemale, true },
+			{ "RSV High Elf Female Young", false, female, humanFemale, true },
+			{ "RSV High Elf Female Vampire", false, female, humanFemale, true },
+			{ "RSV High Elf Female Vampire Old", false, female, humanFemale, true },
+			{ "RSV High Elf Female Vampire Young", false, female, humanFemale, true },
+			{ "RSV High Elf Female Fantasy", false, female, humanFemale, true },
+			{ "RSV High Elf Female Fantasy Old", false, female, humanFemale, true },
+			{ "RSV High Elf Female Fantasy Young", false, female, humanFemale, true },
+			{ "RSV Imperial Female", false, female, humanFemale, true },
+			{ "RSV Imperial Female Old", false, female, humanFemale, true },
+			{ "RSV Imperial Female Young", false, female, humanFemale, true },
+			{ "RSV Imperial Female Vampire", false, female, humanFemale, true },
+			{ "RSV Imperial Female Vampire Old", false, female, humanFemale, true },
+			{ "RSV Imperial Female Vampire Young", false, female, humanFemale, true },
+			{ "RSV Redguard Female", false, female, humanFemale, true },
+			{ "RSV Redguard Female Old", false, female, humanFemale, true },
+			{ "RSV Redguard Female Young", false, female, humanFemale, true },
+			{ "RSV Redguard Female Vampire", false, female, humanFemale, true },
+			{ "RSV Redguard Female Vampire Old", false, female, humanFemale, true },
+			{ "RSV Redguard Female Vampire Young", false, female, humanFemale, true },
+			{ "RSV Wood Elf Female", false, female, humanFemale, true },
+			{ "RSV Wood Elf Female Old", false, female, humanFemale, true },
+			{ "RSV Wood Elf Female Young", false, female, humanFemale, true },
+			{ "RSV Wood Elf Female Vampire", false, female, humanFemale, true },
+			{ "RSV Wood Elf Female Vampire Old", false, female, humanFemale, true },
+			{ "RSV Wood Elf Female Vampire Young", false, female, humanFemale, true },
+			{ "RSV Wood Elf Female Fantasy", false, female, humanFemale, true },
+			{ "RSV Wood Elf Female Fantasy Old", false, female, humanFemale, true },
+			{ "RSV Wood Elf Female Fantasy Young", false, female, humanFemale, true },
+			{ "RSV Asian Female", false, female, humanFemale, true },
+			{ "RSV Asian Female Old", false, female, humanFemale, true },
+			{ "RSV Asian Female Young", false, female, humanFemale, true },
+			{ "RSV Asian Female Vampire", false, female, humanFemale, true },
+			{ "RSV Asian Female Vampire Old", false, female, humanFemale, true },
+			{ "RSV Asian Female Vampire Young", false, female, humanFemale, true },
+			{ "RSV Dremora Female", false, female, humanFemale, true },
+			{ "RSV Orc Female", false, female, humanFemale, true },
+			{ "RSV Orc Female Old", false, female, humanFemale, true },
+			{ "RSV Orc Female Young", false, female, humanFemale, true },
+			{ "RSV Orc Female Vampire", false, female, humanFemale, true },
+			{ "RSV Orc Female Vampire Old", false, female, humanFemale, true },
+			{ "RSV Orc Female Vampire Young", false, female, humanFemale, true },
+			{ "RSV Orc Female Fantasy", false, female, humanFemale, true },
+			{ "RSV Orc Female Fantasy Old", false, female, humanFemale, true },
+			{ "RSV Orc Female Fantasy Young", false, female, humanFemale, true },
+			{ "RSV Afflicted Female", false, female, humanFemale, true },
+			{ "RSV Old Female", false, female, humanFemale, true },
+			{ "RSV Vampire Beast Female", false, female, humanFemale, true },
+			{ "RSV Nord Male", false, male, humanMale, true },
+			{ "RSV Nord Male Old", false, male, humanMale, true },
+			{ "RSV Nord Male Young", false, male, humanMale, true },
+			{ "RSV Nord Male Vampire", false, male, humanMale, true },
+			{ "RSV Nord Male Vampire Old", false, male, humanMale, true },
+			{ "RSV Nord Male Vampire Young", false, male, humanMale, true },
+			{ "RSV Breton Male", false, male, humanMale, true },
+			{ "RSV Breton Male Old", false, male, humanMale, true },
+			{ "RSV Breton Male Young", false, male, humanMale, true },
+			{ "RSV Breton Male Vampire", false, male, humanMale, true },
+			{ "RSV Breton Male Vampire Old", false, male, humanMale, true },
+			{ "RSV Breton Male Vampire Young", false, male, humanMale, true },
+			{ "RSV Dark Elf Male", false, male, humanMale, true },
+			{ "RSV Dark Elf Male Old", false, male, humanMale, true },
+			{ "RSV Dark Elf Male Young", false, male, humanMale, true },
+			{ "RSV Dark Elf Male Vampire", false, male, humanMale, true },
+			{ "RSV Dark Elf Male Vampire Old", false, male, humanMale, true },
+			{ "RSV Dark Elf Male Vampire Young", false, male, humanMale, true },
+			{ "RSV Dark Elf Male Fantasy", false, male, humanMale, true },
+			{ "RSV Dark Elf Male Fantasy Old", false, male, humanMale, true },
+			{ "RSV Dark Elf Male Fantasy Young", false, male, humanMale, true },
+			{ "RSV High Elf Male", false, male, humanMale, true },
+			{ "RSV High Elf Male Old", false, male, humanMale, true },
+			{ "RSV High Elf Male Young", false, male, humanMale, true },
+			{ "RSV High Elf Male Vampire", false, male, humanMale, true },
+			{ "RSV High Elf Male Vampire Old", false, male, humanMale, true },
+			{ "RSV High Elf Male Vampire Young", false, male, humanMale, true },
+			{ "RSV High Elf Male Fantasy", false, male, humanMale, true },
+			{ "RSV High Elf Male Fantasy Old", false, male, humanMale, true },
+			{ "RSV High Elf Male Fantasy Young", false, male, humanMale, true },
+			{ "RSV Imperial Male", false, male, humanMale, true },
+			{ "RSV Imperial Male Old", false, male, humanMale, true },
+			{ "RSV Imperial Male Young", false, male, humanMale, true },
+			{ "RSV Imperial Male Vampire", false, male, humanMale, true },
+			{ "RSV Imperial Male Vampire Old", false, male, humanMale, true },
+			{ "RSV Imperial Male Vampire Young", false, male, humanMale, true },
+			{ "RSV Redguard Male", false, male, humanMale, true },
+			{ "RSV Redguard Male Old", false, male, humanMale, true },
+			{ "RSV Redguard Male Young", false, male, humanMale, true },
+			{ "RSV Redguard Male Vampire", false, male, humanMale, true },
+			{ "RSV Redguard Male Vampire Old", false, male, humanMale, true },
+			{ "RSV Redguard Male Vampire Young", false, male, humanMale, true },
+			{ "RSV Wood Elf Male", false, male, humanMale, true },
+			{ "RSV Wood Elf Male Old", false, male, humanMale, true },
+			{ "RSV Wood Elf Male Young", false, male, humanMale, true },
+			{ "RSV Wood Elf Male Vampire", false, male, humanMale, true },
+			{ "RSV Wood Elf Male Vampire Old", false, male, humanMale, true },
+			{ "RSV Wood Elf Male Vampire Young", false, male, humanMale, true },
+			{ "RSV Wood Elf Male Fantasy", false, male, humanMale, true },
+			{ "RSV Wood Elf Male Fantasy Old", false, male, humanMale, true },
+			{ "RSV Wood Elf Male Fantasy Young", false, male, humanMale, true },
+			{ "RSV Asian Male", false, male, humanMale, true },
+			{ "RSV Asian Male Old", false, male, humanMale, true },
+			{ "RSV Asian Male Young", false, male, humanMale, true },
+			{ "RSV Asian Male Vampire", false, male, humanMale, true },
+			{ "RSV Asian Male Vampire Old", false, male, humanMale, true },
+			{ "RSV Asian Male Vampire Young", false, male, humanMale, true },
+			{ "RSV Dremora Male", false, male, humanMale, true },
+			{ "RSV Snow Male", false, male, humanMale, true },
+			{ "RSV Snow Male Vampire", false, male, humanMale, true },
+			{ "RSV Orc Male", false, male, humanMale, true },
+			{ "RSV Orc Male Old", false, male, humanMale, true },
+			{ "RSV Orc Male Young", false, male, humanMale, true },
+			{ "RSV Orc Male Vampire", false, male, humanMale, true },
+			{ "RSV Orc Male Vampire Old", false, male, humanMale, true },
+			{ "RSV Orc Male Vampire Young", false, male, humanMale, true },
+			{ "RSV Orc Male Fantasy", false, male, humanMale, true },
+			{ "RSV Orc Male Fantasy Old", false, male, humanMale, true },
+			{ "RSV Orc Male Fantasy Young", false, male, humanMale, true },
+			{ "RSV Afflicted Male", false, male, humanMale, true },
+			{ "RSV Old Male", false, male, humanMale, true },
+			{ "RSV Vampire Beast Male", false, male, humanMale, true },
+		};
+		return kinds;
+	}
+
+	const SkinKind& KindOf(std::string_view a_kind)
+	{
+		return *std::ranges::find(SkinKinds(), a_kind, &SkinKind::kind);
+	}
+
+	// The paths by themselves, lowercase, for a file's lookup: each with every kind it is in
+	const std::unordered_map<std::string, std::vector<const SkinPath*>>& SkinTable()
+	{
+		static const std::unordered_map<std::string, std::vector<const SkinPath*>> table = [] {
+			std::unordered_map<std::string, std::vector<const SkinPath*>> out;
+			for (const auto& path : SkinPaths()) {
+				out[std::string(path.path)].push_back(&path);
+			}
+			return out;
+		}();
+		return table;
+	}
+
+	// Mod-added playable races' own skin files as kinds of their own, for one scan; the strings the paths and kinds view are kept with them
+	struct NewRaces
+	{
+		std::deque<std::string> strings;
+		std::vector<SkinPath> paths;
+		std::vector<SkinKind> kinds;
+	};
+
+	// Each race defined outside the base game, playable or on the playable body mesh: its skin's addons by slot (32 body, 33 hands, 37 feet, 40 tail) and its face head part, a sex at a
+	// time, each texture set's TX00 diffuse, TX01 normal, TX03 subsurface and TX07 specular, else its mesh's; paths the table has already are not its own
+	NewRaces ReadNewRaces(const std::vector<std::string>& a_plugins, Vfs& a_vfs)
+	{
+		Records records;
+		for (const auto& plugin : a_plugins) {
+			if (std::ranges::any_of(kBaseGame, [&](const char* a_base) { return Lower(a_base) == plugin; })) {
+				continue;
+			}
+			const auto path = a_vfs.Loose(plugin);
+			const auto bytes = path ? ReadFile(*path) : std::nullopt;
+			// shortcut: an unreadable plugin is skipped unreported, report it if races go missing
+			if (bytes) {
+				ReadPlugin(*bytes, plugin, records);
+			}
+		}
+
+		NewRaces out;
+		const auto view = [&](std::string a_text) { return std::string_view(out.strings.emplace_back(std::move(a_text))); };
+		const auto& table = SkinTable();
+		for (const auto& [form, race] : records.races) {
+			const auto plugin = records.plugins[form >> 32];
+			if (std::ranges::any_of(kBaseGame, [&](const char* a_base) { return Lower(a_base) == plugin; })) {
+				continue;
+			}
+			for (std::size_t sex = 0; sex < 2; ++sex) {
+				std::map<std::pair<std::string, int>, std::vector<int>> found;  // path and map, its parts
+				std::array<std::string, kParts.size()> meshes;
+				const auto texture = [&](const std::string& a_path, int a_part, int a_map) {
+					if (const auto path = Normalize(a_path, "textures\\"); !path.empty() && !table.contains(path)) {
+						if (auto& parts = found[{ path, a_map }]; std::ranges::find(parts, a_part) == parts.end()) {
+							parts.push_back(a_part);
+						}
+					}
+				};
+				const auto textureSet = [&](FormKey a_set, int a_part) {
+					const auto it = records.textureSets.find(a_set);
+					if (it == records.textureSets.end()) {
+						return false;
+					}
+					for (const auto [slot, map] : { std::pair{ 0, kDiffuse }, std::pair{ 1, kNormal }, std::pair{ 3, kSubsurface }, std::pair{ 7, kSpecular } }) {
+						texture(it->second[static_cast<std::size_t>(slot)], a_part, map);
+					}
+					return true;
+				};
+				const auto mesh = [&](const std::string& a_model, int a_part, std::uint32_t a_shader) {
+					const auto bytes = a_vfs.Read("meshes\\" + Normalize(a_model, "meshes\\"));
+					for (const auto& textures : bytes ? NifTextures(*bytes, { a_shader }) : std::vector<std::vector<std::string>>{}) {
+						for (const auto [slot, map] : { std::pair{ 0, kDiffuse }, std::pair{ 1, kNormal }, std::pair{ 2, kSubsurface }, std::pair{ 7, kSpecular } }) {
+							if (static_cast<std::size_t>(slot) < textures.size()) {
+								texture(textures[static_cast<std::size_t>(slot)], a_part, map);
+							}
+						}
+					}
+				};
+
+				if (const auto armor = records.armors.find(race.skin); armor != records.armors.end()) {
+					for (const auto addonKey : armor->second) {
+						const auto addon = records.addons.find(addonKey);
+						if (addon == records.addons.end() || (addon->second.race != form && std::ranges::find(addon->second.races, form) == addon->second.races.end())) {
+							continue;
+						}
+						const auto& model = addon->second.models[sex];
+						for (const auto [bit, part] : { std::pair{ 2, kBody }, std::pair{ 3, kHands }, std::pair{ 7, kFeet }, std::pair{ 10, kTail } }) {
+							if (!(addon->second.slots & (1u << bit))) {
+								continue;
+							}
+							if (!model.empty() && meshes[static_cast<std::size_t>(part)].empty()) {
+								meshes[static_cast<std::size_t>(part)] = Normalize(model, "meshes\\");
+							}
+							if (!textureSet(addon->second.skins[sex], part) && !model.empty()) {
+								mesh(model, part, 5);
+							}
+						}
+					}
+				}
+				// An NPC race only when its body is the playable races' body mesh
+				if (!race.bPlayable && meshes[kBody] != "actors\\character\\character assets\\femalebody_1.nif" && meshes[kBody] != "actors\\character\\character assets\\malebody_1.nif") {
+					continue;
+				}
+				for (const auto partKey : race.headParts[sex]) {
+					const auto part = records.headParts.find(partKey);
+					if (part == records.headParts.end() || part->second.type != 1) {  // 1 is the face
+						continue;
+					}
+					if (!part->second.model.empty() && meshes[kHead].empty()) {
+						meshes[kHead] = Normalize(part->second.model, "meshes\\");
+					}
+					if (!textureSet(part->second.textures, kHead) && !part->second.model.empty()) {
+						mesh(part->second.model, kHead, 4);
+					}
+				}
+				if (found.empty()) {
+					continue;
+				}
+
+				// Two races may share a name: the second keeps its plugin's
+				auto name = race.name + (sex ? " Female" : " Male");
+				if (std::ranges::find(out.kinds, std::string_view(name), &SkinKind::kind) != out.kinds.end() || std::ranges::find(SkinKinds(), std::string_view(name), &SkinKind::kind) != SkinKinds().end()) {
+					name += " (" + plugin + ")";
+				}
+				SkinKind kind{ .kind = view(name), .bRace = false, .skeleton = view(Normalize(race.skeletons[sex], "meshes\\")), .meshes = {}, .bNewRace = true };
+				for (std::size_t part = 0; part < kParts.size(); ++part) {
+					kind.meshes[part] = meshes[part].empty() ? std::string_view() : view(meshes[part]);
+				}
+				out.kinds.push_back(kind);
+				for (const auto& [key, parts] : found) {
+					out.paths.push_back(SkinPath{ .path = view(key.first), .kind = kind.kind, .parts = parts, .map = key.second });
+				}
+			}
+		}
+		return out;
 	}
 
 	// What a scan found, and the archives its rows read from
@@ -1283,18 +2877,43 @@ namespace
 		std::vector<std::unique_ptr<Bsa>> archives;
 		std::unique_ptr<Vfs> vfs;  // the game's files as the scan saw them, for the preview
 		KnownTextures textures;
-		std::map<std::string, std::string> skeletons;  // each mesh's race's skeleton, both under Data
-		std::map<std::string, std::string> fallbacks;  // an addon's mesh to its race's own of the part and sex, for when it is not installed
+		std::map<std::string, std::string> skeletons;  // each mesh's skeleton, both under Data
 		std::string error;
-		int known = 0;
-		int unreadable = 0;
 	};
 
-	// Every mod's files the records name as skin textures, loose or in its archives; the game folder's own archives when a_bVanilla
 	// How far a scan has got, from 0 to 1, and what it is doing
 	using Progress = std::function<void(float, const char*)>;
 
-	ScanResult Scan(const fs::path& a_mods, bool a_bDisabled, bool a_bVanilla, bool a_bRsv, const Progress& a_progress)
+	// The files a Generate moved out of their mods, one "<path under the mods folder>\t<path under Data>" a line
+	fs::path MovedPath(const fs::path& a_data)
+	{
+		return a_data / "SKSE" / "Plugins" / "DCMF" / kDcmfMod / "moved.txt";
+	}
+
+	std::vector<std::pair<std::string, std::string>> ReadMoved(const fs::path& a_data)
+	{
+		std::vector<std::pair<std::string, std::string>> out;
+		std::ifstream file(MovedPath(a_data), std::ios::binary);
+		for (std::string line; std::getline(file, line);) {
+			if (const auto tab = line.find('\t'); tab != std::string::npos) {
+				out.emplace_back(line.substr(0, tab), line.substr(tab + 1));
+			}
+		}
+		return out;
+	}
+
+	// A rename, or a copy and a delete across drives
+	bool MoveTo(const fs::path& a_from, const fs::path& a_to, std::error_code& a_ec)
+	{
+		fs::rename(a_from, a_to, a_ec);
+		if (a_ec && fs::copy_file(a_from, a_to, fs::copy_options::overwrite_existing, a_ec)) {
+			fs::remove(a_from, a_ec);
+		}
+		return !a_ec;
+	}
+
+	// Every mod's files at the table's paths, loose or in its archives, a row per kind; the game folder's own archives when a_bVanilla
+	ScanResult Scan(const fs::path& a_mods, bool a_bDisabled, bool a_bVanilla, bool a_bNewRaces, const Progress& a_progress)
 	{
 		ScanResult result;
 		auto instance = ReadInstance(a_mods);
@@ -1304,503 +2923,120 @@ namespace
 		}
 		const auto& mo2 = std::get<Instance>(instance);
 		std::set<std::string> enabled(mo2.enabled.begin(), mo2.enabled.end());
-		std::vector<fs::path> disabled;
 		std::error_code ec;
-		for (const auto& entry : fs::directory_iterator(a_mods, ec)) {
-			if (!entry.is_directory(ec) || enabled.contains(Utf8(entry.path().filename()))) {
-				continue;
-			}
-			// RSV gives its skins through SPID by swap lists, so a mod whose plugin has them is read enabled or not
-			const auto bRsv = a_bRsv && std::ranges::any_of(fs::directory_iterator(entry.path(), ec), [](const auto& a_file) {
-				const auto extension = Lower(Utf8(a_file.path().extension()));
-				if (extension != ".esp" && extension != ".esm" && extension != ".esl") {
-					return false;
-				}
-				Records own;
-				const auto bytes = ReadFile(a_file.path());
-				return bytes && ReadPlugin(*bytes, Lower(Utf8(a_file.path().filename())), own) &&
-				       std::ranges::any_of(own.addons, [](const auto& a_addon) { return a_addon.second.swaps[0] || a_addon.second.swaps[1]; });
-			});
-			if (a_bDisabled || bRsv) {
-				disabled.push_back(entry.path());
-			}
-		}
-		result.vfs = std::make_unique<Vfs>(mo2, disabled);
+		result.vfs = std::make_unique<Vfs>(mo2, std::vector<fs::path>{});
 		auto& vfs = *result.vfs;
-		auto order = LoadOrder(mo2, vfs);
-		// A disabled mod's plugins after the load order: an RSV patch's textures mean nothing without RSV's records
-		for (const auto& mod : disabled) {
-			for (const auto& file : fs::directory_iterator(mod, ec)) {
-				const auto name = Lower(Utf8(file.path().filename()));
-				if ((name.ends_with(".esp") || name.ends_with(".esm") || name.ends_with(".esl")) && std::ranges::find(order, name) == order.end()) {
-					order.push_back(name);
-				}
-			}
+		const auto plugins = LoadOrder(mo2, vfs);
+		vfs.OpenArchives(plugins);
+		if (a_bNewRaces) {
+			a_progress(0.0f, "Reading plugins");
 		}
-		Records records;
-		for (const auto& plugin : order) {
-			a_progress(0.3f * static_cast<float>(&plugin - order.data()) / static_cast<float>(order.size()), "Reading plugins");
-			const auto path = vfs.Loose(plugin);
-			const auto bytes = path ? ReadFile(*path) : std::nullopt;
-			if (!bytes || !ReadPlugin(*bytes, plugin, records)) {
-				++result.unreadable;
-			}
-		}
-		for (const auto& [name, path] : vfs.Folder("skse\\plugins\\dcmf")) {
-			const auto bytes = name.ends_with(".bodytypes.json") ? ReadFile(path) : std::nullopt;
-			rapidjson::Document doc;
-			if (!bytes || doc.Parse(bytes->data(), bytes->size()).HasParseError() || !doc.IsObject() || !doc.HasMember("heads") || !doc["heads"].IsArray()) {
-				continue;
-			}
-			for (const auto& head : doc["heads"].GetArray()) {
-				if (!head.IsObject()) {
+		// With disabled mods, their plugins after the load order and their files after the game's, in a view of the files of their own
+		std::vector<fs::path> disabled;
+		auto racePlugins = plugins;
+		if (a_bNewRaces && a_bDisabled) {
+			for (const auto& entry : fs::directory_iterator(a_mods, ec)) {
+				if (!entry.is_directory(ec) || enabled.contains(Utf8(entry.path().filename()))) {
 					continue;
 				}
-				if (const auto mouth = head.FindMember("mouth"); mouth != head.MemberEnd() && mouth->value.IsArray()) {
-					for (const auto& id : mouth->value.GetArray()) {
-						if (id.IsString()) {
-							records.mouths.insert(Lower(id.GetString()));
-						}
+				disabled.push_back(entry.path());
+				for (const auto& file : fs::directory_iterator(entry.path(), ec)) {
+					const auto name = Lower(Utf8(file.path().filename()));
+					if ((name.ends_with(".esp") || name.ends_with(".esm") || name.ends_with(".esl")) && std::ranges::find(racePlugins, name) == racePlugins.end()) {
+						racePlugins.push_back(name);
 					}
 				}
 			}
+			ec.clear();
 		}
-		vfs.OpenArchives(order);
-		Gatherer gatherer{ records, vfs };
-		a_progress(0.3f, "Reading meshes");
-		gatherer.Run();
-		result.known = static_cast<int>(gatherer.out.size());
-		result.unreadable += gatherer.unreadable;
-		const auto& known = gatherer.out;
-
-		// The folders that hold a known texture, and every folder above them: a mod's other folders are not walked
-		std::set<std::string> folders{ "" };
-		for (const auto& [path, entry] : known) {
-			for (auto slash = path.find('\\'); slash != std::string::npos; slash = path.find('\\', slash + 1)) {
-				folders.insert(path.substr(0, slash));
-			}
+		std::unique_ptr<Vfs> raceVfs;
+		if (!disabled.empty()) {
+			raceVfs = std::make_unique<Vfs>(mo2, disabled);
+			raceVfs->OpenArchives(racePlugins);
 		}
-
-		// The skins the records make, each a row wherever a mod has a file of it; in this order, an earlier one keeps a file set a later one shares
-		const auto meshPath = [](const std::string& a_model) { return a_model.empty() ? std::string() : "meshes\\" + Normalize(a_model, "meshes\\"); };
-		const auto mapsOf = [&](FormKey a_set) {
-			Maps out;
-			if (const auto it = records.textureSets.find(a_set); it != records.textureSets.end()) {
-				for (const auto [map, slot] : { std::pair{ kDiffuse, 0 }, std::pair{ kNormal, 1 }, std::pair{ kSpecular, 7 }, std::pair{ kSubsurface, 3 } }) {
-					out[map] = Normalize(it->second[slot], "textures\\");
-				}
-			}
-			return out;
+		const auto races = a_bNewRaces ? ReadNewRaces(racePlugins, raceVfs ? *raceVfs : vfs) : NewRaces{};
+		auto table = SkinTable();
+		for (const auto& path : races.paths) {
+			table[std::string(path.path)].push_back(&path);
+		}
+		const auto kindOf = [&](std::string_view a_kind) -> const SkinKind& {
+			const auto it = std::ranges::find(races.kinds, a_kind, &SkinKind::kind);
+			return it != races.kinds.end() ? *it : KindOf(a_kind);
 		};
-		// A mesh's first skin shape's maps, as the gatherer read them
-		const auto meshMapsOf = [&](const std::string& a_model) {
-			Maps out;
-			if (const auto nif = a_model.empty() ? gatherer.nifs.end() : gatherer.nifs.find(meshPath(a_model)); nif != gatherer.nifs.end() && !nif->second.empty()) {
-				const auto& slots = nif->second.front();
-				for (const auto [map, slot] : { std::pair{ kDiffuse, 0 }, std::pair{ kNormal, 1 }, std::pair{ kSpecular, 7 }, std::pair{ kSubsurface, 2 } }) {
-					if (static_cast<std::size_t>(slot) < slots.size()) {
-						out[map] = Normalize(slots[slot], "textures\\");
-					}
-				}
-			}
-			return out;
-		};
-		const auto sexWord = [](std::size_t a_sex) { return std::string(a_sex ? "Female" : "Male"); };
-		const auto editorId = [&](FormKey a_form) {
-			const auto it = records.editorIds.find(a_form);
-			return it != records.editorIds.end() ? it->second : std::format("{:08X}", a_form & 0xFFFFFF);
-		};
-		const auto bForRace = [](const Records::Addon& a_addon, FormKey a_race) { return a_addon.race == a_race || std::ranges::find(a_addon.races, a_race) != a_addon.races.end(); };
-		std::vector<Skin> skins;
-		std::vector<std::vector<std::pair<std::string, std::string>>> names;  // each skin's records' names, after their prefix
-		std::map<std::pair<std::string, Paths>, std::size_t> made;  // by type and paths: a skin several records make is one, named for them all
-		const auto add = [&](Skin a_skin) {
-			if (std::ranges::none_of(a_skin.paths, [](const Maps& a_maps) { return std::ranges::any_of(a_maps, [](const std::string& a_path) { return !a_path.empty(); }); })) {
-				return;
-			}
-			const auto [it, bNew] = made.try_emplace({ a_skin.type, a_skin.paths }, skins.size());
-			if (!bNew) {
-				if (auto& known = names[it->second]; std::ranges::find(known, std::pair{ a_skin.prefix, a_skin.kind }) == known.end()) {
-					known.emplace_back(a_skin.prefix, a_skin.kind);
-				}
-				return;
-			}
-			names.push_back({ { a_skin.prefix, a_skin.kind } });
-			skins.push_back(std::move(a_skin));
-		};
-		const auto head = [&](const std::vector<FormKey>& a_parts) {
-			const auto face = std::ranges::find_if(a_parts, [&](FormKey a_part) { return records.headParts.contains(a_part) && records.headParts.at(a_part).type == 1; });
-			return face != a_parts.end() ? meshPath(records.headParts.at(*face).model) : std::string();
-		};
-
-		// NPCs with a skin of their own, not their race's: each part's maps as their records name them; a row only where the mod has a path no race names
-		std::set<std::string> raceTextures;
-		const auto raceSet = [&](FormKey a_set) {
-			if (const auto it = records.textureSets.find(a_set); it != records.textureSets.end()) {
-				for (const auto& path : it->second) {
-					raceTextures.insert(Normalize(path, "textures\\"));
-				}
-			}
-		};
-		for (const auto& [form, race] : records.races) {
-			for (const auto face : race.faces) {
-				raceSet(face);
-			}
-			if (const auto armor = records.armors.find(race.skin); armor != records.armors.end()) {
-				for (const auto addon : armor->second) {
-					if (const auto it = records.addons.find(addon); it != records.addons.end()) {
-						raceSet(it->second.skins[0]);
-						raceSet(it->second.skins[1]);
-					}
-				}
-			}
-		}
-		for (const auto& [form, npc] : records.npcs) {
-			if (!HasOwnSkin(records, npc)) {
-				continue;
-			}
-			Skin skin{ .kind = npc.name, .type = "NPC", .bNpc = true };
-			const auto set = [&](FormKey a_set, int a_part) {
-				const auto maps = mapsOf(a_set);
-				for (std::size_t map = 0; map < maps.size(); ++map) {
-					if (!maps[map].empty()) {
-						skin.paths[a_part][map] = maps[map];
-					}
-				}
-			};
-			if (const auto armor = records.armors.find(npc.skin); armor != records.armors.end()) {
-				for (const auto addon : armor->second) {
-					if (const auto it = records.addons.find(addon); it != records.addons.end() && bForRace(it->second, npc.race)) {
-						for (const int part : Gatherer::PartsOf(it->second.slots)) {
-							set(it->second.skins[npc.bFemale], part);
-							skin.meshes[part] = meshPath(it->second.models[npc.bFemale]);
-						}
-					}
-				}
-			}
-			// The face texture set over the face head part's, as the game draws it
-			for (const auto part : npc.parts) {
-				if (const auto it = records.headParts.find(part); it != records.headParts.end() && it->second.type == 1 && !npc.face) {
-					set(it->second.textures, kHead);
-				} else if (IsMouth(records, part)) {
-					set(records.headParts.at(part).textures, kMouth);
-					skin.meshes[kMouth] = meshPath(records.headParts.at(part).model);
-				}
-			}
-			set(npc.face, kHead);
-			// What the game draws for its face: its FaceGen mesh's face shape, over its records
-			if (const auto nif = gatherer.nifs.find("meshes\\" + FaceGenPath(records, form)); nif != gatherer.nifs.end()) {
-				if (const auto face = std::ranges::find_if(nif->second, [](const auto& a_slots) { return !a_slots.empty() && !a_slots[0].empty(); }); face != nif->second.end()) {
-					skin.meshes[kHead] = nif->first;
-					skin.paths[kHead] = {};
-					for (const auto [map, slot] : { std::pair{ kDiffuse, 0 }, std::pair{ kNormal, 1 }, std::pair{ kSpecular, 7 }, std::pair{ kSubsurface, 2 } }) {
-						if (static_cast<std::size_t>(slot) < face->size() && !(*face)[slot].empty()) {
-							skin.paths[kHead][map] = Normalize((*face)[slot], "textures\\");
-						}
-					}
-				}
-			}
-			for (const auto& part : skin.paths) {
-				for (const auto& path : part) {
-					if (!path.empty() && !raceTextures.contains(path)) {
-						skin.own.insert(path);
-					}
-				}
-			}
-			add(std::move(skin));
-		}
-
-		// Each race's skin by sex: the first of its skin armor's addons made for the race, per part, as the game picks, and its default face
-		std::set<FormKey> raceArmors;
-		std::map<std::string, int> raceNames;  // how many races go by each name: one shared is told apart by editor ID
-		for (const auto& [form, race] : records.races) {
-			++raceNames[race.name];
-		}
-		for (const auto& [form, race] : records.races) {
-			raceArmors.insert(race.skin);
-			const auto armor = records.armors.find(race.skin);
-			for (std::size_t sex = 0; sex < 2; ++sex) {
-				Skin skin{ .kind = raceNames[race.name] > 1 ? editorId(form) : race.name, .type = "Race", .suffix = sexWord(sex) };
-				std::set<int> done;
-				for (const auto addonKey : armor != records.armors.end() ? armor->second : std::vector<FormKey>{}) {
-					const auto addon = records.addons.find(addonKey);
-					if (addon == records.addons.end() || !bForRace(addon->second, form)) {
-						continue;
-					}
-					for (const int part : Gatherer::PartsOf(addon->second.slots)) {
-						if (done.insert(part).second) {
-							skin.paths[part] = addon->second.skins[sex] ? mapsOf(addon->second.skins[sex]) : meshMapsOf(addon->second.models[sex]);
-							skin.meshes[part] = meshPath(addon->second.models[sex]);
-						}
-					}
-				}
-				skin.paths[kHead] = mapsOf(race.defaultFaces[sex]);
-				skin.meshes[kHead] = head(race.headParts[sex]);
-				add(std::move(skin));
+		const std::array allPaths{ &SkinPaths(), &races.paths };
+		const auto mesh = [](std::string_view a_name) { return "meshes\\" + std::string(a_name); };
+		// The folders the paths are in: a mod's other folders are not listed
+		std::set<std::string> folders;
+		for (const auto* paths : allPaths) {
+			for (const auto& path : *paths) {
+				folders.insert(std::string(path.path.substr(0, path.path.rfind('\\'))));
 			}
 		}
 
-		// Any other armor whose addons name a skin texture set, or put a mesh in slot 52, and that is no item: unnamed, or genitals alone. One skin per
-		// armor and sex, the first addon per part for a race as the game picks; the race named only where the armor's races differ
-		for (const auto& [form, addonKeys] : records.armors) {
-			if (raceArmors.contains(form)) {
-				continue;
-			}
-			std::map<FormKey, std::vector<const Records::Addon*>> byRace;
-			bool bSkin = false;
-			bool bGenitals = true;
-			for (const auto addonKey : addonKeys) {
-				if (const auto addon = records.addons.find(addonKey); addon != records.addons.end() && !Gatherer::PartsOf(addon->second.slots).empty()) {
-					byRace[addon->second.race].push_back(&addon->second);
-					bSkin |= addon->second.skins[0] || addon->second.skins[1] || (addon->second.slots & (1u << 22));
-					bGenitals &= addon->second.slots == (1u << 22);
-				}
-			}
-			if (!bSkin || (records.namedArmors.contains(form) && !bGenitals)) {
-				continue;
-			}
-			const auto name = records.armorNames[form];
-			for (std::size_t sex = 0; sex < 2; ++sex) {
-				std::vector<std::pair<FormKey, Skin>> perRace;
-				for (const auto& [race, addons] : byRace) {
-					Skin skin{ .kind = name, .type = "Armor", .suffix = sexWord(sex) };
-					std::set<int> done;
-					for (const auto* addon : addons) {
-						for (const int part : Gatherer::PartsOf(addon->slots)) {
-							if (done.insert(part).second) {
-								skin.paths[part] = addon->skins[sex] ? mapsOf(addon->skins[sex]) : part == kPenis ? meshMapsOf(addon->models[sex]) : Maps{};
-								skin.meshes[part] = meshPath(addon->models[sex]);
-							}
-						}
-					}
-					if (std::ranges::any_of(skin.paths[kPenis], [](const std::string& a_path) { return !a_path.empty(); })) {
-						skin.entry = name;
-					}
-					perRace.emplace_back(race, std::move(skin));
-				}
-				const bool bSame = std::ranges::all_of(perRace, [&](const auto& a_skin) { return a_skin.second.paths == perRace.front().second.paths; });
-				for (auto& [race, skin] : perRace) {
-					if (!bSame) {
-						skin.prefix = name;
-						skin.kind = editorId(race);
-					}
-					add(std::move(skin));
-				}
-			}
-		}
-
-		// Addons no armor holds, TNG's genitals that its DLL puts on: one skin per addon and sex, named by its editor ID
-		std::set<FormKey> held;
-		for (const auto& [form, addonKeys] : records.armors) {
-			held.insert(addonKeys.begin(), addonKeys.end());
-		}
-		for (const auto& [form, addon] : records.addons) {
-			if (held.contains(form) || Gatherer::PartsOf(addon.slots).empty()) {
-				continue;
-			}
-			for (std::size_t sex = 0; sex < 2; ++sex) {
-				Skin skin{ .kind = editorId(form), .type = "Armor", .suffix = sexWord(sex) };
-				for (const int part : Gatherer::PartsOf(addon.slots)) {
-					skin.paths[part] = addon.skins[sex] ? mapsOf(addon.skins[sex]) : part == kPenis ? meshMapsOf(addon.models[sex]) : Maps{};
-					skin.meshes[part] = meshPath(addon.models[sex]);
-				}
-				if (addon.slots & (1u << 22)) {
-					skin.entry = editorId(form);
-				}
-				add(std::move(skin));
-			}
-		}
-
-		// Face head parts, their texture set else their mesh's, and every race's face presets
-		for (const auto& [form, part] : records.headParts) {
-			if (part.type == 1 || IsMouth(records, form)) {
-				const int at = part.type == 1 ? kHead : kMouth;
-				Skin skin{ .kind = editorId(form), .type = at == kHead ? "Head" : "Mouth" };
-				skin.paths[at] = part.textures ? mapsOf(part.textures) : meshMapsOf(part.model);
-				skin.meshes[at] = meshPath(part.model);
-				add(std::move(skin));
-			}
-		}
-		for (const auto& [form, race] : records.races) {
-			for (const auto face : race.faces) {
-				Skin skin{ .kind = editorId(face), .type = "Head" };
-				skin.paths[kHead] = mapsOf(face);
-				skin.meshes[kHead] = head(race.headParts[0]).empty() ? head(race.headParts[1]) : head(race.headParts[0]);
-				add(std::move(skin));
-			}
-		}
-
-
-		// Swap lists, RSV's variants through SPID: each texture set in one is a skin of its own, named by its list and place, on every part an
-		// addon swaps from that list, as RSV's torso and feet share theirs
-		std::map<FormKey, std::array<std::string, kParts.size()>> swapped;  // each list's parts, by the mesh each shows on
-		for (const auto& [form, addon] : records.addons) {
-			for (std::size_t sex = 0; sex < 2; ++sex) {
-				if (records.formLists.contains(addon.swaps[sex])) {
-					auto& meshes = swapped[addon.swaps[sex]];
-					for (const int part : Gatherer::PartsOf(addon.slots)) {
-						if (meshes[part].empty()) {
-							meshes[part] = meshPath(addon.models[sex]);
-						}
-					}
-				}
-			}
-		}
-		for (const auto& [listKey, meshes] : swapped) {
-			const auto& list = records.formLists.at(listKey);
-			for (std::size_t i = 0; i < list.size(); ++i) {
-				Skin skin{ .kind = std::to_string(i + 1), .type = "Variant", .prefix = editorId(listKey), .bVariant = true };
-				for (std::size_t part = 0; part < kParts.size(); ++part) {
-					if (!meshes[part].empty()) {
-						skin.paths[part] = mapsOf(list[i]);
-						skin.meshes[part] = meshes[part];
-					}
-				}
-				add(std::move(skin));
-			}
-		}
-
-		// A name for records' names, those of one prefix together after it: three, then how many more
-		const auto nameOf = [](const std::vector<std::pair<std::string, std::string>>& a_names, const std::string& a_suffix) {
-			std::vector<std::pair<std::string, std::vector<std::string>>> groups;
-			for (const auto& [prefix, name] : a_names) {
-				auto group = std::ranges::find(groups, prefix, &std::pair<std::string, std::vector<std::string>>::first);
-				if (group == groups.end()) {
-					group = groups.insert(groups.end(), { prefix, {} });
-				}
-				group->second.push_back(name);
-			}
-			std::string kind;
-			for (std::size_t g = 0; g < groups.size() && g < 3; ++g) {
-				const auto& [prefix, list] = groups[g];
-				kind += (kind.empty() ? "" : "; ") + (prefix.empty() ? "" : prefix + " - ");
-				for (std::size_t n = 0; n < list.size() && n < 3; ++n) {
-					kind += (n ? ", " : "") + list[n];
-				}
-				if (list.size() > 3) {
-					kind += std::format(" and {} more", list.size() - 3);
-				}
-			}
-			if (groups.size() > 3) {
-				kind += std::format("; and {} more", groups.size() - 3);
-			}
-			return kind + (a_suffix.empty() ? "" : " " + a_suffix);
-		};
-		for (std::size_t i = 0; i < skins.size(); ++i) {
-			skins[i].kind = nameOf(names[i], skins[i].suffix);
-		}
-
-		// A mod's files into rows, one per skin it has the diffuse or normal of: rows of the same files are one, named for all their skins; a row whose
-		// files another has some of goes
+		// A mod's files into its rows, one per kind it has a file of
 		std::vector<Replacer> found;
-		const auto addRows = [&](const std::string& a_mod, const std::string& a_id, const std::string& a_title, const std::unordered_map<std::string, const Source*>& a_files,
-								 const std::set<std::string>& a_named) {
-			struct Kept
-			{
-				std::set<std::string> cover;
-				Replacer row;
-				std::vector<std::size_t> skins;
-			};
-			std::vector<Kept> kept;
-			for (std::size_t index = 0; index < skins.size(); ++index) {
-				const auto& skin = skins[index];
-				Replacer row{ .mod = a_mod, .id = a_id, .kind = skin.kind, .title = a_title, .entry = skin.entry, .bNpc = skin.bNpc, .meshes = skin.meshes, .type = skin.type, .bVariant = skin.bVariant };
-				row.folder = a_id + "\\" + FolderName(skin.kind);
-				std::set<std::string> cover;
-				bool bOwn = !skin.bNpc;
-				for (std::size_t part = 0; part < kParts.size(); ++part) {
-					for (std::size_t map = 0; map < kMaps.size(); ++map) {
-						const auto& path = skin.paths[part][map];
-						if (const auto file = path.empty() ? a_files.end() : a_files.find(path); file != a_files.end()) {
-							row.files[part][map] = *file->second;
-							cover.insert(path);
-							bOwn |= skin.own.contains(path);
+		const auto addRows = [&](const std::string& a_mod, const std::string& a_id, const std::string& a_title, const std::vector<Source>& a_files) {
+			std::map<std::string, Replacer> rows;
+			std::set<std::string> keyed;  // the kinds the mod has a key file of
+			for (const auto& file : a_files) {
+				for (const auto* path : table.at(Normalize(file.entry, "textures\\"))) {
+					const auto& kind = kindOf(path->kind);
+					auto [it, bNew] = rows.try_emplace(std::string(path->kind));
+					auto& row = it->second;
+					if (bNew) {
+						row = Replacer{ .mod = a_mod, .id = a_id, .kind = std::string(kind.kind), .folder = a_id + "\\" + FolderName(std::string(kind.kind)), .title = a_title, .bRace = kind.bRace, .bRsv = kind.bRsv, .bNpc = kind.bNpc, .bNewRace = kind.bNewRace };
+						for (std::size_t part = 0; part < kParts.size(); ++part) {
+							row.meshes[part] = kind.meshes[part].empty() ? std::string() : mesh(kind.meshes[part]);
 						}
 					}
-				}
-				const bool bMain = std::ranges::any_of(skin.paths, [&](const Maps& a_maps) { return a_files.contains(a_maps[kDiffuse]) || a_files.contains(a_maps[kNormal]); });
-				if (!bMain || !bOwn) {
-					continue;
-				}
-				if (const auto same = std::ranges::find(kept, cover, &Kept::cover); same != kept.end()) {
-					same->skins.push_back(index);
-					continue;
-				}
-				if (std::ranges::any_of(kept, [&](const Kept& a_kept) { return std::ranges::includes(a_kept.cover, cover); })) {
-					continue;
-				}
-				std::erase_if(kept, [&](const Kept& a_kept) { return std::ranges::includes(cover, a_kept.cover); });
-				// A variant's maps the mod has not are the game's at its paths: the subsurface every variant shares
-				for (std::size_t part = 0; skin.bVariant && part < kParts.size(); ++part) {
-					for (std::size_t map = 0; map < kMaps.size(); ++map) {
-						const auto& path = skin.paths[part][map];
-						// shortcut: only a loose file is borrowed, which RSV patches ship; an archived one would need the archive found too
-						if (const auto loose = row.files[part][map].Empty() && !path.empty() ? vfs.Loose("textures\\" + path) : std::nullopt) {
-							row.files[part][map] = Source{ .loose = *loose, .entry = "textures\\" + path };
+					for (const int part : path->parts) {
+						if (auto& slot = row.files[static_cast<std::size_t>(part)][static_cast<std::size_t>(path->map)]; slot.Empty()) {
+							slot = file;
 						}
 					}
+					if (path->bKey) {
+						keyed.insert(std::string(path->kind));
+					}
 				}
-				row.bDefault = std::ranges::any_of(cover, [&](const std::string& a_path) { return a_named.contains(a_path); });
-				kept.push_back({ std::move(cover), std::move(row), { index } });
 			}
-			for (auto& [cover, row, from] : kept) {
-				if (from.size() > 1) {
-					// Named for the skins of the first's type: a race's row is not named for every armor that wears its files too
-					std::vector<std::pair<std::string, std::string>> all;
-					for (const auto index : from) {
-						for (const auto& name : skins[index].type == skins[from.front()].type ? names[index] : std::vector<std::pair<std::string, std::string>>{}) {
-							if (std::ranges::find(all, name) == all.end()) {
-								all.push_back(name);
-							}
-						}
-					}
-					row.kind = nameOf(all, skins[from.front()].suffix);
-					row.folder = a_id + "\\" + FolderName(row.kind);
-				}
+			std::erase_if(rows, [&](const auto& a_row) { return !keyed.contains(a_row.first); });
+			for (auto& [folder, row] : rows) {
 				found.push_back(std::move(row));
 			}
 		};
-
 		const auto archiveFiles = [&](const Bsa& a_archive, std::vector<Source>& a_out) {
 			for (const auto& key : a_archive.Keys()) {
-				if (key.starts_with("textures\\") && known.contains(key.substr(9))) {
+				if (key.starts_with("textures\\") && table.contains(key.substr(9))) {
 					a_out.push_back(Source{ .archive = &a_archive, .entry = key });
 				}
 			}
 		};
-		const auto byPath = [](const std::vector<Source>& a_files) {
-			std::unordered_map<std::string, const Source*> out;
-			for (const auto& file : a_files) {
-				out.emplace(Normalize(file.entry, "textures\\"), &file);
-			}
-			return out;
-		};
 
+		const auto moved = ReadMoved(mo2.game / "Data");
 		const std::vector<fs::directory_entry> modFolders(fs::directory_iterator(a_mods, ec), fs::directory_iterator());
 		for (const auto& entry : modFolders) {
-			a_progress(0.4f + 0.4f * static_cast<float>(&entry - modFolders.data()) / static_cast<float>(modFolders.size()), "Reading mods");
+			a_progress(0.8f * static_cast<float>(&entry - modFolders.data()) / static_cast<float>(modFolders.size()), "Reading mods");
 			const auto mod = Utf8(entry.path().filename());
-			if (!entry.is_directory(ec) || (!enabled.contains(mod) && std::ranges::find(disabled, entry.path()) == disabled.end())) {
+			if (!entry.is_directory(ec) || (!a_bDisabled && !enabled.contains(mod))) {
 				continue;
 			}
 			std::vector<Source> files;
-			const auto textures = entry.path() / "textures";
-			for (auto it = fs::recursive_directory_iterator(textures, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
-				const auto relative = Utf8(it->path().lexically_relative(textures));
-				auto lower = Normalize(relative, "");
-				if (it->is_directory(ec)) {
-					if (!folders.contains(lower)) {
-						it.disable_recursion_pending();
+			for (const auto& folder : folders) {
+				const auto dir = entry.path() / "textures" / FromUtf8(folder);
+				for (const auto& file : fs::directory_iterator(dir, ec)) {
+					const auto inData = std::format("textures\\{}\\{}", folder, Utf8(file.path().filename()));
+					if (table.contains(Normalize(inData, "textures\\"))) {
+						files.push_back(Source{ .loose = file.path(), .entry = inData });
 					}
-					continue;
 				}
-				if (known.contains(lower)) {
-					auto inData = "textures\\" + relative;
-					std::ranges::replace(inData, '/', '\\');
-					files.push_back(Source{ .loose = it->path(), .entry = std::move(inData) });
+				ec.clear();
+			}
+			// Its files a Generate moved into the pack, as if still in the mod
+			for (const auto& [original, packed] : moved) {
+				if (const auto sep = original.find('\\'); original.substr(0, sep) == mod && table.contains(Normalize(original.substr(sep + 1), "textures\\"))) {
+					files.push_back(Source{ .loose = mo2.game / "Data" / FromUtf8(packed), .entry = original.substr(sep + 1) });
 				}
 			}
-			ec.clear();
 			for (const auto& file : fs::directory_iterator(entry.path(), ec)) {
 				if (Lower(Utf8(file.path().extension())) == ".bsa") {
 					if (auto archive = Bsa::Open(file.path())) {
@@ -1810,25 +3046,11 @@ namespace
 				}
 			}
 			ec.clear();
+			// A loose file wins over the mod's archived one
+			std::ranges::stable_partition(files, [](const Source& a_file) { return !a_file.loose.empty(); });
 			std::string title;
 			const auto id = IdOf(entry.path(), &title);
-			// The mod's own plugins: a row whose textures one of them names is the original, not a replacer
-			std::set<std::uint64_t> plugins;
-			for (const auto& file : fs::directory_iterator(entry.path(), ec)) {
-				const auto name = Lower(Utf8(file.path().filename()));
-				if (const auto at = std::ranges::find(records.plugins, name); at != records.plugins.end() && (name.ends_with(".esp") || name.ends_with(".esm") || name.ends_with(".esl"))) {
-					plugins.insert(static_cast<std::uint64_t>(at - records.plugins.begin()));
-				}
-			}
-			ec.clear();
-			std::set<std::string> named;
-			for (const auto& file : files) {
-				const auto path = Normalize(file.entry, "textures\\");
-				if (std::ranges::any_of(known.at(path).plugins, [&](std::uint64_t a_plugin) { return plugins.contains(a_plugin); })) {
-					named.insert(path);
-				}
-			}
-			addRows(mod, id, title, byPath(files), named);
+			addRows(mod, id, title, files);
 		}
 		if (a_bVanilla) {
 			std::vector<Source> files;
@@ -1841,7 +3063,7 @@ namespace
 				}
 			}
 			const auto start = found.size();
-			addRows("Vanilla (game archives)", "Vanilla", "Vanilla", byPath(files), {});
+			addRows("Vanilla (game archives)", "Vanilla", "Vanilla", files);
 			for (auto it = found.begin() + static_cast<std::ptrdiff_t>(start); it != found.end(); ++it) {
 				it->bDefault = true;
 			}
@@ -1866,77 +3088,45 @@ namespace
 				}
 			}
 		}
-		// An entry a mod has rows of for several skins names each by its skin
-		std::map<std::pair<std::string, std::string>, int> perEntry;
-		for (const auto& row : found) {
-			if (!row.entry.empty()) {
-				++perEntry[{ row.mod, row.entry }];
-			}
-		}
-		for (auto& row : found) {
-			if (!row.entry.empty() && perEntry[{ row.mod, row.entry }] > 1) {
-				row.entry = row.kind;
-			}
-		}
-		std::ranges::stable_sort(found, [](const Replacer& a_lhs, const Replacer& a_rhs) { return std::tie(a_lhs.mod, a_lhs.kind) < std::tie(a_rhs.mod, a_rhs.kind); });
+		std::ranges::stable_sort(found, [](const Replacer& a_lhs, const Replacer& a_rhs) { return std::tie(a_lhs.mod, a_lhs.bRace, a_lhs.bRsv, a_lhs.bNpc, a_lhs.bNewRace, a_lhs.kind) < std::tie(a_rhs.mod, a_rhs.bRace, a_rhs.bRsv, a_rhs.bNpc, a_rhs.bNewRace, a_rhs.kind); });
 		result.rows = std::move(found);
-		result.textures = std::move(gatherer.out);
-		const auto skeleton = [&](const std::string& a_mesh, FormKey a_race, std::size_t a_sex) {
-			if (const auto race = records.races.find(a_race); !a_mesh.empty() && race != records.races.end() && !race->second.skeletons[a_sex].empty()) {
-				result.skeletons.try_emplace("meshes\\" + Normalize(a_mesh, "meshes\\"), "meshes\\" + Normalize(race->second.skeletons[a_sex], "meshes\\"));
-			}
-		};
-		for (const auto& [form, addon] : records.addons) {
-			for (std::size_t sex = 0; sex < 2; ++sex) {
-				skeleton(addon.models[sex], addon.race, sex);
-			}
-		}
-		std::map<std::tuple<FormKey, std::size_t, int>, std::string> raceMeshes;  // by race, sex and part: the race's skin armor's
-		for (const auto& [form, race] : records.races) {
-			for (const auto addonKey : records.armors.contains(race.skin) ? records.armors.at(race.skin) : std::vector<FormKey>{}) {
-				if (const auto addon = records.addons.find(addonKey); addon != records.addons.end() && addon->second.race == form) {
-					for (std::size_t sex = 0; sex < 2; ++sex) {
-						for (const int part : Gatherer::PartsOf(addon->second.slots)) {
-							if (!addon->second.models[sex].empty()) {
-								raceMeshes.try_emplace({ form, sex, part }, meshPath(addon->second.models[sex]));
-							}
-						}
+
+		// For the preview: every path's parts and meshes, and each mesh's skeleton
+		for (const auto* paths : allPaths) {
+			for (const auto& path : *paths) {
+				auto& known = result.textures[std::string(path.path)];
+				for (const int part : path.parts) {
+					if (std::ranges::find(known.slots, std::pair{ part, path.map }) == known.slots.end()) {
+						known.slots.emplace_back(part, path.map);
+					}
+					if (const auto& name = kindOf(path.kind).meshes[static_cast<std::size_t>(part)]; !name.empty()) {
+						known.meshes.try_emplace(part, mesh(name));
 					}
 				}
 			}
 		}
-		for (const auto& [form, addon] : records.addons) {
-			for (std::size_t sex = 0; sex < 2; ++sex) {
-				for (const int part : Gatherer::PartsOf(addon.slots)) {
-					if (const auto it = raceMeshes.find({ addon.race, sex, part }); it != raceMeshes.end() && !addon.models[sex].empty() && meshPath(addon.models[sex]) != it->second) {
-						result.fallbacks.try_emplace(meshPath(addon.models[sex]), it->second);
+		for (const auto* kinds : { &SkinKinds(), &races.kinds }) {
+			for (const auto& kind : *kinds) {
+				for (const auto& name : kind.meshes) {
+					if (!name.empty()) {
+						result.skeletons.try_emplace(mesh(name), mesh(kind.skeleton));
 					}
 				}
 			}
 		}
-		for (const auto& [form, part] : records.headParts) {
-			if (const auto races = records.formLists.find(part.races); races != records.formLists.end() && !races->second.empty()) {
-				skeleton(part.model, races->second.front(), part.bFemale);
-			}
-		}
-		for (const auto& [form, npc] : records.npcs) {
-			skeleton(FaceGenPath(records, form), npc.race, npc.bFemale);
+		// The preview draws a disabled mod's race on that mod's meshes
+		if (raceVfs) {
+			result.vfs = std::move(raceVfs);
 		}
 		return result;
 	}
 
-	// A file's path under its pack's folder
-	std::string PackedName(const Replacer& a_replacer, const Source& a_file)
-	{
-		return a_replacer.bNpc ? Normalize(a_file.entry, "textures\\") : a_file.FileName();
-	}
-
 	std::string ConfigPath(const Replacer& a_replacer, const Source& a_file)
 	{
-		if (a_replacer.bVariant || a_file.bInPlace) {
+		if (a_file.bInPlace) {
 			return a_file.entry;
 		}
-		return "textures\\DCMF\\Skins\\" + a_replacer.folder + "\\" + PackedName(a_replacer, a_file);
+		return "textures\\DCMF\\Skins\\" + a_replacer.folder + "\\" + a_file.FileName();
 	}
 
 	// One skin set: every part with every map found
@@ -1963,7 +3153,7 @@ namespace
 	}
 
 	// Writes the pack into the game's Data folder, which MO2 run from its executables list sends to Overwrite and Vortex leaves as written; the status line it returns says what happened
-	std::string Generate(const fs::path& a_mods, const std::vector<Replacer>& a_replacers, bool& a_bPacked)
+	std::string Generate(const fs::path& a_mods, const std::vector<Replacer>& a_replacers, bool a_bMove, bool& a_bPacked)
 	{
 		const auto instance = ReadInstance(a_mods);
 		if (const auto* error = std::get_if<std::string>(&instance)) {
@@ -1971,6 +3161,36 @@ namespace
 		}
 		const auto out = std::get<Instance>(instance).game / "Data";
 		std::error_code ec;
+		std::vector<std::pair<std::string, std::string>> records;  // what is moved into the pack now
+		const auto saveMoved = [&] {
+			fs::create_directories(MovedPath(out).parent_path(), ec);
+			std::ofstream file(MovedPath(out), std::ios::binary);
+			for (const auto& [original, packed] : records) {
+				file << original << '\t' << packed << '\n';
+			}
+		};
+		// The files the last Generate moved go back to their mods first, so clearing the pack loses none
+		std::map<fs::path, fs::path> returned;  // a moved file's pack path, as a scan names it, and its mod path
+		std::vector<std::string> lost;
+		for (const auto& [original, packed] : ReadMoved(out)) {
+			const auto from = out / FromUtf8(packed);
+			const auto to = a_mods / FromUtf8(original);
+			if (!fs::exists(from, ec)) {
+				lost.push_back(original);
+				continue;
+			}
+			fs::create_directories(to.parent_path(), ec);
+			if (!MoveTo(from, to, ec)) {
+				records.emplace_back(original, packed);
+				continue;
+			}
+			returned.emplace(from, to);
+		}
+		if (!records.empty()) {
+			saveMoved();
+			return std::format("Could not move {} files back to their mods, first {}: {}", records.size(), records.front().first, ec.message());
+		}
+		saveMoved();
 		// Only what this tool writes is cleared: a user.json DCMF saved beside the config stays
 		fs::remove_all(out / "textures" / "DCMF" / "Skins", ec);
 		if (ec) {
@@ -1988,33 +3208,46 @@ namespace
 
 		int packed = 0;
 		int copied = 0;
+		std::map<fs::path, fs::path> movedNow;  // a mod file moved by an earlier row, and where to: later rows copy it from there
 		for (const auto& replacer : a_replacers) {
 			if (!replacer.bChecked) {
 				continue;
 			}
-			if (replacer.bVariant) {
-				sets.PushBack(MakeSet(replacer, SetName(replacer), alloc), alloc);
-				++packed;
-				continue;
-			}
 			const auto folder = out / "textures" / "DCMF" / "Skins" / FromUtf8(replacer.folder);
-			fs::create_directories(folder, ec);
 			std::set<std::string> done;
 			for (const auto& part : replacer.files) {
 				for (const auto& file : part) {
-					if (file.Empty() || file.bInPlace || !done.insert(PackedName(replacer, file)).second) {
+					if (file.Empty() || file.bInPlace || !done.insert(file.FileName()).second) {
 						continue;
 					}
-					const auto target = folder / FromUtf8(PackedName(replacer, file));
+					const auto target = folder / FromUtf8(file.FileName());
 					fs::create_directories(target.parent_path(), ec);
 					if (!file.loose.empty()) {
-						if (!fs::copy_file(file.loose, target, fs::copy_options::overwrite_existing, ec)) {
-							return std::format("Could not copy {}: {}", Utf8(file.loose), ec.message());
+						auto source = file.loose;
+						if (const auto it = returned.find(source); it != returned.end()) {
+							source = it->second;
+						}
+						if (const auto it = movedNow.find(source); it != movedNow.end()) {
+							source = it->second;
+						} else if (a_bMove) {
+							if (!MoveTo(source, target, ec)) {
+								saveMoved();
+								return std::format("Could not move {}: {}", Utf8(source), ec.message());
+							}
+							movedNow.emplace(source, target);
+							records.emplace_back(Utf8(fs::relative(source, a_mods)), Utf8(fs::relative(target, out)));
+							++copied;
+							continue;
+						}
+						if (!fs::copy_file(source, target, fs::copy_options::overwrite_existing, ec)) {
+							saveMoved();
+							return std::format("Could not copy {}: {}", Utf8(source), ec.message());
 						}
 					} else {
 						const auto bytes = file.archive->Read(file.entry);
 						std::ofstream written(target, std::ios::binary);
 						if (!bytes || !written.write(bytes->data(), static_cast<std::streamsize>(bytes->size()))) {
+							saveMoved();
 							return std::format("Could not extract {} from {}", file.entry, Utf8(file.archive->GetPath()));
 						}
 					}
@@ -2024,6 +3257,7 @@ namespace
 			sets.PushBack(MakeSet(replacer, SetName(replacer), alloc), alloc);
 			++packed;
 		}
+		saveMoved();
 		doc.AddMember("skinSets", sets, alloc);
 		doc.AddMember("modifiers", rapidjson::Value(rapidjson::kArrayType), alloc);
 		doc.AddMember("clips", rapidjson::Value(rapidjson::kArrayType), alloc);
@@ -2043,7 +3277,11 @@ namespace
 			return std::format("Could not write {}", Utf8(configFolder / "config.json"));
 		}
 		a_bPacked = true;
-		return std::format("Packed {} replacers ({} textures) into {}.", packed, copied, Utf8(out));
+		auto message = std::format("Packed {} replacers ({} textures, {} moved) into {}.", packed, copied, records.size(), Utf8(out));
+		if (!lost.empty()) {
+			message += std::format(" {} moved files were missing from the pack and are lost, first {}.", lost.size(), lost.front());
+		}
+		return message;
 	}
 
 	// Vortex's staging folder when it deployed the game and MO2 did not launch this
@@ -2101,12 +3339,6 @@ namespace
 		return out;
 	}
 
-	// What made a row's skin
-	std::string TypeOf(const Replacer& a_replacer)
-	{
-		return a_replacer.type;
-	}
-
 	// A file where it is: a loose path, or an archive and its entry
 	using FileKey = std::pair<const void*, std::string>;
 	// A file's bytes: its size, and where another file has that size a hash of them
@@ -2150,16 +3382,32 @@ namespace
 			}
 			bySize[*size].push_back(key);
 		}
+		// Same size: the last 64 KB, a DDS's smallest mips, tell most apart; only files whose tails match too are read whole
+		constexpr std::size_t kSample = 64 * 1024;
 		std::size_t done = 0;
+		const auto progress = [&] { a_progress(0.8f + 0.2f * static_cast<float>(done++) / static_cast<float>(files.size()), "Comparing textures"); };
 		for (const auto& [size, keys] : bySize) {
+			if (keys.size() == 1) {
+				progress();
+				out[keys.front()] = { size, 0 };
+				continue;
+			}
+			std::map<std::uint64_t, std::vector<FileKey>> byTail;
 			for (const auto& key : keys) {
-				a_progress(0.8f + 0.2f * static_cast<float>(done++) / static_cast<float>(files.size()), "Comparing textures");
-				std::optional<std::vector<char>> bytes;
-				if (keys.size() > 1) {
-					const auto* file = files.at(key);
-					bytes = file->loose.empty() ? file->archive->Read(file->entry) : ReadFile(file->loose);
+				progress();
+				const auto* file = files.at(key);
+				const auto tail = file->loose.empty() ? file->archive->ReadTail(file->entry, kSample) : ReadTail(file->loose, kSample);
+				byTail[tail ? Fnv(*tail) : std::hash<std::string>{}(key.second)].push_back(key);
+			}
+			for (const auto& [tailHash, same] : byTail) {
+				for (const auto& key : same) {
+					std::optional<std::vector<char>> bytes;
+					if (same.size() > 1) {
+						const auto* file = files.at(key);
+						bytes = file->loose.empty() ? file->archive->Read(file->entry) : ReadFile(file->loose);
+					}
+					out[key] = { size, same.size() == 1 ? tailHash : bytes ? Fnv(*bytes) : std::hash<std::string>{}(key.second) };
 				}
-				out[key] = { size, keys.size() == 1 ? 0 : bytes ? Fnv(*bytes) : std::hash<std::string>{}(key.second) };
 			}
 		}
 		return out;
@@ -2182,13 +3430,12 @@ namespace
 	{
 		assert(Normalize("Data/Textures/Actors/Character/Female/FemaleBody_1.dds", "textures\\") == "actors\\character\\female\\femalebody_1.dds");
 		assert(Normalize("actors\\character\\female\\femalehead.dds", "textures\\") == "actors\\character\\female\\femalehead.dds");
-		std::vector<std::string> fields;
-		const char data[] = "EDID\x03\x00" "ab\0XXXX\x04\x00\x02\x00\x00\x00TX00\x00\x00ok";
-		ForFields(std::string_view(data, sizeof(data) - 1), [&](std::string_view a_type, std::string_view a_value) { fields.push_back(std::string(a_type) + "=" + ZString(a_value)); });
-		assert((fields == std::vector<std::string>{ "EDID=ab", "TX00=ok" }));
-		assert(Gatherer::PartsOf(0x4) == std::vector<int>{ kBody });
 		assert(FolderName("A: b/c") == "A_b_c");
-		assert((Gatherer::PartsOf((1u << 22) | 0x8) == std::vector<int>{ kHands, kPenis }));
+		assert(SkinTable().at("actors\\character\\female\\femalebody_1_msn.dds").front()->map == kNormal);
+		assert((SkinTable().at("actors\\character\\female\\femalebody_1.dds").front()->parts == std::vector<int>{ kBody, kFeet }));
+		assert(SkinTable().at("actors\\character\\bretonfemale\\femalehead_msn.dds").front()->kind == "Breton Female");
+		// Every path's kind is in the kind table
+		assert(std::ranges::all_of(SkinPaths(), [](const SkinPath& a_path) { return std::ranges::find(SkinKinds(), a_path.kind, &SkinKind::kind) != SkinKinds().end(); }));
 	}
 
 	enum : int
@@ -2198,10 +3445,13 @@ namespace
 		kIdScan,
 		kIdDisabled,
 		kIdVanilla,
+		kIdWinning,
+		kIdRaces,
 		kIdRsv,
-		kIdMerge,
-		kIdDiffuse,
+		kIdNpc,
+		kIdNewRaces,
 		kIdList,
+		kIdMove,
 		kIdGenerate
 	};
 
@@ -2214,10 +3464,13 @@ namespace
 		HWND scan = nullptr;
 		HWND disabled = nullptr;
 		HWND vanilla = nullptr;
+		HWND winning = nullptr;
+		HWND races = nullptr;
 		HWND rsv = nullptr;
-		HWND merge = nullptr;
-		HWND diffuse = nullptr;
+		HWND npc = nullptr;
+		HWND newRaces = nullptr;
 		HWND list = nullptr;
+		HWND move = nullptr;
 		HWND generate = nullptr;
 		HWND progress = nullptr;
 		HWND status = nullptr;
@@ -2227,13 +3480,13 @@ namespace
 		std::vector<std::wstring> shared;  // each row's files other rows use too, as the tip says them; empty when none
 		int tipRow = -1;
 		HFONT font = nullptr;
+		HFONT bold = nullptr;  // the tip's file names
 		std::vector<Replacer> replacers;
 		std::vector<std::size_t> shown;  // the replacer each list row is
 		std::vector<std::unique_ptr<Bsa>> archives;  // what the rows' archived files are read from
 		std::unique_ptr<Vfs> vfs;
 		KnownTextures textures;
 		std::map<std::string, std::string> skeletons;
-		std::map<std::string, std::string> fallbacks;
 		HWND preview = nullptr;  // the selected row's skin on its meshes
 	};
 	Ui g_ui;
@@ -2269,6 +3522,14 @@ namespace
 			DeleteObject(g_ui.font);
 		}
 		g_ui.font = CreateFontIndirectW(&metrics.lfMessageFont);
+		if (g_ui.bold) {
+			DeleteObject(g_ui.bold);
+		}
+		auto bold = metrics.lfMessageFont;
+		bold.lfWeight = FW_BOLD;
+		g_ui.bold = CreateFontIndirectW(&bold);
+		// The tip measures its lines in bold, the widest it draws them
+		SendMessageW(g_ui.tip, WM_SETFONT, reinterpret_cast<WPARAM>(g_ui.bold), TRUE);
 		EnumChildWindows(g_ui.window, [](HWND a_child, LPARAM a_font) { SendMessageW(a_child, WM_SETFONT, static_cast<WPARAM>(a_font), TRUE); return TRUE; }, reinterpret_cast<LPARAM>(g_ui.font));
 	}
 
@@ -2293,18 +3554,23 @@ namespace
 		MoveWindow(g_ui.browse, width - margin - 2 * button - gap, y, button, height, TRUE);
 		MoveWindow(g_ui.scan, width - margin - button, y, button, height, TRUE);
 		y += height + gap;
-		MoveWindow(g_ui.disabled, editX, y, Scale(200), height, TRUE);
-		MoveWindow(g_ui.vanilla, editX + Scale(210), y, Scale(200), height, TRUE);
-		MoveWindow(g_ui.rsv, editX + Scale(420), y, Scale(160), height, TRUE);
-		MoveWindow(g_ui.merge, editX + Scale(590), y, Scale(200), height, TRUE);
-		MoveWindow(g_ui.diffuse, editX + Scale(800), y, Scale(200), height, TRUE);
-		y += height + gap;
+		// The options in columns, as many a line as fit, the rest on the lines below; the extra kinds start a line of their own
+		const int column = Scale(210);
+		const int perLine = std::max(1, (width - margin - editX + Scale(10)) / column);
+		for (const auto& options : { std::vector{ g_ui.disabled, g_ui.vanilla, g_ui.winning }, std::vector{ g_ui.races, g_ui.rsv, g_ui.npc, g_ui.newRaces } }) {
+			for (std::size_t i = 0; i < options.size(); ++i) {
+				MoveWindow(options[i], editX + static_cast<int>(i % perLine) * column, y + static_cast<int>(i / perLine) * (height + gap), Scale(200), height, TRUE);
+			}
+			y += static_cast<int>((options.size() + perLine - 1) / perLine) * (height + gap);
+		}
 		const int bottom = client.bottom - (statusRect.bottom - statusRect.top) - margin - height - gap;
 		const int preview = width / 3;
 		MoveWindow(g_ui.list, margin, y, std::max(0, width - 2 * margin - preview - gap), std::max(0, bottom - y), TRUE);
 		MoveWindow(g_ui.preview, width - margin - preview, y, preview, std::max(0, bottom - y), TRUE);
+		const int move = Scale(240);
 		MoveWindow(g_ui.generate, width - margin - button, bottom + gap, button, height, TRUE);
-		MoveWindow(g_ui.progress, margin, bottom + gap + Scale(4), std::max(0, width - 2 * margin - button - gap), height - Scale(8), TRUE);
+		MoveWindow(g_ui.move, width - margin - button - gap - move, bottom + gap, move, height, TRUE);
+		MoveWindow(g_ui.progress, margin, bottom + gap + Scale(4), std::max(0, width - 2 * margin - button - move - 2 * gap), height - Scale(8), TRUE);
 	}
 
 	// The rows ticked at the last Generate, one "<id>\t<kind>" a line
@@ -2317,6 +3583,19 @@ namespace
 		fs::path out = fs::path(local) / "DCMF" / "SkinPackTicked.txt";
 		CoTaskMemFree(local);
 		return out;
+	}
+
+	// The packer's own settings, beside its exe: "<name>.ini"
+	fs::path SettingsPath()
+	{
+		wchar_t exe[MAX_PATH];
+		GetModuleFileNameW(nullptr, exe, MAX_PATH);
+		return fs::path(exe).replace_extension(".ini");
+	}
+
+	void SaveSettings()
+	{
+		std::ofstream(SettingsPath()) << "move=" << (Button_GetCheck(g_ui.move) == BST_CHECKED ? 1 : 0) << "\n";
 	}
 
 	std::string KeyOf(const Replacer& a_replacer)
@@ -2401,12 +3680,8 @@ namespace
 			if (mesh.empty() || std::ranges::all_of(files, [](const Source& a_file) { return a_file.Empty(); }) || !seen.insert(mesh).second) {
 				continue;
 			}
-			auto shown = mesh;
+			const auto& shown = mesh;
 			auto bytes = g_ui.vfs->Read(shown);
-			if (const auto fallback = g_ui.fallbacks.find(mesh); !bytes && fallback != g_ui.fallbacks.end()) {
-				shown = fallback->second;
-				bytes = g_ui.vfs->Read(shown);
-			}
 			if (bytes) {
 				std::set<std::string> own;
 				for (const auto& file : files) {
@@ -2470,25 +3745,22 @@ namespace
 				continue;
 			}
 			for (const auto r : rows) {
-				std::string line = name + ": also ";
+				std::string text = name + ", also in:";
 				std::size_t listed = 0;
 				for (const auto other : rows) {
 					if (other != r && listed++ < 4) {
-						line += (listed > 1 ? ", " : "") + g_ui.replacers[other].mod + " (" + g_ui.replacers[other].kind + ")";
+						text += "\r\n- " + g_ui.replacers[other].mod + " (" + g_ui.replacers[other].kind + ")";
 					}
 				}
 				if (listed > 4) {
-					line += std::format(" and {} more", listed - 4);
+					text += std::format("\r\n- and {} more", listed - 4);
 				}
-				g_ui.shared[r] += (g_ui.shared[r].empty() ? L"" : L"\r\n") + Wide(line);
+				g_ui.shared[r] += (g_ui.shared[r].empty() ? L"" : L"\r\n") + Wide(text);
 			}
 		}
-		const bool bDiffuseOnly = Button_GetCheck(g_ui.diffuse) == BST_CHECKED;
 		g_ui.shown.clear();
 		for (std::size_t r = 0; r < g_ui.replacers.size(); ++r) {
-			if (!bDiffuseOnly || std::ranges::any_of(g_ui.replacers[r].files, [](const auto& a_part) { return !a_part[0].Empty(); })) {
-				g_ui.shown.push_back(r);
-			}
+			g_ui.shown.push_back(r);
 		}
 		for (int i = 0; i < static_cast<int>(g_ui.shown.size()); ++i) {
 			const auto& replacer = g_ui.replacers[g_ui.shown[static_cast<std::size_t>(i)]];
@@ -2500,56 +3772,14 @@ namespace
 			item.pszText = mod.data();
 			ListView_InsertItem(g_ui.list, &item);
 			ListView_SetItemText(g_ui.list, i, 1, kind.data());
-			auto type = Wide(TypeOf(replacer));
-			ListView_SetItemText(g_ui.list, i, 2, type.data());
 			for (std::size_t p = 0; p < kParts.size(); ++p) {
 				auto maps = Wide(MapsText(replacer, p));
-				ListView_SetItemText(g_ui.list, i, static_cast<int>(p) + 4, maps.data());
+				ListView_SetItemText(g_ui.list, i, static_cast<int>(p) + 3, maps.data());
 			}
 			ListView_SetCheckState(g_ui.list, i, replacer.bChecked);
 		}
 		SyncHeaderCheck();
 		EnableWindow(g_ui.generate, !g_ui.replacers.empty());
-	}
-
-	// Rows of the same bytes in the same places become one, its mods and kinds joined
-	void MergeIdentical(std::vector<Replacer>& a_rows, const std::map<FileKey, Content>& a_contents)
-	{
-		using Key = std::vector<Content>;
-		const auto keyOf = [&](const Replacer& a_row) {
-			Key key;
-			for (const auto& part : a_row.files) {
-				for (const auto& file : part) {
-					const auto it = file.Empty() ? a_contents.end() : a_contents.find(FileKeyOf(file));
-					key.push_back(it != a_contents.end() ? it->second : Content{});
-				}
-			}
-			return key;
-		};
-		std::map<Key, std::size_t> first;
-		std::vector<Replacer> out;
-		std::vector<int> joined;  // how many kinds each kept row names: past three, only counted
-		for (auto& row : a_rows) {
-			auto [it, bNew] = first.try_emplace(keyOf(row), out.size());
-			if (bNew) {
-				out.push_back(std::move(row));
-				joined.push_back(1);
-				continue;
-			}
-			auto& kept = out[it->second];
-			if (kept.mod.find(row.mod) == std::string::npos) {
-				kept.mod += ", " + row.mod;
-			}
-			if (kept.kind.find(row.kind) == std::string::npos && joined[it->second]++ < 3) {
-				kept.kind += ", " + row.kind;
-			}
-		}
-		for (std::size_t i = 0; i < out.size(); ++i) {
-			if (joined[i] > 3) {
-				out[i].kind += std::format(" and {} more", joined[i] - 3);
-			}
-		}
-		a_rows = std::move(out);
 	}
 
 	constexpr UINT kScanProgress = WM_APP + 1;  // wParam: how far in thousandths; lParam: what it is doing, a string literal
@@ -2568,7 +3798,9 @@ namespace
 		EnableWindow(g_ui.generate, FALSE);
 		SendMessageW(g_ui.progress, PBM_SETPOS, 0, 0);
 		std::thread([window = g_ui.window, mods = FolderPath(), bDisabled = Button_GetCheck(g_ui.disabled) == BST_CHECKED, bVanilla = Button_GetCheck(g_ui.vanilla) != BST_CHECKED,
-						bRsv = Button_GetCheck(g_ui.rsv) == BST_CHECKED, bMerge = Button_GetCheck(g_ui.merge) == BST_CHECKED] {
+						bNoWinning = Button_GetCheck(g_ui.winning) == BST_CHECKED, bRaces = Button_GetCheck(g_ui.races) == BST_CHECKED,
+						bRsv = Button_GetCheck(g_ui.rsv) == BST_CHECKED, bNpc = Button_GetCheck(g_ui.npc) == BST_CHECKED,
+						bNewRaces = Button_GetCheck(g_ui.newRaces) == BST_CHECKED] {
 			int last = -1;
 			const Progress progress = [&](float a_done, const char* a_what) {
 				if (const int at = static_cast<int>(a_done * 1000.f); at != last) {
@@ -2577,11 +3809,14 @@ namespace
 				}
 			};
 			auto scanned = std::make_unique<Scanned>();
-			scanned->result = Scan(mods, bDisabled, bVanilla, bRsv, progress);
+			scanned->result = Scan(mods, bDisabled, bVanilla, bNewRaces, progress);
+			// The options' rows left out of the scan, so no other row counts them
+			std::erase_if(scanned->result.rows, [&](const Replacer& a_row) {
+				// Every file the one the game already shows
+				const bool bWinning = std::ranges::all_of(a_row.files, [](const auto& a_part) { return std::ranges::all_of(a_part, [](const Source& a_file) { return a_file.Empty() || a_file.bInPlace; }); });
+				return (bNoWinning && bWinning && !a_row.bRsv) || (!bRaces && a_row.bRace) || (!bRsv && a_row.bRsv) || (!bNpc && a_row.bNpc);
+			});
 			scanned->contents = Contents(scanned->result.rows, progress);
-			if (bMerge) {
-				MergeIdentical(scanned->result.rows, scanned->contents);
-			}
 			PostMessageW(window, kScanDone, 0, reinterpret_cast<LPARAM>(scanned.release()));
 		}).detach();
 		SetStatus("Scanning...");
@@ -2598,7 +3833,6 @@ namespace
 		g_ui.vfs = std::move(result.vfs);
 		g_ui.textures = std::move(result.textures);
 		g_ui.skeletons = std::move(result.skeletons);
-		g_ui.fallbacks = std::move(result.fallbacks);
 		if (!result.error.empty()) {
 			SetStatus(result.error);
 		} else {
@@ -2606,8 +3840,7 @@ namespace
 			for (auto& replacer : g_ui.replacers) {
 				replacer.bChecked = !ticked || ticked->contains(KeyOf(replacer));
 			}
-			SetStatus(std::format("{} skin replacers found, from {} skin textures the plugins name{}.", g_ui.replacers.size(), result.known,
-				result.unreadable ? std::format("; {} plugins or meshes they name were not found", result.unreadable) : ""));
+			SetStatus(std::format("{} skin replacers found.", g_ui.replacers.size()));
 		}
 		FillList();
 	}
@@ -2628,7 +3861,7 @@ namespace
 		}
 		const auto cursor = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
 		bool bPacked = false;
-		SetStatus(Generate(FolderPath(), rows, bPacked));
+		SetStatus(Generate(FolderPath(), rows, Button_GetCheck(g_ui.move) == BST_CHECKED, bPacked));
 		// The ticks are kept only for a pack that was made
 		if (bPacked) {
 			SaveTicked();
@@ -2641,7 +3874,7 @@ namespace
 		return CreateWindowExW(a_exStyle, a_class, a_text, WS_CHILD | WS_VISIBLE | a_style, 0, 0, 0, 0, g_ui.window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(a_id)), GetModuleHandleW(nullptr), nullptr);
 	}
 
-	constexpr int kSharedColumn = 3;
+	constexpr int kSharedColumn = 2;
 
 	// Over a row's Shared cell the tip asks again for its text; elsewhere it has none
 	LRESULT CALLBACK ListMouse(HWND a_hwnd, UINT a_msg, WPARAM a_wParam, LPARAM a_lParam, UINT_PTR, DWORD_PTR)
@@ -2661,6 +3894,45 @@ namespace
 			info->lpszText = g_ui.tipRow >= 0 && row < g_ui.shown.size() && !g_ui.shared[g_ui.shown[row]].empty() ? g_ui.shared[g_ui.shown[row]].data() : const_cast<wchar_t*>(L"");
 			return 0;
 		}
+		// The tip's lines drawn here: a file's name in bold, the rows that use it after it as they are
+		if (a_msg == WM_NOTIFY && reinterpret_cast<NMHDR*>(a_lParam)->hwndFrom == g_ui.tip && reinterpret_cast<NMHDR*>(a_lParam)->code == NM_CUSTOMDRAW) {
+			auto* draw = reinterpret_cast<NMTTCUSTOMDRAW*>(a_lParam);
+			if (draw->nmcd.dwDrawStage != CDDS_PREPAINT) {
+				return CDRF_DODEFAULT;
+			}
+			wchar_t text[4096]{};
+			TTTOOLINFOW tool{ sizeof(tool) };
+			tool.hwnd = g_ui.list;
+			tool.uId = 1;
+			tool.lpszText = text;
+			SendMessageW(g_ui.tip, TTM_GETTEXTW, std::size(text), reinterpret_cast<LPARAM>(&tool));
+			const auto hdc = draw->nmcd.hdc;
+			// The whole tip painted again, so no line of the last text is left under this one
+			RECT client;
+			GetClientRect(g_ui.tip, &client);
+			if (const auto theme = OpenThemeData(g_ui.tip, L"TOOLTIP")) {
+				DrawThemeBackground(theme, hdc, TTP_STANDARD, TTSS_NORMAL, &client, nullptr);
+				CloseThemeData(theme);
+			} else {
+				FillRect(hdc, &client, GetSysColorBrush(COLOR_INFOBK));
+			}
+			SetBkMode(hdc, TRANSPARENT);
+			SetTextColor(hdc, GetSysColor(COLOR_INFOTEXT));
+			const auto old = SelectObject(hdc, g_ui.bold);
+			RECT line = draw->nmcd.rc;
+			for (std::wstring_view rest = text; !rest.empty();) {
+				const auto end = rest.find(L"\r\n");
+				const auto shown = rest.substr(0, end);
+				SelectObject(hdc, shown.starts_with(L"- ") ? g_ui.font : g_ui.bold);
+				RECT measured = line;
+				DrawTextW(hdc, shown.data(), static_cast<int>(shown.size()), &measured, DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
+				DrawTextW(hdc, shown.data(), static_cast<int>(shown.size()), &line, DT_SINGLELINE | DT_NOPREFIX);
+				line.top += measured.bottom - measured.top;
+				rest = end == std::wstring_view::npos ? std::wstring_view() : rest.substr(end + 2);
+			}
+			SelectObject(hdc, old);
+			return CDRF_SKIPDEFAULT;
+		}
 		return DefSubclassProc(a_hwnd, a_msg, a_wParam, a_lParam);
 	}
 
@@ -2671,15 +3943,20 @@ namespace
 		g_ui.folder = MakeControl(WC_EDITW, vortex ? vortex->c_str() : Wide(GuessModsFolder()).c_str(), WS_TABSTOP | ES_AUTOHSCROLL, kIdFolder, WS_EX_CLIENTEDGE);
 		g_ui.browse = MakeControl(WC_BUTTONW, L"Browse...", WS_TABSTOP | BS_PUSHBUTTON, kIdBrowse);
 		g_ui.scan = MakeControl(WC_BUTTONW, L"Scan", WS_TABSTOP | BS_DEFPUSHBUTTON, kIdScan);
-		g_ui.disabled = MakeControl(WC_BUTTONW, L"Scan disabled mods", WS_TABSTOP | BS_AUTOCHECKBOX, kIdDisabled);
+		g_ui.disabled = MakeControl(WC_BUTTONW, L"Include disabled mods", WS_TABSTOP | BS_AUTOCHECKBOX, kIdDisabled);
+		Button_SetCheck(g_ui.disabled, BST_CHECKED);
 		g_ui.vanilla = MakeControl(WC_BUTTONW, L"Exclude vanilla archives", WS_TABSTOP | BS_AUTOCHECKBOX, kIdVanilla);
 		Button_SetCheck(g_ui.vanilla, BST_CHECKED);
-		g_ui.rsv = MakeControl(WC_BUTTONW, L"Include RSV", WS_TABSTOP | BS_AUTOCHECKBOX, kIdRsv);
+		g_ui.winning = MakeControl(WC_BUTTONW, L"Exclude winning conflict", WS_TABSTOP | BS_AUTOCHECKBOX, kIdWinning);
+		Button_SetCheck(g_ui.winning, BST_CHECKED);
+		g_ui.races = MakeControl(WC_BUTTONW, L"Race variants", WS_TABSTOP | BS_AUTOCHECKBOX, kIdRaces);
+		g_ui.rsv = MakeControl(WC_BUTTONW, L"RSV", WS_TABSTOP | BS_AUTOCHECKBOX, kIdRsv);
 		Button_SetCheck(g_ui.rsv, BST_CHECKED);
-		g_ui.merge = MakeControl(WC_BUTTONW, L"Merge identical rows", WS_TABSTOP | BS_AUTOCHECKBOX, kIdMerge);
-		Button_SetCheck(g_ui.merge, BST_CHECKED);
-		g_ui.diffuse = MakeControl(WC_BUTTONW, L"Only sets with a diffuse", WS_TABSTOP | BS_AUTOCHECKBOX, kIdDiffuse);
+		g_ui.npc = MakeControl(WC_BUTTONW, L"NPC", WS_TABSTOP | BS_AUTOCHECKBOX, kIdNpc);
+		g_ui.newRaces = MakeControl(WC_BUTTONW, L"New races", WS_TABSTOP | BS_AUTOCHECKBOX, kIdNewRaces);
 		g_ui.list = MakeControl(WC_LISTVIEWW, L"", WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS, kIdList, WS_EX_CLIENTEDGE);
+		g_ui.move = MakeControl(WC_BUTTONW, L"Move losing conflicts instead of copy", WS_TABSTOP | BS_AUTOCHECKBOX, kIdMove);
+		Button_SetCheck(g_ui.move, IniValue(SettingsPath(), "move") != "0" ? BST_CHECKED : BST_UNCHECKED);
 		g_ui.generate = MakeControl(WC_BUTTONW, L"Generate", WS_TABSTOP | BS_PUSHBUTTON | WS_DISABLED, kIdGenerate);
 		g_ui.progress = MakeControl(PROGRESS_CLASSW, L"", 0, 0);
 		SendMessageW(g_ui.progress, PBM_SETRANGE32, 0, 1000);
@@ -2703,7 +3980,7 @@ namespace
 		SendMessageW(g_ui.tip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
 		SendMessageW(g_ui.tip, TTM_SETMAXTIPWIDTH, 0, Scale(600));
 		SetWindowSubclass(g_ui.list, ListMouse, 0, 0);
-		const std::array<std::pair<const wchar_t*, int>, 11> columns{ { { L"Mod", 300 }, { L"Kind", 140 }, { L"Type", 70 }, { L"", 32 }, { L"Head", 80 }, { L"Body", 80 }, { L"Hands", 80 }, { L"Feet", 80 }, { L"Penis", 80 }, { L"Mouth", 80 }, { L"Tail", 80 } } };
+		const std::array<std::pair<const wchar_t*, int>, 10> columns{ { { L"Mod", 300 }, { L"Kind", 140 }, { L"", 32 }, { L"Head", 80 }, { L"Body", 80 }, { L"Hands", 80 }, { L"Feet", 80 }, { L"Penis", 80 }, { L"Mouth", 80 }, { L"Tail", 80 } } };
 		for (int i = 0; i < static_cast<int>(columns.size()); ++i) {
 			LVCOLUMNW column{};
 			column.mask = LVCF_TEXT | LVCF_WIDTH;
@@ -2731,6 +4008,8 @@ namespace
 			return 0;
 		case WM_SIZE:
 			Layout();
+			// The checkboxes draw no background of their own: what they left behind is painted over
+			RedrawWindow(a_hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
 			return 0;
 		case WM_GETMINMAXINFO:
 			if (g_ui.window) {
@@ -2793,7 +4072,7 @@ namespace
 				}
 				if (notify->hwndFrom == g_ui.list && notify->code == LVN_ITEMCHANGED && (reinterpret_cast<NMLISTVIEW*>(a_lParam)->uChanged & LVIF_STATE)) {
 					SyncHeaderCheck();
-					if (const auto* changed = reinterpret_cast<NMLISTVIEW*>(a_lParam); changed->iItem >= 0 && (changed->uNewState & LVIS_SELECTED) && !(changed->uOldState & LVIS_SELECTED)) {
+					if (const auto* changed = reinterpret_cast<NMLISTVIEW*>(a_lParam); changed->iItem >= 0 && (changed->uNewState & LVIS_SELECTED) && !(changed->uOldState & LVIS_SELECTED) && ListView_GetSelectedCount(g_ui.list) == 1) {
 						ShowPreview(g_ui.shown[static_cast<std::size_t>(changed->iItem)]);
 					}
 				}
@@ -2818,9 +4097,8 @@ namespace
 			case kIdGenerate:
 				OnGenerate();
 				return 0;
-			case kIdDiffuse:
-				KeepChecks();
-				FillList();
+			case kIdMove:
+				SaveSettings();
 				return 0;
 			}
 			break;
@@ -2834,6 +4112,9 @@ namespace
 		case WM_DESTROY:
 			if (g_ui.font) {
 				DeleteObject(g_ui.font);
+			}
+			if (g_ui.bold) {
+				DeleteObject(g_ui.bold);
 			}
 			if (g_ui.warning) {
 				DestroyIcon(g_ui.warning);
@@ -2850,12 +4131,11 @@ int WINAPI wWinMain(HINSTANCE a_instance, HINSTANCE, PWSTR a_command, int a_show
 	SelfCheck();
 	// --dump <file>: the scan the window runs with its defaults, every row written out, no window
 	if (const std::wstring_view command(a_command); command.starts_with(L"--dump ")) {
-		auto result = Scan(FromUtf8(GuessModsFolder()), false, false, true, [](float, const char*) {});
-		MergeIdentical(result.rows, Contents(result.rows, [](float, const char*) {}));
+		auto result = Scan(FromUtf8(GuessModsFolder()), true, false, true, [](float, const char*) {});
 		std::ofstream out(fs::path(command.substr(7)));
 		out << "error: " << result.error << "\nrows: " << result.rows.size() << "\n";
 		for (const auto& row : result.rows) {
-			out << "\n" << row.mod << " | " << row.kind << " | " << row.type << (row.bDefault ? " | default" : "") << (row.entry.empty() ? "" : " | entry " + row.entry) << "\n";
+			out << "\n" << row.mod << " | " << row.kind << (row.bDefault ? " | default" : "") << (row.bRace ? " | race" : "") << (row.bNewRace ? " | new race" : "") << "\n";
 			for (std::size_t p = 0; p < kParts.size(); ++p) {
 				for (std::size_t m = 0; m < kMaps.size(); ++m) {
 					if (const auto& file = row.files[p][m]; !file.Empty()) {
@@ -2869,17 +4149,15 @@ int WINAPI wWinMain(HINSTANCE a_instance, HINSTANCE, PWSTR a_command, int a_show
 		}
 		return 0;
 	}
-	// --generate: the scan with its defaults, every row with a diffuse packed, no window
+	// --generate: the scan with its defaults, every row packed, no window
 	if (std::wstring_view(a_command) == L"--generate") {
 		const auto mods = FromUtf8(GuessModsFolder());
-		auto result = Scan(mods, false, false, true, [](float, const char*) {});
-		MergeIdentical(result.rows, Contents(result.rows, [](float, const char*) {}));
-		std::erase_if(result.rows, [](const Replacer& a_row) { return std::ranges::none_of(a_row.files, [](const auto& a_part) { return !a_part[0].Empty(); }); });
+		auto result = Scan(mods, true, false, false, [](float, const char*) {});
 		for (auto& row : result.rows) {
 			row.bChecked = true;
 		}
 		bool bPacked = false;
-		std::ofstream(fs::temp_directory_path() / "SkinPack.generate.txt") << Generate(mods, result.rows, bPacked) << "\n";
+		std::ofstream(fs::temp_directory_path() / "SkinPack.generate.txt") << Generate(mods, result.rows, false, bPacked) << "\n";
 		return bPacked ? 0 : 1;
 	}
 	SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
