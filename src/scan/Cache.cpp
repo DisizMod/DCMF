@@ -186,7 +186,7 @@ namespace Scan::Cache
 		std::vector<std::string> archives;
 		std::error_code error;
 		for (const auto& entry : std::filesystem::directory_iterator("Data", error)) {
-			if (!entry.is_regular_file(error) || Files::Normalize(entry.path().extension().string()) != ".bsa") {
+			if (!entry.is_regular_file(error) || !Files::IsPathValid(entry.path()) || Files::Normalize(entry.path().extension().string()) != ".bsa") {
 				continue;
 			}
 			Stamp stamp;

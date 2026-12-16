@@ -346,6 +346,9 @@ namespace Scan
 
 		[[nodiscard]] std::string ReadText(const std::filesystem::path& a_path);
 
+		// False, with a warning, for a name this system's code page cannot hold: path.string() would throw on it
+		[[nodiscard]] bool IsPathValid(const std::filesystem::path& a_path);
+
 		// Loose files only: listing the archives is not possible here
 		[[nodiscard]] std::vector<std::filesystem::path> List(std::string_view a_dataRelativeFolder, std::string_view a_extension, bool a_bRecursive);
 

@@ -165,8 +165,18 @@ namespace Apply
 				return nullptr;
 			}
 			// The overlay list in its place when the game keeps one, as SKSE reads it
-			auto& data = player->GetPlayerRuntimeData();
-			auto* list = data.overlayTintMasks ? data.overlayTintMasks : &data.tintMasks;
+			// VR keeps the player's data at its own offsets
+			RE::BSTArray<RE::TintMask*>* list = nullptr;
+			if (REL::Module::IsVR()) {
+				auto* vr = player->GetVRPlayerRuntimeData();
+				if (!vr) {
+					return nullptr;
+				}
+				list = vr->overlayTintMasks ? vr->overlayTintMasks : &vr->tintMasks;
+			} else {
+				auto& data = player->GetPlayerRuntimeData();
+				list = data.overlayTintMasks ? data.overlayTintMasks : &data.tintMasks;
+			}
 			// Marked as the skin tone
 			for (auto* mask : *list) {
 				if (mask && mask->type == RE::TintMask::Type::kSkinTone) {

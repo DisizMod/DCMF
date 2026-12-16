@@ -64,7 +64,10 @@ namespace Camera
 				if (g_bEnteredFree) {
 					a_camera->ToggleFreeCameraMode(false);
 				}
-				if (auto* free = static_cast<RE::FreeCameraState*>(a_camera->GetRuntimeData().cameraStates[RE::CameraStates::kFree].get())) {
+				// VR keeps the camera's states at its own offsets; kFree is the same index on both
+				auto* vr = REL::Module::IsVR() ? a_camera->GetVRRuntimeData() : nullptr;
+				auto* states = vr ? vr->cameraStates : a_camera->GetRuntimeData().cameraStates;
+				if (auto* free = static_cast<RE::FreeCameraState*>(states[RE::CameraStates::kFree].get())) {
 					// Turned to the actor's front, level; x is the pitch, y the yaw
 					free->rotation.x = 0.f;
 					free->rotation.y = a_actor->GetAngleZ() + RE::NI_PI;

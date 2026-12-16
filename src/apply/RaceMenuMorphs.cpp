@@ -92,7 +92,7 @@ namespace Apply::RaceMenuMorphs
 
 		void Clear(RE::TESObjectREFR* a_refr)
 		{
-			if (!Settings::bPatchClearObodyMorphs || !a_refr || a_refr->IsPlayerRef() || !a_refr->As<RE::Actor>()) {
+			if (!Settings::bPatchClearObodyMorphs || !a_refr || !a_refr->As<RE::Actor>()) {
 				return;
 			}
 			auto* bodyMorph = Interface();
@@ -112,6 +112,27 @@ namespace Apply::RaceMenuMorphs
 			bodyMorph->ApplyBodyMorphs(a_refr, true);
 			bodyMorph->UpdateModelWeight(a_refr, false);
 			logger::info("racemenu morphs: {:08X} '{}' had OBody's morphs ({}) cleared", a_refr->GetFormID(), a_refr->GetDisplayFullName(), cleared);
+		}
+
+		// A RaceMenu preset loaded on the player can bring OBody's keys back
+		class RaceMenuSink : public RE::BSTEventSink<RE::MenuOpenCloseEvent>
+		{
+		public:
+			RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* a_event, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override
+			{
+				if (a_event && !a_event->opening && a_event->menuName == RE::RaceSexMenu::MENU_NAME) {
+					SKSE::GetTaskInterface()->AddTask([] { Clear(RE::PlayerCharacter::GetSingleton()); });
+				}
+				return RE::BSEventNotifyControl::kContinue;
+			}
+		};
+	}
+
+	void WatchRaceMenu()
+	{
+		static RaceMenuSink sink;
+		if (auto* ui = RE::UI::GetSingleton()) {
+			ui->AddEventSink<RE::MenuOpenCloseEvent>(&sink);
 		}
 	}
 

@@ -77,7 +77,7 @@ struct Settings
 	static inline float fPatchCbpcBreastOffset = 0.f;  // the same for the breasts' colliders
 	// The CBPC colliders DCMF places, drawn over the scene
 	static inline bool bDrawCBPCColliders = false;
-	// OBody's body morphs left in RaceMenu's store cleared off the NPCs DCMF tracks
+	// OBody's body morphs left in RaceMenu's store cleared off every actor DCMF tracks, the player too
 	static inline bool bPatchClearObodyMorphs = false;
 	static inline bool bPatchClearObodyMorphsChosen = false;  // set by the user; never on by itself
 	static inline bool bSkeeInstalled = false;                // skee64.dll loaded

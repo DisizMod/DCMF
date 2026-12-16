@@ -2,6 +2,7 @@
 
 #include "Actors.h"
 #include "Settings.h"
+#include "Utils.h"
 #include "apply/Bone.h"
 #include "apply/Entries.h"
 
@@ -66,6 +67,7 @@ namespace Pose
 		{
 			RE::TESObjectREFR* ref = nullptr;
 			RE::ActorPtr detector;  // the nearest one detecting it, held past its list
+			RE::TESObjectREFRPtr other;  // the combat or dialogue target, held while read
 			switch (a_sample.target) {
 			case Apply::PoseSample::Target::kCamera:
 				if (auto* camera = RE::Main::WorldRootCamera()) {
@@ -90,6 +92,12 @@ namespace Pose
 					}
 					ref = detector.get();
 				}
+				break;
+			case Apply::PoseSample::Target::kCombatTarget:
+				ref = Utils::GetCombatTarget(a_actor, other) ? other.get() : nullptr;
+				break;
+			case Apply::PoseSample::Target::kDialogueTarget:
+				ref = Utils::GetDialogueTarget(a_actor, other) ? other.get() : nullptr;
 				break;
 			case Apply::PoseSample::Target::kEngine:
 			default:
@@ -283,7 +291,7 @@ namespace Pose
 
 	std::vector<std::string> Targets()
 	{
-		return { "Engine", "Camera", "Player", "Form", "Detected by" };
+		return { "Engine", "Camera", "Player", "Form", "Detected by", "Combat target", "Dialogue target" };
 	}
 
 	std::string_view TargetName(Apply::PoseSample::Target a_target)
@@ -297,6 +305,10 @@ namespace Pose
 			return "Form"sv;
 		case Apply::PoseSample::Target::kDetectedBy:
 			return "Detected by"sv;
+		case Apply::PoseSample::Target::kCombatTarget:
+			return "Combat target"sv;
+		case Apply::PoseSample::Target::kDialogueTarget:
+			return "Dialogue target"sv;
 		case Apply::PoseSample::Target::kEngine:
 		default:
 			return "Engine"sv;
@@ -305,7 +317,7 @@ namespace Pose
 
 	Apply::PoseSample::Target TargetOf(std::string_view a_name)
 	{
-		for (const auto target : { Apply::PoseSample::Target::kEngine, Apply::PoseSample::Target::kCamera, Apply::PoseSample::Target::kPlayer, Apply::PoseSample::Target::kForm, Apply::PoseSample::Target::kDetectedBy }) {
+		for (const auto target : { Apply::PoseSample::Target::kEngine, Apply::PoseSample::Target::kCamera, Apply::PoseSample::Target::kPlayer, Apply::PoseSample::Target::kForm, Apply::PoseSample::Target::kDetectedBy, Apply::PoseSample::Target::kCombatTarget, Apply::PoseSample::Target::kDialogueTarget }) {
 			if (TargetName(target) == a_name) {
 				return target;
 			}

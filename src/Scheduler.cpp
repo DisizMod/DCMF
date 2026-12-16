@@ -155,12 +155,13 @@ namespace Scheduler
 
 
 		constexpr const char* kRaceMenuOpen = "RaceMenu is open";
+		constexpr const char* kTargetDisabled = "target is Disabled";
 
 		// Why a frame did nothing, so the panel can say which it was.
 		[[nodiscard]] const char* CheckGate()
 		{
 			if (static_cast<TargetMode>(Settings::uTargetMode) == TargetMode::kDisabled) {
-				return "target is Disabled";
+				return kTargetDisabled;
 			}
 
 			if (Settings::bPauseInRaceMenu) {
@@ -482,8 +483,8 @@ namespace Scheduler
 		// interesting kind when nothing appears to be running.
 		if (closed) {
 			Reset();
-			// RaceMenu reads the actor as it stands and saves it: everyone let go, the inspected reference too
-			if (closed == kRaceMenuOpen) {
+			// RaceMenu reads the actor as it stands and saves it, and Disabled drives no one: everyone let go, the inspected reference too
+			if (closed == kRaceMenuOpen || closed == kTargetDisabled) {
 				ActorState::Track({});
 				ActorState::Watch({});
 			}

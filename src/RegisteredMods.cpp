@@ -1619,7 +1619,7 @@ void RegisteredMod::LoadAll()
 	// Every mod's overlay slots first, so a row naming a slot of a mod read later still finds it
 	std::error_code slotsEc;
 	for (std::filesystem::directory_iterator it(std::filesystem::path(kModsFolder), slotsEc), end; !slotsEc && it != end; it.increment(slotsEc)) {
-		if (!it->is_directory(slotsEc)) {
+		if (!it->is_directory(slotsEc) || !Scan::Files::IsPathValid(it->path())) {
 			continue;
 		}
 		const auto folder = it->path().filename().string();
@@ -1640,7 +1640,7 @@ void RegisteredMod::LoadAll()
 
 	std::size_t loaded = 0;
 	for (std::filesystem::directory_iterator it(std::filesystem::path(kModsFolder), ec), end; !ec && it != end; it.increment(ec)) {
-		if (!it->is_directory(ec)) {
+		if (!it->is_directory(ec) || !Scan::Files::IsPathValid(it->path())) {
 			continue;
 		}
 		const auto folder = it->path().filename().string();

@@ -103,6 +103,18 @@ namespace Scan
 			return text;
 		}
 
+		bool IsPathValid(const std::filesystem::path& a_path)
+		{
+			try {
+				(void)a_path.string();
+			} catch (const std::system_error&) {
+				const auto text = a_path.u8string();
+				logger::warn("files: '{}' has a name this system's code page cannot hold; skipped", std::string_view(reinterpret_cast<const char*>(text.data()), text.size()));
+				return false;
+			}
+			return true;
+		}
+
 		std::vector<std::filesystem::path> List(std::string_view a_dataRelativeFolder, std::string_view a_extension, bool a_bRecursive)
 		{
 			std::vector<std::filesystem::path> out;
@@ -114,7 +126,7 @@ namespace Scan
 			}
 
 			const auto matches = [&](const std::filesystem::directory_entry& a_entry) {
-				if (!a_entry.is_regular_file(ec)) {
+				if (!a_entry.is_regular_file(ec) || !IsPathValid(a_entry.path())) {
 					return false;
 				}
 				const auto extension = a_entry.path().extension().string();

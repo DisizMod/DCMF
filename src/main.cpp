@@ -7,6 +7,7 @@
 #include "apply/Cbpc.h"
 #include "apply/DynamicData.h"
 #include "apply/Originals.h"
+#include "apply/RaceMenuMorphs.h"
 #include "mfgfix/MfgFix.h"
 #include "ClipPlayer.h"
 #include "DialoguePlay.h"
@@ -35,6 +36,7 @@ void MessageHandler(SKSE::MessagingInterface::Message* a_msg)
 		UI::UIManager::GetSingleton().DisplayWelcomeBanner();
 		BuiltinResources::Register();
 		DialoguePlay::WatchDialogueClicks();
+		Apply::RaceMenuMorphs::WatchRaceMenu();
 		Settings::ApplyLoadOrderDefaults();
 		Conditions::RegisterConditions();
 		Functions::RegisterFunctions();

@@ -6313,7 +6313,7 @@ namespace UI
 
 		const bool bObodyWasOn = Settings::bPatchClearObodyMorphs;
 		drawPatch("obodyMorphs", "RaceMenu: OBody's leftover morphs cleared", Settings::bPatchClearObodyMorphs, Settings::bPatchClearObodyMorphsChosen, Settings::bSkeeInstalled, "skee64.dll found", "skee64.dll not found",
-			"OBody keeps the body it gave each NPC as RaceMenu body morphs, in the save, under its own keys; they stay after OBody is removed and bend every preset DCMF puts on. With this on, DCMF clears OBody's two keys, its body preset and its clothing refit, off every NPC it tracks, and the body updates; other mods' morphs, XPMSE's among them, and the player's are left alone. Once saved, they are gone for good. Off until you turn it on.",
+			"OBody keeps the body it gave each NPC as RaceMenu body morphs, in the save, under its own keys, and some RaceMenu presets carry them too; they stay after OBody is removed and bend every preset DCMF puts on. With this on, DCMF clears OBody's two keys, its body preset and its clothing refit, off every actor it tracks, the player included and again each time RaceMenu closes, and the body updates; other mods' morphs, XPMSE's among them, are left alone. Once saved, they are gone for good. Off until you turn it on.",
 			nullptr, nullptr);
 		if (Settings::bPatchClearObodyMorphs && !bObodyWasOn) {
 			SKSE::GetTaskInterface()->AddTask([] { Apply::RaceMenuMorphs::ClearTracked(); });

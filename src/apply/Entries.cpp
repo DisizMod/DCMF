@@ -245,7 +245,7 @@ namespace Apply
 			const std::string part = segment == "gaze"sv ? "eyes" : std::string(segment);
 			add("mode", "Mode", segment == "gaze"sv ? "Engine leaves the eyes to the game, Fixed holds the angles, Track looks at the target, Offset adds the angles to where the game looks." : "Offset adds the angles to the animation, Fixed holds them, Track turns toward the target, Released leaves the bones to the animation and other mods.",
 				ValueType::kMode, 0.f, 1.f, 0.f, std::move(modes));
-			add("target", "Target", "What Track looks at: the engine's own target, the camera, the player, a chosen reference or the nearest actor that detects this one.", ValueType::kMode, 0.f, 1.f, 0.f, { "Engine", "Camera", "Player", "Form", "Detected by" });
+			add("target", "Target", "What Track looks at: the engine's own target, the camera, the player, a chosen reference, the nearest actor that detects this one, the one it fights or the one it talks with.", ValueType::kMode, 0.f, 1.f, 0.f, { "Engine", "Camera", "Player", "Form", "Detected by", "Combat target", "Dialogue target" });
 			add("form", "Form", "The reference Track looks at when the target is Form.", ValueType::kForm);
 			add("targetBone", "Target bone", "The bone on the target to look at; its eyes when empty.", ValueType::kText);
 			add("headTail", "Head/tail value", "Where on the target bone to look, from its head (0) to its tail (1).", ValueType::kNumber, 0.f, 1.f, 0.f);

@@ -87,7 +87,9 @@ namespace Apply
 			kCamera,
 			kPlayer,
 			kForm,
-			kDetectedBy  // the nearest actor detecting it
+			kDetectedBy,      // the nearest actor detecting it
+			kCombatTarget,    // the one it fights
+			kDialogueTarget   // the one it talks with
 		};
 
 		std::uint32_t index = 0;

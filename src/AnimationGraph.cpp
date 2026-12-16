@@ -11,6 +11,7 @@
 #include "UI/UICommon.h"
 #include "UI/UIManager.h"
 #include "Utils.h"
+#include "scan/Scan.h"
 
 #include <rapidjson/document.h>
 
@@ -400,12 +401,12 @@ namespace AnimationGraph
 			const auto variants = relative.parent_path() / ("_variants_" + relative.stem().string());
 			std::error_code error;
 			for (const auto& mod : std::filesystem::directory_iterator(root, error)) {
-				if (!mod.is_directory()) {
+				if (!mod.is_directory() || !Scan::Files::IsPathValid(mod.path())) {
 					continue;
 				}
 				const auto modName = ConfigName(mod.path());
 				for (const auto& subMod : std::filesystem::directory_iterator(mod.path(), error)) {
-					if (!subMod.is_directory()) {
+					if (!subMod.is_directory() || !Scan::Files::IsPathValid(subMod.path())) {
 						continue;
 					}
 					const auto name = std::format("{} / {}", modName, ConfigName(subMod.path()));
@@ -416,7 +417,7 @@ namespace AnimationGraph
 							found = subMod.path() / relative;
 						} else {
 							for (const auto& variant : std::filesystem::directory_iterator(subMod.path() / variants, error)) {
-								if (variant.is_regular_file() && Utils::CompareStringsIgnoreCase(variant.path().extension().string(), ".hkx"sv)) {
+								if (variant.is_regular_file() && Scan::Files::IsPathValid(variant.path()) && Utils::CompareStringsIgnoreCase(variant.path().extension().string(), ".hkx"sv)) {
 									found = variant.path();
 									break;
 								}
@@ -450,12 +451,12 @@ namespace AnimationGraph
 			const auto variants = relative.parent_path() / ("_variants_" + relative.stem().string());
 			std::error_code error;
 			for (const auto& mod : std::filesystem::directory_iterator(root, error)) {
-				if (!mod.is_directory()) {
+				if (!mod.is_directory() || !Scan::Files::IsPathValid(mod.path())) {
 					continue;
 				}
 				const auto modName = ConfigName(mod.path());
 				for (const auto& subMod : std::filesystem::directory_iterator(mod.path(), error)) {
-					if (!subMod.is_directory()) {
+					if (!subMod.is_directory() || !Scan::Files::IsPathValid(subMod.path())) {
 						continue;
 					}
 					const auto name = std::format("{} / {}", modName, ConfigName(subMod.path()));
@@ -465,7 +466,7 @@ namespace AnimationGraph
 						// A variants folder: the submod whichever plays, then each of its files, under a group of their own
 						out.push_back({ name, name });
 						for (const auto& variant : std::filesystem::directory_iterator(subMod.path() / variants, error)) {
-							if (variant.is_regular_file() && Utils::CompareStringsIgnoreCase(variant.path().extension().string(), ".hkx"sv)) {
+							if (variant.is_regular_file() && Scan::Files::IsPathValid(variant.path()) && Utils::CompareStringsIgnoreCase(variant.path().extension().string(), ".hkx"sv)) {
 								out.push_back({ std::format("{} / {}", name, variant.path().filename().string()), name });
 							}
 						}
