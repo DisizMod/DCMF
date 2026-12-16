@@ -1,6 +1,8 @@
 #include "Migrations.h"
 
+#include "SkinSets.h"
 #include "Utils.h"
+#include "scan/Scan.h"
 
 #include <array>
 #include <functional>
@@ -204,6 +206,40 @@ namespace Migrations
 			return changed;
 		}
 
+		// 1.7.0: a Skin row picks its parts and maps, and since 1.5.0 has a layer; a row from before takes every part and map and
+		// overwrites, as it did, written out so the row reads as the author's
+		std::size_t SkinRowPicks(rapidjson::Document& a_doc, std::string_view a_mod)
+		{
+			auto& allocator = a_doc.GetAllocator();
+			std::size_t changed = 0;
+			ForEachObject(a_doc, a_mod, [&](rapidjson::Value& a_object, const Where&) {
+				if (StringOf(a_object, "channel") != "skin:set" || (a_object.HasMember("Layer") && a_object.HasMember("Parts") && a_object.HasMember("Maps"))) {
+					return;
+				}
+				if (!a_object.HasMember("Layer")) {
+					a_object.AddMember("Layer", "overwrite", allocator);
+				}
+				if (!a_object.HasMember("Parts")) {
+					rapidjson::Value parts(rapidjson::kArrayType);
+					for (std::uint8_t p = 0; p < static_cast<std::uint8_t>(Scan::SkinPart::kTotal); ++p) {
+						const auto name = Scan::SkinPartName(static_cast<Scan::SkinPart>(p));
+						parts.PushBack(rapidjson::Value(name.data(), static_cast<rapidjson::SizeType>(name.size()), allocator), allocator);
+					}
+					a_object.AddMember("Parts", parts, allocator);
+				}
+				if (!a_object.HasMember("Maps")) {
+					rapidjson::Value maps(rapidjson::kArrayType);
+					for (std::uint8_t m = 0; m < static_cast<std::uint8_t>(Skins::Map::kTotal); ++m) {
+						const auto name = Skins::MapName(static_cast<Skins::Map>(m));
+						maps.PushBack(rapidjson::Value(name.data(), static_cast<rapidjson::SizeType>(name.size()), allocator), allocator);
+					}
+					a_object.AddMember("Maps", maps, allocator);
+				}
+				++changed;
+			});
+			return changed;
+		}
+
 		struct Step
 		{
 			REL::Version to;
@@ -216,6 +252,7 @@ namespace Migrations
 			Step{ { 1, 1, 0 }, "random scopes to seeds"sv, &RandomScopeToSeed },
 			Step{ { 1, 2, 0 }, "the slot conditions to IsWornNamed, IsWorn and IsWornFromPlugin"sv, &SlotlessWorn },
 			Step{ { 1, 5, 0 }, "clips with no triggers to an OnConditionsTrue trigger"sv, &TriggerlessToConditionsTrue },
+			Step{ { 1, 7, 0 }, "Skin rows to their layer, every part and every map, written out"sv, &SkinRowPicks },
 		};
 	}
 

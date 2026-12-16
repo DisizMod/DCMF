@@ -494,6 +494,10 @@ namespace Apply
 				a_data.boundGeneration = parts->generation;
 				a_data.applied.clear();
 				for (auto& target : a_data.targets) {
+					// A part that wore a tint map takes the face's material first, which has the slot
+					if (!target.bFace && worn[static_cast<std::size_t>(target.part)][static_cast<std::size_t>(Skins::Map::kTint)]) {
+						MapTint(target.geometry.get());
+					}
 					auto* material = MaterialOf(target.geometry.get());
 					for (std::size_t m = 0; material && m < kMaps; ++m) {
 						auto* slot = SlotOf(material, static_cast<Skins::Map>(m));
