@@ -153,9 +153,7 @@ namespace Apply::OverlayTransform
 		bool bDecal = false;  // the mapping draws from the decal, not the overlay's own textures
 		RE::NiPoint3 home;  // the plane at its centre
 		Hit pivot;  // its centre on its own skin, or the texture's centre's when that is off it
-		float reach = 0.f;  // TODO: drop once the transform works in game: the debug shape, in the skin's bind pose
-		RE::NiPoint3 debugFrom, debugHit, debugRight, debugUp;
-		bool bDebugHit = false;
+		float reach = 0.f;  // out from the centre to the farthest opaque pixel
 		std::string error;  // said once; nothing more is tried until the layer or its target changes
 
 		~State();
@@ -1435,30 +1433,6 @@ float4 PS(VSOut i) : SV_Target
 			} else {
 				projector.start = (projector.length * 0.5f);
 			}
-			// TODO: drop once the transform works in game
-			logger::info("overlay transform: home on {}: extent {:.1f}, patch {} triangles, start {:.1f}, angle {:.0f}", target.name, extent, patch.size(), projector.start, projector.angle * 180.f / std::numbers::pi_v<float>);
-			// TODO: drop once the transform works in game: what the opaque part is made of, by how opaque and by UV island, on the plane from the pivot
-			for (const float level : { kOpaque, 0.1f, 0.5f }) {
-				const auto pixels = std::ranges::count_if(alpha, [&](float a_a) { return a_a > level; });
-				std::map<std::uint32_t, std::pair<std::size_t, std::array<float, 4>>> islands;  // triangles, and low u, low v, high u, high v
-				for (const auto t : opaque) {
-					const auto& uv = mesh.uvs[t];
-					if ((std::max)({ AlphaAt(alpha, uv[0]), AlphaAt(alpha, uv[1]), AlphaAt(alpha, uv[2]), AlphaAt(alpha, Mix(uv, { 1.f / 3.f, 1.f / 3.f, 1.f / 3.f })) }) <= level) {
-						continue;
-					}
-					auto& [count, box] = islands.try_emplace(mesh.islands[t], 0, std::array{ std::numeric_limits<float>::max(), std::numeric_limits<float>::max(), std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest() }).first->second;
-					++count;
-					for (const auto& place : PlacesOf(mesh, flat, t)) {
-						box = { (std::min)(box[0], place.u), (std::min)(box[1], place.v), (std::max)(box[2], place.u), (std::max)(box[3], place.v) };
-					}
-				}
-				logger::info("overlay transform:   alpha > {:.2f}: {} of {} pixels, {} island(s)", level, pixels, alpha.size(), islands.size());
-				for (const auto& [island, entry] : islands) {
-					const auto& [count, box] = entry;
-					logger::info("overlay transform:     island {}: {} triangles, u {:.1f} to {:.1f}, v {:.1f} to {:.1f}", island, count, box[0], box[2], box[1], box[3]);
-				}
-			}
-			logger::info("overlay transform:   extent {:.1f}", extent);
 			a_state.bHome = true;
 			return true;
 		}
@@ -1506,8 +1480,6 @@ float4 PS(VSOut i) : SV_Target
 				const auto ray = projector.front * std::cos(angle) + projector.side * std::sin(angle);
 				const auto from = projector.origin + projector.along * (projector.start + a_y / kCmPerUnit);
 				const auto met = Cast(mesh, from, ray);
-				a_state.debugFrom = from;  // TODO: drop once the transform works in game
-				a_state.bDebugHit = met.has_value();
 				if (!met) {
 					return;  // the ray leaves the skin
 				}
@@ -1518,9 +1490,6 @@ float4 PS(VSOut i) : SV_Target
 				const float roll = projector.roll + a_rotation * std::numbers::pi_v<float> / 180.f;
 				cos = std::cos(roll);
 				sin = std::sin(roll);
-				a_state.debugHit = centre;  // TODO: drop once the transform works in game
-				a_state.debugRight = (right * cos + up * sin) * a_state.reach;
-				a_state.debugUp = (up * cos - right * sin) * a_state.reach;
 			}
 			// The turn and the growth undone
 			for (auto& place : places) {
@@ -1569,41 +1538,6 @@ float4 PS(VSOut i) : SV_Target
 				g_retired.emplace_back(now, std::move(*target));
 			}
 		}
-	}
-
-	std::optional<DebugShape> DebugOf(const OverlayLayer& a_layer)
-	{
-		const auto* state = a_layer.transform.get();
-		auto* skin = a_layer.skin.get();
-		auto* instance = skin ? skin->GetGeometryRuntimeData().skinInstance.get() : nullptr;
-		if (!state || !state->bHome || !instance || !instance->skinData || !instance->bones) {
-			return std::nullopt;
-		}
-		// The bind pose into the world by the bone the target starts at, or the nearest weighted one above it; Root by the pelvis
-		auto* data = instance->skinData.get();
-		if (state->target == 0) {
-			return std::nullopt;
-		}
-		const char* bone = state->target == kRoot ? "NPC Pelvis [Pelv]" : kTargets[state->target].from;
-		const RE::NiAVObject* node = instance->rootParent ? instance->rootParent->GetObjectByName(bone) : nullptr;
-		for (; node; node = node->parent) {
-			for (std::uint32_t i = 0; i < data->GetBoneCount(); ++i) {
-				if (instance->bones[i] == node) {
-					const auto toWorld = node->world * data->GetBoneDataSkinToBone(i);
-					const auto turn = [&](const RE::NiPoint3& a_v) { return toWorld.rotate * a_v * toWorld.scale; };
-					const auto& projector = state->projector;
-					const float length = state->target == kRoot ? 20.f : projector.length;
-					return DebugShape{ toWorld * projector.origin, toWorld * (projector.origin + projector.along * length), toWorld * state->debugFrom, toWorld * state->debugHit,
-						turn(state->debugRight), turn(state->debugUp), state->bDebugHit };
-				}
-			}
-		}
-		return std::nullopt;
-	}
-
-	void* SurfaceOf(const OverlayLayer& a_layer)
-	{
-		return a_layer.transform && a_layer.transform->bHome ? a_layer.transform->decalDiffuse.view.Get() : nullptr;
 	}
 
 	const std::vector<std::string>& RevealNames()
@@ -1714,11 +1648,8 @@ float4 PS(VSOut i) : SV_Target
 		state->bModelSpace = shader->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kModelSpaceNormals);
 		if (const std::array values{ a_rotation, a_x, a_y, a_scale, bMoved ? 1.f : 0.f }; values != state->values) {
 			state->values = values;
-			const auto started = std::chrono::steady_clock::now();
 			Remap(*state, bMoved, a_rotation, a_x, a_y, a_scale);
 			state->vertices = MakeVertices(device, state->corners);
-			// TODO: drop once the transform works in game
-			logger::info("overlay transform: {} {} {}, scale {:.2f}: {} triangles in {:.1f} ms", a_rotation, a_x, a_y, a_scale, state->corners.size() / 3, std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - started).count());
 			state->bDirty = true;
 		}
 		if (const std::array reveal{ bReveal ? static_cast<float>(a_reveal) : 0.f, a_progress }; reveal != state->drawnReveal) {

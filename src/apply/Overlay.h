@@ -28,16 +28,6 @@ namespace Apply
 			std::string uv;
 		};
 		[[nodiscard]] static std::vector<Provided> ProvidedTextures(ActorState::State& a_state);
-		// TODO: drop once the transform works in game
-		// For the panel: each moved layer's own surface as flattened, with the layer's overlay and the skin shape it covers
-		struct Moved
-		{
-			std::string label;
-			void* view = nullptr;
-			std::optional<OverlayTransform::DebugShape> shape;
-		};
-		[[nodiscard]] static std::vector<Moved> MovedSurfaces(ActorState::State& a_state);
-
 		// What "RaceMenu" stands for in the draw order: every RaceMenu overlay, in RaceMenu's own order
 		static constexpr auto kRaceMenu = "RaceMenu"sv;
 		// The overlay slots, first drawn first: the saved order's live names, then slots it does not name yet; RaceMenu's first by default

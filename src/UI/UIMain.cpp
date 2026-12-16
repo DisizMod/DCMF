@@ -133,47 +133,6 @@ namespace UI
 
 		SetWindowDimensions(0.f, 0.f, 850.f, ImGui::GetIO().DisplaySize.y * 0.85f, WindowAlignment::kCenterLeft);
 
-		// TODO: drop once the transform works in game
-		// Over the game, each moved overlay of the reference: its target's line yellow, the ray cyan, the decal's plane green with its up brighter
-		if (auto* camera = RE::Main::WorldRootCamera(); camera && UIManager::GetSingleton().GetRefrToEvaluate()) {
-			const auto state = ActorState::Get(UIManager::GetSingleton().GetRefrToEvaluate()->GetHandle());
-			const auto toScreen = [&](const RE::NiPoint3& a_point) -> std::optional<ImVec2> {
-				float x = 0.f, y = 0.f, z = 0.f;
-				if (!camera->WorldPtToScreenPt3(a_point, x, y, z, 1e-5f) || z < 0.f) {
-					return std::nullopt;
-				}
-				const auto& size = ImGui::GetIO().DisplaySize;
-				return ImVec2(x * size.x, (1.f - y) * size.y);
-			};
-			auto* draw = ImGui::GetForegroundDrawList();
-			const auto line = [&](const RE::NiPoint3& a_from, const RE::NiPoint3& a_to, ImU32 a_colour) {
-				if (const auto from = toScreen(a_from), to = toScreen(a_to); from && to) {
-					draw->AddLine(*from, *to, a_colour, 2.f);
-				}
-			};
-			for (const auto& moved : state ? Apply::Overlay::MovedSurfaces(*state) : std::vector<Apply::Overlay::Moved>{}) {
-				if (!moved.shape) {
-					continue;
-				}
-				const auto& shape = *moved.shape;
-				line(shape.axisFrom, shape.axisTo, IM_COL32(255, 220, 60, 255));
-				if (!shape.bHit) {
-					line(shape.rayFrom, shape.rayFrom + (shape.axisTo - shape.axisFrom), IM_COL32(255, 60, 60, 255));
-					continue;
-				}
-				line(shape.rayFrom, shape.hit, IM_COL32(60, 220, 255, 255));
-				const std::array corners{ shape.hit - shape.right - shape.up, shape.hit + shape.right - shape.up, shape.hit + shape.right + shape.up, shape.hit - shape.right + shape.up };
-				for (std::size_t i = 0; i < corners.size(); ++i) {
-					line(corners[i], corners[(i + 1) % corners.size()], IM_COL32(60, 220, 90, 255));
-				}
-				line(shape.hit, shape.hit + shape.up, IM_COL32(160, 255, 160, 255));
-				if (const auto at = toScreen(shape.hit)) {
-					draw->AddCircleFilled(*at, 4.f, IM_COL32(255, 60, 60, 255));
-					draw->AddText(ImVec2(at->x + 6.f, at->y - 6.f), IM_COL32_WHITE, moved.label.c_str());
-				}
-			}
-		}
-
 		const auto title = std::format("{} {}", Plugin::NAME, Plugin::VERSION_STRING);
 		if (ImGui::Begin(title.data(), &UIManager::GetSingleton().bShowMain, ImGuiWindowFlags_NoCollapse)) {
 			// The reference: the console's selection while it has one, else one of the actors DCMF drives, the player first
@@ -3327,34 +3286,6 @@ namespace UI
 		}
 		for (const auto& [name, plugin] : providers) {
 			add(plugin);
-		}
-		// TODO: drop once the transform works in game
-		// The reference actor's moved overlays, each its own surface as flattened; the red cross is where it turns round
-		if (auto* refr = UIManager::GetSingleton().GetRefrToEvaluate()) {
-			const auto state = ActorState::Get(refr->GetHandle());
-			const auto moved = state ? Apply::Overlay::MovedSurfaces(*state) : std::vector<Apply::Overlay::Moved>{};
-			if (!moved.empty()) {
-				ImGui::TextUnformatted("Moved overlays");
-				bool bFirst = true;
-				for (const auto& [label, view, shape] : moved) {
-					if (!bFirst) {
-						ImGui::SameLine();
-					}
-					bFirst = false;
-					constexpr float kSide = 256.f;
-					ImGui::BeginGroup();
-					ImGui::TextUnformatted(label.c_str());
-					const auto origin = ImGui::GetCursorScreenPos();
-					auto* draw = ImGui::GetWindowDrawList();
-					draw->AddRectFilled(origin, ImVec2{ origin.x + kSide, origin.y + kSide }, IM_COL32(96, 96, 96, 255));
-					ImGui::Image(reinterpret_cast<ImTextureID>(view), ImVec2{ kSide, kSide });
-					const ImVec2 centre{ origin.x + kSide * 0.5f, origin.y + kSide * 0.5f };
-					draw->AddLine(ImVec2{ centre.x - 8.f, centre.y }, ImVec2{ centre.x + 8.f, centre.y }, IM_COL32(255, 0, 0, 255), 2.f);
-					draw->AddLine(ImVec2{ centre.x, centre.y - 8.f }, ImVec2{ centre.x, centre.y + 8.f }, IM_COL32(255, 0, 0, 255), 2.f);
-					ImGui::EndGroup();
-				}
-				ImGui::Spacing();
-			}
 		}
 		if (plugins.empty()) {
 			UICommon::TextUnformattedDisabled("No plugin works with DCMF.");

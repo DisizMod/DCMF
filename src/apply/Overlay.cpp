@@ -341,8 +341,6 @@ namespace Apply
 			to.lock.Unlock();
 			from.lock.Unlock();
 			DynamicData::Release(own);
-			// TODO: temporary, for the face that gets stuck
-			logger::info("overlay: '{}' shares the face '{}''s vertex block {:X} ({} bytes), its own {:X} let go", a_layer.item, NameOf(skin), reinterpret_cast<std::uintptr_t>(from.dynamicData), from.dataSize, reinterpret_cast<std::uintptr_t>(own));
 			return true;
 		}
 
@@ -529,12 +527,6 @@ namespace Apply
 		void TearDown(OverlayLayer& a_layer)
 		{
 			if (a_layer.clone) {
-				// TODO: temporary, for the face that gets stuck
-				if (auto* dynamic = a_layer.clone->AsDynamicTriShape()) {
-					auto* face = a_layer.skin ? a_layer.skin->AsDynamicTriShape() : nullptr;
-					logger::info("overlay: '{}' torn down, its block {:X}, the face's {:X}, clone refs {}", a_layer.item, reinterpret_cast<std::uintptr_t>(dynamic->GetDynamicTrishapeRuntimeData().dynamicData),
-						face ? reinterpret_cast<std::uintptr_t>(face->GetDynamicTrishapeRuntimeData().dynamicData) : 0, a_layer.clone->GetRefCount());
-				}
 				a_layer.clone->GetGeometryRuntimeData().skinInstance = nullptr;
 				if (auto* parent = a_layer.clone->parent) {
 					parent->DetachChild2(a_layer.clone.get());
@@ -566,8 +558,6 @@ namespace Apply
 					logger::info("overlay: {:08X} '{}': {}; built again once it has one", a_actor->GetFormID(), a_layer.item, error);
 					return false;
 				}
-				// TODO: temporary, for the tan that goes missing in game
-				logger::info("overlay: {:08X} '{}': provider '{}' texture {} at generation {}", a_actor->GetFormID(), a_layer.item, a_provider, a_into.get() == texture.get() ? "kept" : "replaced", generation);
 				a_into = texture;
 				return true;
 			};
@@ -676,19 +666,6 @@ namespace Apply
 		return out;
 	}
 
-	std::vector<Overlay::Moved> Overlay::MovedSurfaces(ActorState::State& a_state)
-	{
-		std::vector<Moved> out;
-		a_state.overlay.With([&](OverlayData& a_data) {
-			for (const auto& layer : a_data.layers) {
-				if (auto* view = OverlayTransform::SurfaceOf(layer)) {
-					out.push_back({ std::format("{} on {}", layer.item, NameOf(layer.skin.get())), view, OverlayTransform::DebugOf(layer) });
-				}
-			}
-		});
-		return out;
-	}
-
 	void Overlay::Apply(Pass a_pass, ActorState::State& a_state)
 	{
 		const auto refr = a_state.handle.get();
@@ -702,19 +679,7 @@ namespace Apply
 					if (layer.bShares) {
 						auto* clone = layer.clone ? layer.clone->AsDynamicTriShape() : nullptr;
 						auto* skin = layer.skin ? layer.skin->AsDynamicTriShape() : nullptr;
-						// TODO: temporary, for the face that gets stuck: the face's and the clone's block and frame count, every two seconds
-						static auto lastLog = std::chrono::steady_clock::now();
-						if (actor && actor->IsPlayerRef() && clone && skin && std::chrono::steady_clock::now() - lastLog > std::chrono::seconds(2)) {
-							lastLog = std::chrono::steady_clock::now();
-							const auto& c = clone->GetDynamicTrishapeRuntimeData();
-							const auto& s = skin->GetDynamicTrishapeRuntimeData();
-							logger::info("overlay: player '{}': face block {:X} frame {} unk178 {}, clone block {:X} frame {} unk178 {}, clone hidden {}", layer.item, reinterpret_cast<std::uintptr_t>(s.dynamicData), s.frameCount, s.unk178,
-								reinterpret_cast<std::uintptr_t>(c.dynamicData), c.frameCount, c.unk178, clone->GetFlags().any(RE::NiAVObject::Flag::kHidden));
-						}
 						if (clone && skin && clone->GetDynamicTrishapeRuntimeData().dynamicData != skin->GetDynamicTrishapeRuntimeData().dynamicData) {
-							// TODO: temporary, for the face that gets stuck
-							logger::info("overlay: {:08X} '{}': the face's vertex block moved {:X} -> {:X}; sharing again", actor ? actor->GetFormID() : 0, layer.item,
-								reinterpret_cast<std::uintptr_t>(clone->GetDynamicTrishapeRuntimeData().dynamicData), reinterpret_cast<std::uintptr_t>(skin->GetDynamicTrishapeRuntimeData().dynamicData));
 							std::string error;
 							layer.bShares = Share(layer, error);
 							if (!layer.bShares) {
@@ -741,10 +706,6 @@ namespace Apply
 
 			// Everything off: the actor is going, or nothing is picked
 			if (bLetGo) {
-				// TODO: temporary, for the tan that goes missing in game
-				if (!a_data.layers.empty()) {
-					logger::info("overlay: {:08X} all {} layer(s) off: retired {}, root {}, parts {}, loaded {}, picks {}", actor ? actor->GetFormID() : 0, a_data.layers.size(), bRetired, root != nullptr, parts != nullptr, parts && parts->bLoaded, picks.size());
-				}
 				for (auto& layer : a_data.layers) {
 					if (layer.clone && Under(layer.clone.get(), root)) {
 						TearDown(layer);
@@ -766,7 +727,6 @@ namespace Apply
 				if (pick != picks.end() && pick->value == a_layer.item) {
 					return false;
 				}
-				logger::info("overlay: {:08X} '{}' off: its pick went or changed", actor ? actor->GetFormID() : 0, a_layer.item);  // TODO: temporary
 				TearDown(a_layer);
 				return true;
 			});
