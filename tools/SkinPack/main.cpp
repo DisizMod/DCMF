@@ -735,6 +735,10 @@ namespace
 		std::map<FormKey, Addon> addons;
 		std::map<FormKey, Race> races;
 		std::map<FormKey, HeadPart> headParts;
+		std::map<FormKey, std::vector<FormKey>> armorKeywords;
+		std::map<FormKey, std::string> names;     // an armor's FULL else editor ID, an addon's editor ID
+		std::map<FormKey, std::string> keywords;  // their editor IDs
+		std::vector<FormKey> schlongs;            // the armors SOS's addon quests register
 
 		std::uint64_t PluginIndex(const std::string& a_name)
 		{
@@ -781,7 +785,7 @@ namespace
 	// One plugin's records of the types a race's skin uses; false when it cannot be read
 	bool ReadPlugin(const std::vector<char>& a_file, const std::string& a_name, Records& a_out)
 	{
-		static const std::set<std::string_view> kTypes{ "TXST", "ARMO", "ARMA", "RACE", "HDPT" };
+		static const std::set<std::string_view> kTypes{ "TXST", "ARMO", "ARMA", "RACE", "HDPT", "KYWD", "QUST" };
 		if (a_file.size() < 24 || std::memcmp(a_file.data(), "TES4", 4) != 0) {
 			return false;
 		}
@@ -824,12 +828,93 @@ namespace
 				ForFields(a_data, [&](std::string_view a_field, std::string_view a_value) {
 					if (a_field == "MODL") {
 						addons.push_back(key(a_value));
+					} else if (a_field == "KWDA") {
+						for (std::size_t at = 0; at + 4 <= a_value.size(); at += 4) {
+							a_out.armorKeywords[form].push_back(key(a_value.substr(at, 4)));
+						}
+					} else if (a_field == "EDID" || (a_field == "FULL" && !bLocalized)) {
+						a_out.names[form] = ZString(a_value);
+					}
+				});
+			} else if (a_type == "KYWD") {
+				ForFields(a_data, [&](std::string_view a_field, std::string_view a_value) {
+					if (a_field == "EDID") {
+						a_out.keywords[form] = ZString(a_value);
+					}
+				});
+			} else if (a_type == "QUST") {
+				ForFields(a_data, [&](std::string_view a_field, std::string_view a_value) {
+					if (a_field != "VMAD" || a_value.size() < 6) {
+						return;
+					}
+					// Its scripts and their properties: SOS's addon quest names its schlong armor in SOS_Addon_Genitals
+					const bool bStatus = static_cast<std::int16_t>(U16(a_value.data())) >= 4;
+					const auto objectFormat = U16(a_value.data() + 2);
+					std::size_t at = 6;
+					const auto fits = [&](std::size_t a_size) { return at + a_size <= a_value.size(); };
+					const auto text = [&]() -> std::optional<std::string_view> {
+						if (!fits(2)) {
+							return std::nullopt;
+						}
+						const std::size_t size = U16(a_value.data() + at);
+						at += 2;
+						if (!fits(size)) {
+							return std::nullopt;
+						}
+						at += size;
+						return a_value.substr(at - size, size);
+					};
+					for (auto scripts = U16(a_value.data() + 4); scripts > 0; --scripts) {
+						const auto script = text();
+						if (!script || !fits(bStatus + 2u)) {
+							return;
+						}
+						at += bStatus;
+						const bool bSos = Lower(std::string(*script)) == "sos_addonquest_script";
+						auto properties = U16(a_value.data() + at);
+						at += 2;
+						for (; properties > 0; --properties) {
+							const auto name = text();
+							if (!name || !fits(1u + bStatus)) {
+								return;
+							}
+							const auto type = static_cast<std::uint8_t>(a_value[at]);
+							at += 1u + bStatus;
+							// 1 object, 2 string, 3 int, 4 float, 5 bool; 11 to 15 arrays of them behind a count
+							std::size_t count = 1;
+							if (type >= 11 && type <= 15) {
+								if (!fits(4)) {
+									return;
+								}
+								count = U32(a_value.data() + at);
+								at += 4;
+							}
+							const auto element = type >= 11 ? type - 10 : type;
+							if (element == 1 && type == 1 && bSos && *name == "SOS_Addon_Genitals" && fits(8)) {
+								a_out.schlongs.push_back(key(a_value.substr(at + (objectFormat == 1 ? 0 : 4), 4)));
+							}
+							for (std::size_t i = 0; i < count; ++i) {
+								if (element == 2) {
+									if (!text()) {
+										return;
+									}
+									continue;
+								}
+								const std::size_t size = element == 1 ? 8 : element == 3 || element == 4 ? 4 : element == 5 ? 1 : 0;
+								if (size == 0 || !fits(size)) {
+									return;
+								}
+								at += size;
+							}
+						}
 					}
 				});
 			} else if (a_type == "ARMA") {
 				auto& addon = a_out.addons[form] = {};
 				ForFields(a_data, [&](std::string_view a_field, std::string_view a_value) {
-					if ((a_field == "BOD2" || a_field == "BODT") && a_value.size() >= 4) {
+					if (a_field == "EDID") {
+						a_out.names[form] = ZString(a_value);
+					} else if ((a_field == "BOD2" || a_field == "BODT") && a_value.size() >= 4) {
 						addon.slots = U32(a_value.data());
 					} else if (a_field == "MOD2" || a_field == "MOD3") {
 						addon.models[a_field == "MOD3"] = ZString(a_value);
@@ -2758,7 +2843,9 @@ namespace
 
 	// Each race defined outside the base game, playable or on the playable body mesh: its skin's addons by slot (32 body, 33 hands, 37 feet, 40 tail) and its face head part, a sex at a
 	// time, each texture set's TX00 diffuse, TX01 normal, TX03 subsurface and TX07 specular, else its mesh's; paths the table has already are not its own
-	NewRaces ReadNewRaces(const std::vector<std::string>& a_plugins, Vfs& a_vfs)
+	// With a_bPenis, also SOS's schlongs as its addon quests register them and every armor with TNG's addon keywords: each sex's slot 52 addons,
+	// those with the same files as one kind
+	NewRaces ReadNewRaces(const std::vector<std::string>& a_plugins, Vfs& a_vfs, bool a_bRaces, bool a_bPenis)
 	{
 		Records records;
 		for (const auto& plugin : a_plugins) {
@@ -2776,41 +2863,50 @@ namespace
 		NewRaces out;
 		const auto view = [&](std::string a_text) { return std::string_view(out.strings.emplace_back(std::move(a_text))); };
 		const auto& table = SkinTable();
+		using Found = std::map<std::pair<std::string, int>, std::vector<int>>;  // path and map, its parts
+		const auto texture = [&](Found& a_found, const std::string& a_path, int a_part, int a_map) {
+			if (const auto path = Normalize(a_path, "textures\\"); !path.empty() && !table.contains(path)) {
+				if (auto& parts = a_found[{ path, a_map }]; std::ranges::find(parts, a_part) == parts.end()) {
+					parts.push_back(a_part);
+				}
+			}
+		};
+		const auto textureSet = [&](Found& a_found, FormKey a_set, int a_part) {
+			const auto it = records.textureSets.find(a_set);
+			if (it == records.textureSets.end()) {
+				return false;
+			}
+			for (const auto [slot, map] : { std::pair{ 0, kDiffuse }, std::pair{ 1, kNormal }, std::pair{ 3, kSubsurface }, std::pair{ 7, kSpecular } }) {
+				texture(a_found, it->second[static_cast<std::size_t>(slot)], a_part, map);
+			}
+			return true;
+		};
+		const auto mesh = [&](Found& a_found, const std::string& a_model, int a_part, std::uint32_t a_shader) {
+			const auto bytes = a_vfs.Read("meshes\\" + Normalize(a_model, "meshes\\"));
+			for (const auto& textures : bytes ? NifTextures(*bytes, { a_shader }) : std::vector<std::vector<std::string>>{}) {
+				for (const auto [slot, map] : { std::pair{ 0, kDiffuse }, std::pair{ 1, kNormal }, std::pair{ 2, kSubsurface }, std::pair{ 7, kSpecular } }) {
+					if (static_cast<std::size_t>(slot) < textures.size()) {
+						texture(a_found, textures[static_cast<std::size_t>(slot)], a_part, map);
+					}
+				}
+			}
+		};
+		// A kind's name, its plugin's after it where another kind has it already
+		const auto uniqueName = [&](std::string a_name, const std::string& a_plugin) {
+			if (std::ranges::find(out.kinds, std::string_view(a_name), &SkinKind::kind) != out.kinds.end() || std::ranges::find(SkinKinds(), std::string_view(a_name), &SkinKind::kind) != SkinKinds().end()) {
+				a_name += " (" + a_plugin + ")";
+			}
+			return a_name;
+		};
+
 		for (const auto& [form, race] : records.races) {
 			const auto plugin = records.plugins[form >> 32];
-			if (std::ranges::any_of(kBaseGame, [&](const char* a_base) { return Lower(a_base) == plugin; })) {
+			if (!a_bRaces || std::ranges::any_of(kBaseGame, [&](const char* a_base) { return Lower(a_base) == plugin; })) {
 				continue;
 			}
 			for (std::size_t sex = 0; sex < 2; ++sex) {
-				std::map<std::pair<std::string, int>, std::vector<int>> found;  // path and map, its parts
+				Found found;
 				std::array<std::string, kParts.size()> meshes;
-				const auto texture = [&](const std::string& a_path, int a_part, int a_map) {
-					if (const auto path = Normalize(a_path, "textures\\"); !path.empty() && !table.contains(path)) {
-						if (auto& parts = found[{ path, a_map }]; std::ranges::find(parts, a_part) == parts.end()) {
-							parts.push_back(a_part);
-						}
-					}
-				};
-				const auto textureSet = [&](FormKey a_set, int a_part) {
-					const auto it = records.textureSets.find(a_set);
-					if (it == records.textureSets.end()) {
-						return false;
-					}
-					for (const auto [slot, map] : { std::pair{ 0, kDiffuse }, std::pair{ 1, kNormal }, std::pair{ 3, kSubsurface }, std::pair{ 7, kSpecular } }) {
-						texture(it->second[static_cast<std::size_t>(slot)], a_part, map);
-					}
-					return true;
-				};
-				const auto mesh = [&](const std::string& a_model, int a_part, std::uint32_t a_shader) {
-					const auto bytes = a_vfs.Read("meshes\\" + Normalize(a_model, "meshes\\"));
-					for (const auto& textures : bytes ? NifTextures(*bytes, { a_shader }) : std::vector<std::vector<std::string>>{}) {
-						for (const auto [slot, map] : { std::pair{ 0, kDiffuse }, std::pair{ 1, kNormal }, std::pair{ 2, kSubsurface }, std::pair{ 7, kSpecular } }) {
-							if (static_cast<std::size_t>(slot) < textures.size()) {
-								texture(textures[static_cast<std::size_t>(slot)], a_part, map);
-							}
-						}
-					}
-				};
 
 				if (const auto armor = records.armors.find(race.skin); armor != records.armors.end()) {
 					for (const auto addonKey : armor->second) {
@@ -2826,8 +2922,8 @@ namespace
 							if (!model.empty() && meshes[static_cast<std::size_t>(part)].empty()) {
 								meshes[static_cast<std::size_t>(part)] = Normalize(model, "meshes\\");
 							}
-							if (!textureSet(addon->second.skins[sex], part) && !model.empty()) {
-								mesh(model, part, 5);
+							if (!textureSet(found, addon->second.skins[sex], part) && !model.empty()) {
+								mesh(found, model, part, 5);
 							}
 						}
 					}
@@ -2844,26 +2940,66 @@ namespace
 					if (!part->second.model.empty() && meshes[kHead].empty()) {
 						meshes[kHead] = Normalize(part->second.model, "meshes\\");
 					}
-					if (!textureSet(part->second.textures, kHead) && !part->second.model.empty()) {
-						mesh(part->second.model, kHead, 4);
+					if (!textureSet(found, part->second.textures, kHead) && !part->second.model.empty()) {
+						mesh(found, part->second.model, kHead, 4);
 					}
 				}
 				if (found.empty()) {
 					continue;
 				}
 
-				// Two races may share a name: the second keeps its plugin's
-				auto name = race.name + (sex ? " Female" : " Male");
-				if (std::ranges::find(out.kinds, std::string_view(name), &SkinKind::kind) != out.kinds.end() || std::ranges::find(SkinKinds(), std::string_view(name), &SkinKind::kind) != SkinKinds().end()) {
-					name += " (" + plugin + ")";
-				}
-				SkinKind kind{ .kind = view(name), .bRace = false, .skeleton = view(Normalize(race.skeletons[sex], "meshes\\")), .meshes = {}, .bNewRace = true };
+				SkinKind kind{ .kind = view(uniqueName(race.name + (sex ? " Female" : " Male"), plugin)), .bRace = false, .skeleton = view(Normalize(race.skeletons[sex], "meshes\\")), .meshes = {}, .bNewRace = true };
 				for (std::size_t part = 0; part < kParts.size(); ++part) {
 					kind.meshes[part] = meshes[part].empty() ? std::string_view() : view(meshes[part]);
 				}
 				out.kinds.push_back(kind);
 				for (const auto& [key, parts] : found) {
 					out.paths.push_back(SkinPath{ .path = view(key.first), .kind = kind.kind, .parts = parts, .map = key.second });
+				}
+			}
+		}
+
+		if (!a_bPenis) {
+			return out;
+		}
+		std::set<FormKey> schlongs(records.schlongs.begin(), records.schlongs.end());
+		for (const auto& [form, keywords] : records.armorKeywords) {
+			if (std::ranges::any_of(keywords, [&](FormKey a_keyword) {
+					const auto it = records.keywords.find(a_keyword);
+					return it != records.keywords.end() && (it->second == "TNG_AddonMale" || it->second == "TNG_AddonFemale");
+				})) {
+				schlongs.insert(form);
+			}
+		}
+		for (const auto form : schlongs) {
+			const auto armor = records.armors.find(form);
+			if (armor == records.armors.end()) {
+				continue;
+			}
+			for (std::size_t sex = 0; sex < 2; ++sex) {
+				std::map<Found, std::pair<FormKey, std::string>> groups;  // the files, the first addon with them and its mesh
+				for (const auto addonKey : armor->second) {
+					const auto addon = records.addons.find(addonKey);
+					if (addon == records.addons.end() || !(addon->second.slots & (1u << 22)) || addon->second.models[sex].empty()) {
+						continue;
+					}
+					Found found;
+					if (!textureSet(found, addon->second.skins[sex], kPenis)) {
+						mesh(found, addon->second.models[sex], kPenis, 5);
+					}
+					if (!found.empty()) {
+						groups.try_emplace(std::move(found), addonKey, Normalize(addon->second.models[sex], "meshes\\"));
+					}
+				}
+				for (const auto& [found, first] : groups) {
+					const auto name = records.names[form] + (groups.size() > 1 ? " - " + records.names[first.first] : "") + (sex ? " Female" : " Male");
+					SkinKind kind{ .kind = view(uniqueName(name, records.plugins[form >> 32])), .bRace = false,
+						.skeleton = sex ? "actors\\character\\character assets female\\skeleton_female.nif" : "actors\\character\\character assets\\skeleton.nif", .meshes = {} };
+					kind.meshes[kPenis] = view(first.second);
+					out.kinds.push_back(kind);
+					for (const auto& [key, parts] : found) {
+						out.paths.push_back(SkinPath{ .path = view(key.first), .kind = kind.kind, .parts = parts, .map = key.second });
+					}
 				}
 			}
 		}
@@ -2913,7 +3049,7 @@ namespace
 	}
 
 	// Every mod's files at the table's paths, loose or in its archives, a row per kind; the game folder's own archives when a_bVanilla
-	ScanResult Scan(const fs::path& a_mods, bool a_bDisabled, bool a_bVanilla, bool a_bNewRaces, const Progress& a_progress)
+	ScanResult Scan(const fs::path& a_mods, bool a_bDisabled, bool a_bVanilla, bool a_bNewRaces, bool a_bPenis, const Progress& a_progress)
 	{
 		ScanResult result;
 		auto instance = ReadInstance(a_mods);
@@ -2928,13 +3064,13 @@ namespace
 		auto& vfs = *result.vfs;
 		const auto plugins = LoadOrder(mo2, vfs);
 		vfs.OpenArchives(plugins);
-		if (a_bNewRaces) {
+		if (a_bNewRaces || a_bPenis) {
 			a_progress(0.0f, "Reading plugins");
 		}
 		// With disabled mods, their plugins after the load order and their files after the game's, in a view of the files of their own
 		std::vector<fs::path> disabled;
 		auto racePlugins = plugins;
-		if (a_bNewRaces && a_bDisabled) {
+		if ((a_bNewRaces || a_bPenis) && a_bDisabled) {
 			for (const auto& entry : fs::directory_iterator(a_mods, ec)) {
 				if (!entry.is_directory(ec) || enabled.contains(Utf8(entry.path().filename()))) {
 					continue;
@@ -2954,7 +3090,7 @@ namespace
 			raceVfs = std::make_unique<Vfs>(mo2, disabled);
 			raceVfs->OpenArchives(racePlugins);
 		}
-		const auto races = a_bNewRaces ? ReadNewRaces(racePlugins, raceVfs ? *raceVfs : vfs) : NewRaces{};
+		const auto races = a_bNewRaces || a_bPenis ? ReadNewRaces(racePlugins, raceVfs ? *raceVfs : vfs, a_bNewRaces, a_bPenis) : NewRaces{};
 		auto table = SkinTable();
 		for (const auto& path : races.paths) {
 			table[std::string(path.path)].push_back(&path);
@@ -3450,6 +3586,7 @@ namespace
 		kIdRsv,
 		kIdNpc,
 		kIdNewRaces,
+		kIdPenis,
 		kIdList,
 		kIdMove,
 		kIdGenerate
@@ -3469,6 +3606,7 @@ namespace
 		HWND rsv = nullptr;
 		HWND npc = nullptr;
 		HWND newRaces = nullptr;
+		HWND penis = nullptr;
 		HWND list = nullptr;
 		HWND move = nullptr;
 		HWND generate = nullptr;
@@ -3557,7 +3695,7 @@ namespace
 		// The options in columns, as many a line as fit, the rest on the lines below; the extra kinds start a line of their own
 		const int column = Scale(210);
 		const int perLine = std::max(1, (width - margin - editX + Scale(10)) / column);
-		for (const auto& options : { std::vector{ g_ui.disabled, g_ui.vanilla, g_ui.winning }, std::vector{ g_ui.races, g_ui.rsv, g_ui.npc, g_ui.newRaces } }) {
+		for (const auto& options : { std::vector{ g_ui.disabled, g_ui.vanilla, g_ui.winning }, std::vector{ g_ui.races, g_ui.rsv, g_ui.npc, g_ui.newRaces, g_ui.penis } }) {
 			for (std::size_t i = 0; i < options.size(); ++i) {
 				MoveWindow(options[i], editX + static_cast<int>(i % perLine) * column, y + static_cast<int>(i / perLine) * (height + gap), Scale(200), height, TRUE);
 			}
@@ -3800,7 +3938,7 @@ namespace
 		std::thread([window = g_ui.window, mods = FolderPath(), bDisabled = Button_GetCheck(g_ui.disabled) == BST_CHECKED, bVanilla = Button_GetCheck(g_ui.vanilla) != BST_CHECKED,
 						bNoWinning = Button_GetCheck(g_ui.winning) == BST_CHECKED, bRaces = Button_GetCheck(g_ui.races) == BST_CHECKED,
 						bRsv = Button_GetCheck(g_ui.rsv) == BST_CHECKED, bNpc = Button_GetCheck(g_ui.npc) == BST_CHECKED,
-						bNewRaces = Button_GetCheck(g_ui.newRaces) == BST_CHECKED] {
+						bNewRaces = Button_GetCheck(g_ui.newRaces) == BST_CHECKED, bPenis = Button_GetCheck(g_ui.penis) == BST_CHECKED] {
 			int last = -1;
 			const Progress progress = [&](float a_done, const char* a_what) {
 				if (const int at = static_cast<int>(a_done * 1000.f); at != last) {
@@ -3809,7 +3947,7 @@ namespace
 				}
 			};
 			auto scanned = std::make_unique<Scanned>();
-			scanned->result = Scan(mods, bDisabled, bVanilla, bNewRaces, progress);
+			scanned->result = Scan(mods, bDisabled, bVanilla, bNewRaces, bPenis, progress);
 			// The options' rows left out of the scan, so no other row counts them
 			std::erase_if(scanned->result.rows, [&](const Replacer& a_row) {
 				// Every file the one the game already shows
@@ -3954,6 +4092,7 @@ namespace
 		Button_SetCheck(g_ui.rsv, BST_CHECKED);
 		g_ui.npc = MakeControl(WC_BUTTONW, L"NPC", WS_TABSTOP | BS_AUTOCHECKBOX, kIdNpc);
 		g_ui.newRaces = MakeControl(WC_BUTTONW, L"New races", WS_TABSTOP | BS_AUTOCHECKBOX, kIdNewRaces);
+		g_ui.penis = MakeControl(WC_BUTTONW, L"Penis", WS_TABSTOP | BS_AUTOCHECKBOX, kIdPenis);
 		g_ui.list = MakeControl(WC_LISTVIEWW, L"", WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS, kIdList, WS_EX_CLIENTEDGE);
 		g_ui.move = MakeControl(WC_BUTTONW, L"Move losing conflicts instead of copy", WS_TABSTOP | BS_AUTOCHECKBOX, kIdMove);
 		Button_SetCheck(g_ui.move, IniValue(SettingsPath(), "move") != "0" ? BST_CHECKED : BST_UNCHECKED);
@@ -4131,7 +4270,7 @@ int WINAPI wWinMain(HINSTANCE a_instance, HINSTANCE, PWSTR a_command, int a_show
 	SelfCheck();
 	// --dump <file>: the scan the window runs with its defaults, every row written out, no window
 	if (const std::wstring_view command(a_command); command.starts_with(L"--dump ")) {
-		auto result = Scan(FromUtf8(GuessModsFolder()), true, false, true, [](float, const char*) {});
+		auto result = Scan(FromUtf8(GuessModsFolder()), true, false, true, true, [](float, const char*) {});
 		std::ofstream out(fs::path(command.substr(7)));
 		out << "error: " << result.error << "\nrows: " << result.rows.size() << "\n";
 		for (const auto& row : result.rows) {
@@ -4152,7 +4291,7 @@ int WINAPI wWinMain(HINSTANCE a_instance, HINSTANCE, PWSTR a_command, int a_show
 	// --generate: the scan with its defaults, every row packed, no window
 	if (std::wstring_view(a_command) == L"--generate") {
 		const auto mods = FromUtf8(GuessModsFolder());
-		auto result = Scan(mods, true, false, false, [](float, const char*) {});
+		auto result = Scan(mods, true, false, false, false, [](float, const char*) {});
 		for (auto& row : result.rows) {
 			row.bChecked = true;
 		}
